@@ -1,16 +1,17 @@
 import { useRef, useState } from 'react';
-import { Activity, CircleCheck, FileJson, FolderKanban, GitBranch, KeyRound, Layers, LockKeyhole, Users, X } from 'lucide-react';
+import { Activity, CircleCheck, FileJson, FolderKanban, GitBranch, Inbox, KeyRound, Layers, LockKeyhole, Users, X } from 'lucide-react';
 import type { Board, NowItem, Project, WallNode } from '@braidwall/shared';
 import { Modal } from './ui.tsx';
 import { AdminContext, message } from './admin/common.tsx';
 import { Projects, Lanes, Nodes, Runs } from './admin/Records.tsx';
 import { Actors, Grants, Password } from './admin/Access.tsx';
+import { Requests, useRequests } from './admin/Requests.tsx';
 import { Snapshots } from './admin/Snapshots.tsx';
 import './admin/admin.css';
 
 const sections = [
   ['项目', FolderKanban], ['泳道', Layers], ['节点', GitBranch], ['NOW', Activity],
-  ['署名', Users], ['授权', KeyRound], ['快照', FileJson], ['密码', LockKeyhole],
+  ['署名', Users], ['申请', Inbox], ['授权', KeyRound], ['快照', FileJson], ['密码', LockKeyhole],
 ] as const;
 type Section = typeof sections[number][0];
 
@@ -20,6 +21,7 @@ export function AdminDrawer({ board, projects, refresh, onClose, edit }: {
 }) {
   const [section, setSection] = useState<Section>(edit ? 'runId' in edit ? 'NOW' : '节点' : '项目');
   const [initial, setInitial] = useState(edit ? { project: board?.project.id, edit } : null);
+  const inbox = useRequests(refresh);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
   const top = useRef<HTMLElement>(null);
@@ -41,6 +43,7 @@ export function AdminDrawer({ board, projects, refresh, onClose, edit }: {
     switch (section) {
       case '项目': return <Projects projects={projects} current={board?.project.id}/>;
       case '署名': return <Actors projects={projects}/>;
+      case '申请': return <Requests projects={projects} {...inbox}/>;
       case '授权': return <Grants projects={projects} current={board?.project.id}/>;
       case '密码': return <Password/>;
     }
@@ -63,7 +66,7 @@ export function AdminDrawer({ board, projects, refresh, onClose, edit }: {
               onClick={() => {
                 if (section === name) return;
                 clearNotice(); setInitial(null); setSection(name);
-                if (name === '署名' || name === '授权') refresh();
+                if (name === '署名' || name === '申请' || name === '授权') refresh();
                 top.current?.scrollIntoView({ block: 'nearest' });
               }}><Icon size={16} aria-hidden="true"/>{name}</button>)}
           </nav>

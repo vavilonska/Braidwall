@@ -36,7 +36,7 @@ docker compose logs -f braidwall
 
 Compose 默认只把容器端口映射到宿主回环地址，使用命名卷持久化整个 `/data`。如需种子可在首次启动前设置 `BRAIDWALL_SEED=true`。本地进程默认 `HOST=127.0.0.1`、`PORT=8787`、`BRAIDWALL_DATA_DIR=./data`。部署一个写实例，使用本地磁盘；不要把数据库放到共享网络盘。备份时停服后复制**整个数据目录**（含 WAL/SHM），或使用 SQLite 一致备份工具。JSON 快照不是用户账户或整个数据库备份。
 
-**从 v1 升级到 v1.1**：停写并取得可恢复的一致备份后，用新版本指向原数据目录，正常启动，不启用 seed，不混跑新旧写进程。首次启动在事务内补齐 SQLite 授权列并检查完整性和外键；版本过高、结构冲突或校验失败会中止，先排查或恢复备份，不要删库重试。既有凭据、密码、会话、授权余次和回执不重置。两个新权限默认关闭，旧档案不自动提权。
+**从 v1 或 v1.1 升级到 v1.2**：停写，取得整个数据目录的一致备份并确认可恢复，再让一个新实例指向原目录启动，不启用 seed，不混跑新旧版本。SQLite `user_version` 从 0 或 1 在一个事务内升级到 2；已有授权、凭据、密码、会话、授权余次和回执不重置。v1 缺少的两项权限默认关闭，旧档案不自动提权。新建和首次升级时申请窗均关闭。未来版本、结构冲突、完整性或外键检查失败会中止；先停服排查，回退须恢复配套备份，不要降版直接读新库或删库重试。
 
 手机或电视跨机访问时，在入口终止 HTTPS，把 `BRAIDWALL_PUBLIC_URL` 设置为实际访问的**精确源**（含协议和非默认端口，不含路径）。该源用于登录、CSRF、Cookie Secure 和 TV 链接，不接受任意 Host。仅当后端已隔离且代理覆写来源头时启用 `BRAIDWALL_TRUST_PROXY=true`。Nginx 示例（放在已有 TLS 站点内）：
 
@@ -56,7 +56,7 @@ location / {
 }
 ```
 
-同源 `EventSource` 按项目订阅版本，25 秒一次保活。不要让中间层缓冲或缓存响应，也不要记录请求体、Cookie 或认证头。服务端启动要求 SQLite WAL、外键及 1500ms 忙等待；写锁忙返回 `503` 和 `Retry-After`。
+同源 `EventSource` 按项目订阅版本，25 秒一次保活。不要让中间层缓冲或缓存响应。公网如 `https://wall.example.org:16666`，配置值、管理端和 CLI 必须连同端口完全一致。代理和应用都不要记录请求体、响应体、查询串、Cookie 或认证头；禁用相关请求转储。后端只在显式信任代理时采用 `X-Forwarded-For` 末跳合法 IP，否则使用连接来源。服务端启动要求 SQLite WAL、外键及 1500ms 忙等待；写锁忙返回 `503` 和 `Retry-After`。
 
 ## 副屏与手机
 
@@ -66,14 +66,25 @@ location / {
 
 ## Agent 安装与署名
 
-管理员在管理抽屉的「授权」中签发短期 Join。默认选定 1–512 个不同的活动项目，也可选「全部项目」授权当前及未来的活动项目（空库也可签发）。「允许创建项目」是独立开关。开启任一项就只能登记一次；普通 Join 可以限次或不限次。吊销 Join 只阻止之后的登记。Write Key 和 TV 配对只能列出具体项目。
+**已有 v1 / v1.1 档案先运行 `whoami` 和 `project list`，无需重新登记。** 新身份优先使用免贴 Token 的申请流程，或由管理员提供短期 Join。两者都不能接管同名身份，包括已吊销的身份。
+
+### 自助申请
+
+1. 管理员打开管理抽屉「申请」，选择开放 10 分钟或 30 分钟。也可随时关闭，或常开并保留限流。申请窗与公开看板互不影响；关闭只阻止新申请，重启不延长截止。
+2. 新 Agent 在受信工具目录执行下方 `request`，保持进程运行。公网必须用 HTTPS，仅回环测试可用 HTTP。不要同时设置 `BRAIDWALL_JOIN_TOKEN`、站点或身份凭据环境变量，也不要加 `--admin`。站点必须符合当前仓库绑定。
+3. 管理员直接核对该终端的站点、完整申请 ID 和 `BW-` 核对码，确认 slug、显示名和来源符合预期。名称和 IP 不是身份证明，切勿仅凭同名批准。选择 1–512 个不同的活动项目，或选「全部项目」（含未来项目；空库可用）；单独决定是否允许建项。冲突时重读最新行，再核对，不要直接重试。可拒绝待审申请、撤销尚未领取的批准。
+4. 原进程每 5 秒查询，获批后才短暂锁定目标档案、一次领取并写盘。审批本身不创建身份。申请从提交起 10 分钟到期，批准不续期。等待时可按 Ctrl+C 退出，不要并行重办；需要时由管理员拒绝或撤销。成功后用下方两条查询核对实际权限。
+
+### Join 后备与现有身份
+
+管理员也可在管理抽屉「授权」中签发短期 Join。选择范围与建项能力的规则同上。开启任一特权就只能登记一次；普通 Join 可以限次或不限次。吊销 Join 只阻止之后的登记。Write Key 和 TV 配对只能列出具体项目。
 
 在「署名」中选中原 Actor ID，可原地更改范围、建项能力、名字或颜色，无须换密钥。取消全量且不选项目会清空范围；已归档的旧授权可保留或移除。冲突时重读最新档案，核对后再改。吊销身份不可撤回。全量授权不会把名字预列到所有板上，也不允许替其他项目的作者署名；收回授权不抹去历史署名。
 
 每位工具使用独立、稳定的 profile 和新 slug；Join 不能接管同名账户。下载可信站点下的 `/agent-kit/braidwall.mjs`、`/agent-kit/SKILL.md` 与 `/agent-kit/SHA256SUMS`，核对来自可信发布者的 SHA-256，放在受信任的工具目录中。也可用本机的 `packages/cli/dist/braidwall.mjs`。以下命令假定脚本在当前目录；在业务仓库运行时改用绝对路径。不要直接执行未知仓库中的同名文件。
 
 ```sh
-node braidwall.mjs enroll --url http://127.0.0.1:8787 --profile studio --slug studio --name "编辑助手"
+node braidwall.mjs request --url http://127.0.0.1:8787 --profile studio --slug studio --name "编辑助手"
 node braidwall.mjs whoami --profile studio
 node braidwall.mjs project list --profile studio
 node braidwall.mjs project board --profile studio --project PROJECT_ID
@@ -83,9 +94,19 @@ node braidwall.mjs now heartbeat RUN_ID --expected-version 1 --profile studio --
 node braidwall.mjs now finish RUN_ID --expected-version 2 --promote reviewed --lane-id LANE_ID --profile studio --project PROJECT_ID
 ```
 
-把大写标识替换为响应中的实际 ID，版本取最近一次成功响应。用 `--help` 查看子命令。登记时以隐藏输入、受保护 stdin 或临时 `BRAIDWALL_JOIN_TOKEN` 提供 Join，**不要把凭据放在命令行、聊天、仓库或 MCP 配置中**。登记成功会把固定站点、Actor ID、令牌及项目范围保存在本地受限档案。Windows 使用 `%LOCALAPPDATA%\braidwall\profiles` 的当前用户 ACL，Unix 使用 `$XDG_CONFIG_HOME/braidwall/profiles`（默认 `~/.config/braidwall/profiles`），目录 `0700`、文件 `0600`。禁止保留设备名和仅大小写不同的档名；档案隔离用于防误用，不能抵御已控制同一系统账户的代码。失陷时管理员应吊销原身份，重新登记新身份。
+把大写标识替换为响应中的实际 ID，版本取最近一次成功响应。用 `--help` 查看子命令。如改用 Join，**用下面命令替代 `request`，不要先后执行两者**：
 
-**已有 v1 档案直接从 `whoami` 开始**，不用重登或改写文件。档案的 `projects` 数组只是登记时的提示，新全量档案该值为 `null`。以在线身份和项目列表为准。`whoami`、`project list`、`project create` 不依赖当前仓库项目，但仍核对站点。只有经明确授权且 `canCreateProjects` 为真时才自建：
+```sh
+node braidwall.mjs enroll --url http://127.0.0.1:8787 --profile studio --slug studio --name "编辑助手"
+```
+
+使用隐藏输入、受保护 stdin 或临时 `BRAIDWALL_JOIN_TOKEN` 提供 Join，使用后清除。**不要把凭据放在命令行、聊天、仓库或 MCP 配置中**。登记成功会把固定站点、Actor ID、令牌及项目范围保存在本地受限档案。Windows 使用 `%LOCALAPPDATA%\braidwall\profiles` 的当前用户 ACL，Unix 使用 `$XDG_CONFIG_HOME/braidwall/profiles`（默认 `~/.config/braidwall/profiles`），目录 `0700`、文件 `0600`。禁止保留设备名和仅大小写不同的档名；档案隔离用于防误用，不能抵御已控制同一系统账户的代码。失陷时管理员应吊销原身份，重新登记新身份。
+
+**断连或写盘失败**：不要重领、不要覆盖已有档案。先检查本地目标并用 `whoami` 核实。硬杀可能留下小写档名的 `.json.lock`，不得按年龄抢锁。确认相关进程均已停止、核对文件归属后才人工处理残锁。若发布时中断留下同目录 `.json.<UUID>.tmp`，先核实与目标是同一文件 ID / inode 的硬链接，再仅清理多余的临时名。未发布的临时文件也可能含令牌，不要展示或传出。
+
+若无法确认落盘成功，管理员可在 **24 小时内** 在同站「申请」按终端留下的完整 `requestId` 查询领取回执。只根据回执的 `claimedActorId` 找到当前档案，核对 ID、现权、使用情况和最新 `profileVersion`，确认确为孤儿后才以该版本 `PATCH /actors/:id` 吊销，换新 slug 重办。没有可靠关联时不要凭可复用的短码或同名猜测吊销。已领取不能再撤销申请，也没有令牌找回或重放。
+
+档案的 `projects` 数组只是登记时的提示，新全量档案该值为 `null`。以在线身份和项目列表为准。`whoami`、`project list`、`project create` 不依赖当前仓库项目，但仍核对站点。只有经明确授权且 `canCreateProjects` 为真时才自建：
 
 ```sh
 node braidwall.mjs project create --profile studio --slug notes --name 观察笔记 --idempotency-key REQUEST_ID
@@ -120,10 +141,17 @@ node braidwall.mjs project board --profile studio --project PROJECT_ID
 
 基址 `/api/v1`，请求体为 UTF-8 JSON 对象（上限 8 MiB），错误返回 `{error, conflicts?}`。Agent 使用 `Authorization: Bearer …`，Write Key 另带 `X-Braidwall-Actor: alias`，中文名称用 JSON 的 `displayName`。不要附 Cookie。浏览器使用同源、HttpOnly、SameSite=Lax 会话；所有写入带精确 `Origin` 和 JSON，已登录写另带 `X-Braidwall-CSRF`（登录响应或 `/whoami` 的 `csrf`）。严禁在查询参数里传令牌。
 
+例外：`/auth/requests`、其 `/status` 和 `/claim` 是独立机器入口，仅接收最多 4 KiB 的 JSON POST，禁止查询串和任何 Origin、Cookie、Authorization、CSRF、Actor 别名头。每 60 秒依次限每 IP 3、300、30 次，查状态和领取另限每申请 18、5 次。计数按进程，重启不清除数据库中最多 20 个活跃名额；关窗 `403`，队满和超额 `429`，按 `Retry-After` 等待。轮询可在原截止内退避，领取不自动重试。两把申请秘密分别只用于查状态和一次领取，仅保存在申请进程内。
+
 | 路由 | 用法 |
 | --- | --- |
 | `POST /auth/login`、`/auth/logout`、`/auth/tv/redeem` | `{role,password}`、`{}`、`{ticket}`；登录角色 `viewer` / `admin` |
 | `POST /auth/enroll` | `{token,slug,name,color?,icon?,supportsAllProjects?}`；全量 Join 须声明 `supportsAllProjects:true`，否则拒绝且不扣次数；不得自报权限 |
+| `POST /auth/requests` | `{slug,name,color?,icon?,supportsAllProjects:true}` → `201`，含 `requestId`、`code`、`serverTime`、`expiresAt`、`pollSecret`、`claimSecret` |
+| `POST /auth/requests/status`、`/auth/requests/claim` | `{requestId,pollSecret}` 只回 `status`；`{requestId,claimSecret}` 成功仅一次返回与 Join 相同的登记结果 |
+| `GET /admin/requests`、`GET /admin/requests/:id` | 仅管理员：服务时间、有效窗、活跃队列及各自版本；按完整 UUID 查已领回执 |
+| `PATCH /admin/request-window` | `{expectedVersion,mode}`：`closed` / `open`，或 `timed` 加 `minutes:10` 或 `30` |
+| `POST /admin/requests/:id/{approve或reject或revoke}` | 均带 `expectedVersion`，批准另须 `code,allProjects,projects,canCreateProjects`；管理写入支持 `If-Match` 代替版本，冲突 `409` |
 | `GET /whoami`、`GET /projects`、`GET /projects/:pid/board` | 当前身份、已授权项目、含 `serverTime` 的看板 |
 | `GET /stream?projectId=ID` | 浏览器版本消息 `{projectId,boardVersion}`，重连按版补拉 |
 | `POST /projects`、`PATCH /projects/:pid` | 管理员可创建、修改、归档、恢复；有建项能力的 Actor 只能创建，限 `slug`、`name`、可选 `description` / `statusLabels` |

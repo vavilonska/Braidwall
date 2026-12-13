@@ -1,11 +1,12 @@
 import { Command, InvalidArgumentError } from 'commander';
-import { connect, message, publicJson, type Access, type Options } from './client.ts';
+import { connect, containsCredential, message, publicJson, type Access, type Options } from './client.ts';
 import { enroll } from './commands/enroll.ts';
 import { lane } from './commands/lane.ts';
 import { link } from './commands/link.ts';
 import { node } from './commands/node.ts';
 import { now, promotion } from './commands/now.ts';
 import { board, projectWrites } from './commands/project.ts';
+import { request } from './commands/request.ts';
 import { snapshot } from './commands/snapshot.ts';
 import { whoami } from './commands/whoami.ts';
 import { serve } from './mcp.ts';
@@ -29,9 +30,15 @@ const cli = new Command('braidwall')
 const options = () => cli.opts<Options>();
 function print(result: unknown) { console.log(publicJson(result)); }
 
-cli.command('enroll').description('Create a profile from BRAIDWALL_JOIN_TOKEN or hidden stdin. Requires --profile and --url.')
-  .requiredOption('--slug <slug>').requiredOption('--name <name>').option('--color <hex>').option('--icon <icon>')
-  .action(async fields => { print(await enroll(repository(), options(), fields)); });
+for (const [command, description, run] of [
+  ['request', 'Request approval and wait here for an administrator to verify the code.', request],
+  ['enroll', 'Create a profile from BRAIDWALL_JOIN_TOKEN or hidden stdin.', enroll],
+] as const) {
+  cli.command(command).description(`${description} Requires --profile and --url.`)
+    .requiredOption('--slug <slug>', 'new actor slug', once).requiredOption('--name <name>', 'actor name', once)
+    .option('--color <hex>', 'actor color', once).option('--icon <icon>', 'actor icon', once)
+    .action(async fields => { console.log(await run(repository(), options(), fields)); });
+}
 
 cli.command('whoami').description('Verify credentials and print the current actor and project scope.')
   .action(async () => { print(whoami(await connect(repository(), options(), { target: 'site' }))); });
@@ -125,7 +132,7 @@ cli.command('mcp').description('Serve MCP over stdio, bound to one identity and 
 
 try {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Node.js >= 24 is required.');
-  if (process.argv.slice(2).some(arg => /bw_(join|key|act|tv)_|bw_session=/i.test(arg))) throw new Error('Do not pass credentials on the command line.');
+  if (process.argv.slice(2).some(containsCredential)) throw new Error('Do not pass credentials on the command line.');
   await cli.parseAsync();
 } catch (error) {
   console.error(message(error));

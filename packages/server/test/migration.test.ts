@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
+import { getRequestListener } from '@hono/node-server';
 import { boardSchema, type Identity, type Lane, type ManagedActor, type WallNode } from '@braidwall/shared';
+import { consumer } from '../../cli/test/consumer.ts';
 import { createApp } from '../src/app.ts';
-import { connect } from '../src/connection.ts';
 import type { Config } from '../src/core.ts';
-import { createTables } from '../src/domain/store.ts';
+import { listenHttp } from './fixture.ts';
 
 function configFor(t: TestContext): Config {
   const dataDir = mkdtempSync(join(tmpdir(), 'bw-migration-'));
@@ -18,8 +21,9 @@ function configFor(t: TestContext): Config {
 }
 
 function onDisk<T>(config: Config, use: (db: DatabaseSync) => T) {
-  const db = connect(config.dataDir);
+  const db = new DatabaseSync(join(config.dataDir, 'braidwall.sqlite'));
   try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;');
     return use(db);
   } finally {
     db.close();
@@ -32,51 +36,60 @@ function restart(config: Config) {
   db.close();
 }
 
-// Frozen v1 auth DDL (36f4059). The board schema is unchanged in v1.1.
-function createV1(db: DatabaseSync) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS actors(
-      id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL,
-      icon TEXT NOT NULL, origin TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
-    ) STRICT;
-    INSERT OR IGNORE INTO actors(id,slug,name,color,icon,origin)
-      VALUES ('admin','admin','管理员','#38bdf8','user','admin');
-    CREATE TABLE IF NOT EXISTS actor_secrets(
-      actor_id TEXT PRIMARY KEY REFERENCES actors(id), digest TEXT UNIQUE NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS actor_projects(
-      actor_id TEXT NOT NULL REFERENCES actors(id), project_id TEXT NOT NULL REFERENCES projects(id),
-      PRIMARY KEY (actor_id, project_id)
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS actor_projects_project ON actor_projects(project_id,actor_id);
-    CREATE TABLE IF NOT EXISTS passwords(role TEXT PRIMARY KEY, salt TEXT NOT NULL, hash BLOB NOT NULL) STRICT;
-    CREATE TABLE IF NOT EXISTS tokens(
-      id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT UNIQUE NOT NULL, projects TEXT NOT NULL,
-      expires_at INTEGER NOT NULL, max_uses INTEGER, uses_count INTEGER NOT NULL DEFAULT 0,
-      revoked INTEGER NOT NULL DEFAULT 0
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS sessions(
-      id TEXT PRIMARY KEY, role TEXT NOT NULL, grant_id TEXT REFERENCES tokens(id), expires_at INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
-    CREATE INDEX IF NOT EXISTS session_grant ON sessions(grant_id);
-  `);
-  createTables(db);
+type HistoricalVersion = 0 | 1;
+
+function historicalSchema(db: DatabaseSync, version: HistoricalVersion) {
+  const auth = version === 0 ? 'auth-36f4059.sql' : 'auth-5ec58b6.sql';
+  for (const file of [auth, 'board-5ec58b6.sql']) {
+    db.exec(readFileSync(new URL(`./fixtures/${file}`, import.meta.url), 'utf8'));
+  }
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, version);
+}
+
+// Compare actual DDL (including indexes and triggers) and every stored row, not
+// just the migration stamp. WAL bookkeeping need not be byte-identical.
+function snapshot(db: DatabaseSync) {
+  const version = db.prepare('PRAGMA user_version').get()!.user_version;
+  const schema = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all();
+  const rows = Object.fromEntries(schema.filter(row => row.type === 'table').map(({ name }) =>
+    [String(name), db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()] as const));
+  return { version, schema, rows };
+}
+
+function expectRollback(config: Config, cause?: RegExp) {
+  const before = onDisk(config, snapshot);
+  if (cause) assert.throws(() => restart(config), cause);
+  else assert.throws(() => restart(config));
+  assert.deepEqual(onDisk(config, snapshot), before);
+}
+
+function checkUpgrade(db: DatabaseSync) {
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 2);
+  assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
+  assert.equal(db.prepare('PRAGMA foreign_key_check').get(), undefined);
+  assert.deepEqual(db.prepare('SELECT * FROM request_window').all().map(row => ({ ...row })), [
+    { id: 1, mode: 'closed', until_ms: null, version: 1 },
+  ]);
+  assert.equal(db.prepare('SELECT 1 FROM enrollment_requests').get(), undefined);
 }
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
 
-test('v1 migration rolls back on a dangling FK, then preserves live identities, graph and receipts across restarts', async t => {
-  const config = configFor(t);
-  config.adminPassword = secret();
-  const rotated = secret();
-  const salt = secret();
-  const hash = scryptSync(rotated, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+const rotated = secret();
+const salt = secret();
+const hash = scryptSync(rotated, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+
+function populate(db: DatabaseSync, version: HistoricalVersion) {
+  historicalSchema(db, version);
   const actorToken = `bw_act_${secret()}`;
+  const memberToken = `bw_act_${secret()}`;
+  const memberId = randomUUID();
   const key = `bw_key_${secret()}`;
   const invite = `bw_join_${secret()}`;
   const revoked = `bw_join_${secret()}`;
+  const elevated = `bw_join_${secret()}`;
+  const adminCookie = secret();
   const cookie = secret();
   const actorId = randomUUID();
   const pid = randomUUID();
@@ -91,122 +104,225 @@ test('v1 migration rolls back on a dangling FK, then preserves live identities, 
   };
   const child = { ...root, id: randomUUID(), slug: 'b', title: 'Child', parents: [root.id] };
   const expires = Date.now() + 86_400_000;
-  onDisk(config, db => {
-    createV1(db);
-    db.prepare("INSERT INTO passwords VALUES('admin',?,?)").run(salt, hash);
-    db.prepare("INSERT INTO actors VALUES(?,'legacy','Legacy','#123456','bot','actor',0)").run(actorId);
-    db.prepare('INSERT INTO actor_secrets VALUES(?,?)').run(actorId, digest(actorToken));
-    db.prepare("INSERT INTO projects VALUES(?,'history','History','v1','{}',0,3,17,1234)").run(pid);
-    db.prepare('INSERT INTO actor_projects VALUES(?,?)').run(actorId, pid);
-    db.prepare('INSERT INTO project_authors VALUES(?,?)').run(pid, actorId);
-    db.prepare('INSERT INTO lanes(project_id,payload) VALUES(?,?)').run(pid, JSON.stringify(lane));
-    const node = db.prepare('INSERT INTO nodes(project_id,payload) VALUES(?,?)');
-    for (const item of [root, child]) node.run(pid, JSON.stringify(item));
-    const projects = JSON.stringify([pid]);
-    const grant = db.prepare('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?)');
-    grant.run('invite', 'join', digest(invite), projects, expires, 2, 1, 0);
-    grant.run('revoked', 'join', digest(revoked), projects, expires, 1, 0, 1);
-    grant.run('key', 'write_key', digest(key), projects, expires, null, 0, 0);
-    grant.run('ticket', 'tv', digest(`bw_tv_${secret()}`), projects, expires, 1, 1, 0);
-    db.prepare("INSERT INTO sessions VALUES(?,'tv_session','ticket',?)").run(digest(cookie), expires);
-    // These keys are already in the v1 canonical order, including body fields.
-    const fingerprint = digest(JSON.stringify({ body, displayName: null, params: { pid } }));
-    db.prepare("INSERT INTO board_requests VALUES(?,?,'lane.create',?,?,?)")
-      .run(`actor:${actorId}`, pid, idem, fingerprint, JSON.stringify(lane));
-    db.exec(`PRAGMA foreign_keys=OFF;
-      INSERT INTO actor_projects VALUES('orphan','missing');
-      PRAGMA foreign_keys=ON;`);
-  });
-
-  assert.throws(() => restart(config), /foreign key/i);
-  onDisk(config, db => {
-    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 0);
-    for (const table of ['actors', 'tokens']) {
-      const names = db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
-      assert.ok(!names.some(name => ['all_projects', 'can_create_projects', 'profile_version'].includes(String(name))));
-    }
-    assert.equal(db.prepare("DELETE FROM actor_projects WHERE actor_id='orphan'").run().changes, 1);
-  });
-
-  const actor = { Authorization: `Bearer ${actorToken}` };
-  for (const pass of [1, 2]) {
-    const { app, db, hub } = createApp(config);
-    try {
-      const request = (path: string, headers: Record<string, string>, data?: unknown) => app.request(
-        `${config.publicUrl}/api/v1${path}`, {
-          method: data ? 'POST' : 'GET', headers: { Origin: config.publicUrl, 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify(data),
-        });
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 1);
-      assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
-      assert.equal(db.prepare('PRAGMA foreign_key_check').get(), undefined);
-      assert.ok(db.prepare("SELECT 1 FROM passwords WHERE role='admin' AND salt=? AND hash=?").get(salt, hash));
-      assert.ok(db.prepare('SELECT 1 FROM project_authors WHERE project_id=? AND actor_id=?').get(pid, actorId));
-      assert.ok(db.prepare('SELECT 1 FROM node_edges WHERE project_id=? AND child_id=? AND parent_id=?').get(pid, child.id, root.id));
-      assert.equal(db.prepare('SELECT 1 FROM tokens WHERE all_projects OR can_create_projects').get(), undefined);
-      assert.equal(db.prepare("SELECT uses_count FROM tokens WHERE id='invite'").get()!.uses_count, pass);
-      assert.equal(db.prepare('SELECT profile_version FROM actors WHERE id=?').get(actorId)!.profile_version, pass);
-      const identity = await (await request('/whoami', actor)).json() as Identity;
-      assert.equal(identity.actor?.id, actorId);
-      assert.deepEqual(identity.projects, [pid]);
-      assert.equal(identity.allProjects, false);
-      assert.equal(identity.canCreateProjects, pass === 2);
-      const tv = await (await request('/whoami', { Cookie: `bw_session=${cookie}` })).json() as Identity;
-      assert.equal(tv.role, 'tv_session');
-      assert.deepEqual(tv.projects, [pid]);
-      const alias = await (await request('/whoami', { Authorization: `Bearer ${key}`, 'X-Braidwall-Actor': 'guest' })).json() as Identity;
-      assert.equal(alias.role, 'write_key');
-      assert.deepEqual(alias.projects, [pid]);
-      const replay = await request(`/projects/${pid}/lanes`, { ...actor, 'Idempotency-Key': idem }, body);
-      assert.equal(replay.status, 200);
-      assert.deepEqual(await replay.json(), lane);
-      const board = boardSchema.parse(await (await request(`/projects/${pid}/board`, actor)).json());
-      assert.equal(board.project.version, 3);
-      assert.equal(board.project.boardVersion, pass === 1 ? 17 : 18);
-      assert.deepEqual(board.lanes, [lane]);
-      assert.deepEqual(board.nodes, [root, child]);
-      const enroll = (token: string, slug: string) => request('/auth/enroll', {}, { token, slug, name: slug });
-      assert.equal((await enroll(revoked, 'invalid')).status, 401);
-      if (pass === 1) {
-        assert.equal((await request('/auth/login', {}, { role: 'admin', password: config.adminPassword })).status, 401);
-        const login = await request('/auth/login', {}, { role: 'admin', password: rotated });
-        assert.equal(login.status, 200);
-        const admin = await login.json() as Identity;
-        const patch = await app.request(`${config.publicUrl}/api/v1/actors/${actorId}`, {
-          method: 'PATCH',
-          headers: {
-            Origin: config.publicUrl, 'Content-Type': 'application/json',
-            Cookie: login.headers.get('set-cookie')!.split(';')[0], 'X-Braidwall-CSRF': admin.csrf!,
-          },
-          body: JSON.stringify({ expectedVersion: 1, canCreateProjects: true }),
-        });
-        assert.equal(patch.status, 200);
-        const updated = await patch.json() as ManagedActor;
-        assert.equal(updated.id, actorId);
-        assert.equal(updated.profileVersion, 2);
-        assert.equal(updated.canCreateProjects, true);
-        assert.equal((await enroll(invite, 'last')).status, 200);
-      } else {
-        assert.equal((await enroll(invite, 'exhausted')).status, 401);
-      }
-    } finally {
-      hub.close();
-      db.close();
-    }
+  db.prepare("INSERT INTO passwords VALUES('admin',?,?)").run(salt, hash);
+  const actor = db.prepare(`INSERT INTO actors(id,slug,name,color,icon,origin)
+    VALUES(?,?,?,'#123456','bot','actor')`);
+  actor.run(actorId, 'agy-gemini', 'Synthetic');
+  actor.run(memberId, 'legacy', 'Legacy');
+  const credential = db.prepare('INSERT INTO actor_secrets VALUES(?,?)');
+  credential.run(actorId, digest(actorToken));
+  credential.run(memberId, digest(memberToken));
+  db.prepare("INSERT INTO projects VALUES(?,'history','History','v1','{}',0,3,17,1234)").run(pid);
+  const bind = db.prepare('INSERT INTO actor_projects VALUES(?,?)');
+  bind.run(memberId, pid);
+  if (version === 0) bind.run(actorId, pid);
+  else {
+    db.prepare('UPDATE actors SET all_projects=1,can_create_projects=1,profile_version=37 WHERE id=?').run(actorId);
+    db.prepare(`INSERT INTO tokens(id,kind,digest,projects,expires_at,max_uses,all_projects,can_create_projects)
+      VALUES('elevated','join',?,'[]',?,1,1,1)`).run(digest(elevated), expires);
   }
-});
+  db.prepare('INSERT INTO project_authors VALUES(?,?)').run(pid, actorId);
+  db.prepare('INSERT INTO lanes(project_id,payload) VALUES(?,?)').run(pid, JSON.stringify(lane));
+  const node = db.prepare('INSERT INTO nodes(project_id,payload) VALUES(?,?)');
+  for (const item of [root, child]) node.run(pid, JSON.stringify(item));
+  const projects = JSON.stringify([pid]);
+  const grant = db.prepare(`INSERT INTO tokens(id,kind,digest,projects,expires_at,max_uses,uses_count,revoked)
+    VALUES(?,?,?,?,?,?,?,?)`);
+  grant.run('invite', 'join', digest(invite), projects, expires, 2, 1, 0);
+  grant.run('revoked', 'join', digest(revoked), projects, expires, 1, 0, 1);
+  grant.run('key', 'write_key', digest(key), projects, expires, null, 0, 0);
+  grant.run('ticket', 'tv', digest(`bw_tv_${secret()}`), projects, expires, 1, 1, 0);
+  db.prepare("INSERT INTO sessions VALUES(?,'tv_session','ticket',?)").run(digest(cookie), expires);
+  db.prepare("INSERT INTO sessions VALUES(?,'admin',NULL,?)").run(digest(adminCookie), expires);
+  // These keys are already in the v1 canonical order, including body fields.
+  const fingerprint = digest(JSON.stringify({ body, displayName: null, params: { pid } }));
+  db.prepare("INSERT INTO board_requests VALUES(?,?,'lane.create',?,?,?)")
+    .run(`actor:${actorId}`, pid, idem, fingerprint, JSON.stringify(lane));
+  return { actorId, actorToken, memberId, memberToken, key, invite, revoked, elevated, cookie, adminCookie,
+    pid, idem, body, lane, root, child };
+}
+
+for (const version of [0, 1] as const) {
+  test(`${version} → 2 preserves the packaged CLI profile, credentials, graph and receipts across restarts`, async t => {
+    const cli = consumer(t);
+    const server = createServer();
+    const { host, port, origin } = await listenHttp(server);
+    t.after(async () => {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    });
+    const config = { ...configFor(t), host, port, publicUrl: origin, adminPassword: secret() };
+    const history = onDisk(config, db => populate(db, version));
+    const { actorId, actorToken, memberId, memberToken, key, invite, revoked, cookie, adminCookie,
+      pid, idem, body, lane, root, child } = history;
+    const name = 'agy-gemini';
+    const allProjects = version === 1;
+    const projects = allProjects ? null : [pid];
+    const profile = join(cli.profiles, `${name}.json`);
+    const bytes = Buffer.from(JSON.stringify({ name, serverUrl: origin, actorId, token: actorToken, projects }) + '\n');
+    mkdirSync(cli.profiles, { recursive: true, mode: 0o700 });
+    writeFileSync(profile, bytes, { mode: 0o600, flag: 'wx' });
+    let expected = onDisk(config, snapshot).rows;
+    if (version === 0) {
+      for (const row of expected.actors) Object.assign(row, { all_projects: 0, can_create_projects: 0, profile_version: 1 });
+      for (const row of expected.tokens) Object.assign(row, { all_projects: 0, can_create_projects: 0 });
+    }
+
+    for (const pass of [1, 2]) {
+      const { app, db, hub } = createApp(config);
+      const listener = getRequestListener(app.fetch);
+      server.on('request', listener);
+      try {
+        checkUpgrade(db);
+        const current = snapshot(db).rows;
+        for (const [table, rows] of Object.entries(expected)) assert.deepEqual(current[table], rows, table);
+        assert.ok(db.prepare('SELECT 1 FROM project_authors WHERE project_id=? AND actor_id=?').get(pid, actorId));
+        assert.ok(db.prepare('SELECT 1 FROM node_edges WHERE project_id=? AND child_id=? AND parent_id=?').get(pid, child.id, root.id));
+        assert.equal(db.prepare("SELECT uses_count FROM tokens WHERE id='invite'").get()!.uses_count, pass);
+        const profileVersion = db.prepare('SELECT profile_version FROM actors WHERE id=?');
+        assert.equal(profileVersion.get(actorId)!.profile_version, allProjects ? 37 : 1);
+        assert.equal(profileVersion.get(memberId)!.profile_version, pass);
+        const request = (path: string, headers: Record<string, string>, data?: unknown) => app.request(
+          `${origin}/api/v1${path}`, {
+            method: data ? 'POST' : 'GET', headers: { Origin: origin, 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify(data),
+          });
+        const whoami = async (headers: Record<string, string>) => {
+          const response = await request('/whoami', headers);
+          assert.equal(response.status, 200);
+          return await response.json() as Identity;
+        };
+        const member = await whoami({ Authorization: `Bearer ${memberToken}` });
+        assert.equal(member.actor?.id, memberId);
+        assert.deepEqual(member.projects, [pid]);
+        assert.equal(member.allProjects, false);
+        assert.equal(member.canCreateProjects, pass === 2);
+        assert.equal((await whoami({ Cookie: `bw_session=${adminCookie}` })).role, 'admin');
+        const tv = await whoami({ Cookie: `bw_session=${cookie}` });
+        assert.equal(tv.role, 'tv_session');
+        assert.deepEqual(tv.projects, [pid]);
+        const alias = await whoami({ Authorization: `Bearer ${key}`, 'X-Braidwall-Actor': 'guest' });
+        assert.equal(alias.role, 'write_key');
+        assert.deepEqual(alias.projects, [pid]);
+        const replay = await request(`/projects/${pid}/lanes`, {
+          Authorization: `Bearer ${actorToken}`, 'Idempotency-Key': idem,
+        }, body);
+        assert.equal(replay.status, 200);
+        assert.deepEqual(await replay.json(), lane);
+
+        const identity = await cli.ok<Identity>(['whoami', '--profile', name]);
+        assert.equal(identity.role, 'actor');
+        assert.equal(identity.actor?.id, actorId);
+        assert.equal(identity.actor?.slug, name);
+        assert.deepEqual(identity.projects, projects);
+        assert.equal(identity.allProjects, allProjects);
+        assert.equal(identity.canCreateProjects, allProjects);
+        const board = boardSchema.parse(await cli.ok(['project', 'board', '--profile', name, '--project', pid]));
+        assert.equal(board.project.version, 3);
+        assert.equal(board.project.boardVersion, pass === 1 ? 17 : 18);
+        assert.deepEqual(board.actors.find(a => a.id === actorId), identity.actor);
+        assert.deepEqual(board.lanes, [lane]);
+        assert.deepEqual(board.nodes, [root, child]);
+        assert.ok(readFileSync(profile).equals(bytes), 'legacy CLI profile changed');
+
+        const enroll = (token: string, slug: string) => request('/auth/enroll', {}, { token, slug, name: slug });
+        assert.equal((await enroll(revoked, 'invalid')).status, 401);
+        assert.deepEqual(snapshot(db).rows, current);
+        if (pass === 1) {
+          assert.equal((await request('/auth/login', {}, { role: 'admin', password: config.adminPassword })).status, 401);
+          const login = await request('/auth/login', {}, { role: 'admin', password: rotated });
+          assert.equal(login.status, 200);
+          const admin = await login.json() as Identity;
+          const patch = await app.request(`${origin}/api/v1/actors/${memberId}`, {
+            method: 'PATCH',
+            headers: {
+              Origin: origin, 'Content-Type': 'application/json',
+              Cookie: login.headers.get('set-cookie')!.split(';')[0], 'X-Braidwall-CSRF': admin.csrf!,
+            },
+            body: JSON.stringify({ expectedVersion: 1, canCreateProjects: true }),
+          });
+          assert.equal(patch.status, 200);
+          const updated = await patch.json() as ManagedActor;
+          assert.equal(updated.id, memberId);
+          assert.equal(updated.profileVersion, 2);
+          assert.equal(updated.canCreateProjects, true);
+          assert.equal((await enroll(invite, 'last')).status, 200);
+          expected = snapshot(db).rows;
+        } else {
+          assert.equal((await enroll(invite, 'exhausted')).status, 401);
+          if (version === 1) {
+            const result = await request('/auth/enroll', {}, {
+              token: history.elevated, slug: 'new-wide', name: 'New', supportsAllProjects: true,
+            });
+            assert.equal(result.status, 200);
+            const grant = await result.json() as Identity;
+            assert.equal(grant.allProjects, true);
+            assert.equal(grant.canCreateProjects, true);
+            assert.equal(grant.projects, null);
+          }
+        }
+      } finally {
+        server.off('request', listener);
+        hub.close();
+        db.close();
+      }
+    }
+  });
+
+  test(`${version} → 2 rolls back a dangling foreign key and can be retried after repair`, t => {
+    const config = configFor(t);
+    onDisk(config, db => {
+      populate(db, version);
+      db.exec(`PRAGMA foreign_keys=OFF;
+        INSERT INTO actor_projects VALUES('orphan','missing');
+        PRAGMA foreign_keys=ON;`);
+    });
+    expectRollback(config, /foreign key/i);
+    onDisk(config, db => {
+      assert.equal(db.prepare("DELETE FROM actor_projects WHERE actor_id='orphan'").run().changes, 1);
+    });
+    restart(config);
+    onDisk(config, checkUpgrade);
+  });
+
+  test(`${version} → 2 refuses a conflicting active-code index without leaving schema changes`, t => {
+    const config = configFor(t);
+    onDisk(config, db => {
+      populate(db, version);
+      db.exec('CREATE INDEX enrollment_active_code ON actors(name)');
+    });
+    expectRollback(config);
+  });
+
+  test(`${version} → 2 rolls back the new schema on a late password bootstrap failure`, t => {
+    const config = configFor(t);
+    config.viewPassword = secret();
+    onDisk(config, db => {
+      populate(db, version);
+      db.exec(`CREATE TRIGGER fail_bootstrap AFTER INSERT ON passwords
+        WHEN NEW.role='viewer' AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='enrollment_requests')
+        BEGIN
+          SELECT RAISE(ABORT, 'injected late failure');
+        END;`);
+    });
+    expectRollback(config, /injected late failure/);
+  });
+}
 
 test('fresh and partially upgraded stores enforce binary permissions and positive profile versions', t => {
   for (const partial of [false, true]) {
     const config = configFor(t);
     if (partial) onDisk(config, db => {
-      createV1(db);
+      historicalSchema(db, 0);
       db.exec(`ALTER TABLE actors ADD COLUMN profile_version INTEGER NOT NULL DEFAULT 1 CHECK(profile_version >= 1);
         ALTER TABLE tokens ADD COLUMN can_create_projects INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0, 1));`);
     });
     restart(config);
     restart(config);
     onDisk(config, db => {
+      checkUpgrade(db);
       assert.ok(db.prepare("SELECT 1 FROM actors WHERE id='admin' AND profile_version=1 AND all_projects=0 AND can_create_projects=0").get());
       db.prepare(`INSERT INTO tokens(id,kind,digest,projects,expires_at,max_uses)
         VALUES('test','join',?,'[]',0,1)`).run(digest(secret()));
@@ -223,7 +339,7 @@ test('fresh and partially upgraded stores enforce binary permissions and positiv
 
 test('startup rejects incompatible versions, columns and integrity violations without stamping a migration', t => {
   for (const change of [
-    'PRAGMA user_version=2',
+    'PRAGMA user_version=3',
     'PRAGMA user_version=1',
     'ALTER TABLE tokens ADD COLUMN all_projects TEXT NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
     'ALTER TABLE tokens ADD COLUMN all_projects INTEGER DEFAULT 0 CHECK(all_projects IN (0,1))',
@@ -235,15 +351,40 @@ test('startup rejects incompatible versions, columns and integrity violations wi
       INSERT INTO now_items(run_id,project_id,version,submitted_by_actor_id,state) VALUES('run','p',1,'admin','active');`,
   ]) {
     const config = configFor(t);
-    const before = onDisk(config, db => {
-      createV1(db);
-      db.exec(change);
-      return db.prepare('PRAGMA user_version').get()!.user_version;
-    });
-    assert.throws(() => restart(config), change);
     onDisk(config, db => {
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, before);
-      assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('actors') WHERE name='all_projects'").get(), undefined);
+      historicalSchema(db, 0);
+      db.exec(change);
     });
+    expectRollback(config);
+  }
+});
+
+test('a v1.1 store cannot skip migration by claiming version 2', t => {
+  const config = configFor(t);
+  onDisk(config, db => {
+    populate(db, 1);
+    db.exec('PRAGMA user_version=2');
+  });
+  expectRollback(config);
+});
+
+test('version 2 is revalidated instead of silently repaired or reset', t => {
+  for (const change of [
+    'PRAGMA user_version=3',
+    'ALTER TABLE actors DROP COLUMN can_create_projects',
+    'DROP INDEX enrollment_active_code; CREATE INDEX enrollment_active_code ON enrollment_requests(code)',
+    'DROP INDEX enrollment_expiry',
+    'DROP TABLE import_ids',
+    'DELETE FROM request_window',
+    "PRAGMA ignore_check_constraints=ON; UPDATE request_window SET mode='timed',until_ms=NULL",
+    `PRAGMA ignore_check_constraints=ON;
+      INSERT INTO enrollment_requests(id,status,version,expires_at,poll_digest)
+        VALUES('${randomUUID()}','approved',2,${Date.now() + 600_000},'${digest(secret())}')`,
+    "UPDATE actors SET can_create_projects=1 WHERE id='admin'",
+  ]) {
+    const config = configFor(t);
+    restart(config);
+    onDisk(config, db => db.exec(change));
+    expectRollback(config);
   }
 });

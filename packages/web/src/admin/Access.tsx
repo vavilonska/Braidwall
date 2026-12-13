@@ -7,9 +7,9 @@ import { Collection, Confirm, RemoteList, text, useAdmin } from './common.tsx';
 const origins = { admin: '管理员', actor: '自主登记', key: 'Write Key 别名', snapshot: '快照历史署名' };
 
 type Permissions = Pick<ManagedActor, 'allProjects' | 'canCreateProjects'>;
-const noPermissions: Permissions = { allProjects: false, canCreateProjects: false };
+export const noPermissions: Permissions = { allProjects: false, canCreateProjects: false };
 
-function ProjectFields({ projects, current, assigned, permissions, onChange }: {
+export function ProjectFields({ projects, current, assigned, permissions, onChange }: {
   projects: Project[]; current?: string; assigned?: string[]; permissions: Permissions;
   onChange?: (value: Permissions) => void;
 }) {
@@ -33,7 +33,7 @@ function ProjectFields({ projects, current, assigned, permissions, onChange }: {
           <input type="checkbox" name="projects" value={id} defaultChecked={existing.has(id) || id === current}/>{label}
         </label>)}</div>}
       {assigned ? <p className="adm-info">不勾选任何项目将清空项目授权。</p>
-        : !options.size && <p className="adm-info">{onChange ? '暂无可选项目，可勾选「全部项目」签发。' : '请先创建或恢复项目。'}</p>}
+        : !options.size && <p className="adm-info">{onChange ? '暂无可选项目，可勾选「全部项目」授权。' : '请先创建或恢复项目。'}</p>}
     </fieldset>
     {assigned && allProjects && <p className="adm-info">保存后将清除原有的逐项授权，改回指定项目时需重新选择。</p>}
     {onChange && <label className="adm-check">
@@ -48,7 +48,7 @@ function ActorProjects({ actor, projects }: { actor: ManagedActor; projects: Pro
   return <ProjectFields projects={projects} assigned={actor.projects} permissions={permissions} onChange={setPermissions}/>;
 }
 
-function scope(data: FormData) {
+export function scope(data: FormData) {
   const allProjects = data.has('allProjects');
   const projects = allProjects ? [] : data.getAll('projects').map(String);
   if (projects.length > 512) throw new Error('最多可指定 512 个项目。');
@@ -90,7 +90,7 @@ export function Actors({ projects }: { projects: Project[] }) {
           e.preventDefault();
           save(new FormData(e.currentTarget));
         }}>
-          <p className="adm-info">{origins[actor.origin]} · <code>{actor.slug}</code><br/>ID：<code>{actor.id}</code></p>
+          <p className="adm-info">{origins[actor.origin]} · <code>{actor.slug}</code> · 档案版本 v{actor.profileVersion}<br/>ID：<code>{actor.id}</code></p>
           <fieldset className="adm-grid" disabled={!editable}>
             <label>显示名<input required name="name" maxLength={80} defaultValue={actor.name}/></label>
             <label>署名颜色<input type="color" name="color" defaultValue={actor.color}/></label>

@@ -26,7 +26,7 @@ interface DashboardProps {
 }
 
 type Detail = { nodeId: string } | { runId: string };
-type Editor = { edit?: WallNode | NowItem };
+type Editor = { identity: Identity; edit?: WallNode | NowItem };
 
 function filterBoard(board: Board, filters: Filters, today: string) {
   const { actors, lanes } = indexBoard(board);
@@ -99,7 +99,7 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
   const activeCount = useMemo(() => board?.nodes.reduce((count, node) =>
     count + Number(node.status === 'active' || node.status === 'running'), 0) ?? 0, [board]);
 
-  if (typeof connection === 'string' && editor) setEditor(null);
+  if (editor && (typeof connection === 'string' || signingOut || editor.identity !== identity)) setEditor(null);
   if (typeof connection === 'string') return <main className="bw-gate"><section className="bw-card">
     {connection === 'connecting' ? <p role="status">正在连接项目态势墙…</p> : <>
       <p role="alert">实时连接中断，已隐藏看板。正在重新验证访问权限…</p>
@@ -117,7 +117,7 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
     filter({ lane: '', actor: '' });
   }
   const admin = identity.role === 'admin';
-  const showAdmin = () => setEditor({});
+  const showAdmin = () => setEditor({ identity });
   return <ServerClock offset={clockOffset}>
     <div className={view === 'tv' ? 'bw-shell tv-mode' : 'bw-shell'}>
       <Header board={board} projects={projects} selected={selected} identity={identity} view={view} chooseView={chooseView}
@@ -127,14 +127,14 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
       <main className="bw-wrap bw-main">
         {error && <p role="alert">{error}</p>}
         {board ? <ProjectBoard key={board.project.id} board={board} view={view} chooseView={chooseView}
-          filters={filters} filter={filter} activeCount={activeCount} onEdit={admin ? edit => setEditor({ edit }) : undefined} />
+          filters={filters} filter={filter} activeCount={activeCount} onEdit={admin ? edit => setEditor({ identity, edit }) : undefined} />
           : <section className="bw-card bw-empty">
             <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
             {admin && !selected && <button className="primary" onClick={showAdmin}>管理项目</button>}
           </section>}
       </main>
       {admin && editor && <AdminDrawer board={board} projects={projects} refresh={refresh}
-        onClose={() => setEditor(null)} {...editor} />}
+        onClose={() => setEditor(null)} edit={editor.edit} />}
     </div>
   </ServerClock>;
 }

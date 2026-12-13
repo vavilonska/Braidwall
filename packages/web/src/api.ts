@@ -20,18 +20,20 @@ export function bindSession(identity: Identity, invalidate: () => void) {
   return () => { if (session === binding) session = null; };
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const current = session;
   const headers = new Headers({ Accept: 'application/json' });
   if (method !== 'GET') {
     headers.set('Content-Type', 'application/json');
     if (current?.identity.csrf) headers.set('X-Braidwall-CSRF', current.identity.csrf);
   }
+  const timeout = AbortSignal.timeout(30_000);
   const response = await fetch(`/api/v1${path}`, {
     method, headers, body: JSON.stringify(body), cache: 'no-store',
     mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
-    signal: AbortSignal.timeout(30_000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
+  signal?.throwIfAborted();
   if (!response.ok) {
     if (current && session === current && (response.status === 401 || response.status === 403)) {
       current.invalidate();
@@ -41,4 +43,19 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     throw new ApiError(response.status, data?.error || `请求失败 (${response.status})`, data?.conflicts);
   }
   return await response.json() as T;
+}
+
+// An HttpOnly cookie can change in another tab, even from admin to admin.
+// Recheck after a possibly delayed read, before exposing it to this drawer.
+export async function readAdmin<T>(path: string, signal: AbortSignal) {
+  const current = session;
+  if (current?.identity.role !== 'admin') throw new ApiError(403, '需要管理员会话。');
+  const value = await api<T>(path, 'GET', undefined, signal);
+  const user = await api<Identity | null>('/whoami?optional=1', 'GET', undefined, signal);
+  signal.throwIfAborted();
+  if (session !== current || user?.role !== 'admin' || user.csrf !== current.identity.csrf) {
+    if (session === current) current.invalidate();
+    throw new ApiError(403, '管理员会话已变更。');
+  }
+  return value;
 }

@@ -20,18 +20,23 @@ export interface Client {
   logout?: () => Promise<unknown>;
 }
 
+// The two unprefixed request secrets are 32 bytes encoded as unpadded base64url.
+export function containsCredential(text: string) {
+  return /bw_(?:act|join|key|tv|poll|claim)_|bw_session=|(?:poll|claim)[_-]?secret\b|(?<![a-z0-9_-])[a-z0-9_-]{43}(?![a-z0-9_-])/i.test(text);
+}
+
 export function message(error: unknown): string {
   if (error instanceof SyntaxError) return 'Invalid JSON.';
   const text = error instanceof z.ZodError
     ? error.issues.map(i => `${i.path.join('.') || 'Input'}: ${i.code}`).join('; ')
     : error instanceof Error ? error.message : 'Operation failed.';
-  return text.replace(/(?:bw_(?:act|join|key|tv)_|bw_session=)\S+/gi, '[redacted]');
+  return containsCredential(text) ? 'Operation failed; sensitive diagnostic suppressed.' : text;
 }
 
 // Untrusted free text can also contain a credential, even in an otherwise public response.
 export function publicJson(value: unknown) {
   const json = JSON.stringify(value);
-  if (/bw_(?:act|join|key|tv)_[A-Za-z0-9_-]+|bw_session=/i.test(json)) {
+  if (containsCredential(json)) {
     throw new Error('Response contains a credential; refusing to print it.');
   }
   return json;

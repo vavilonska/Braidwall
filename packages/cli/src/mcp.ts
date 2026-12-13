@@ -36,7 +36,7 @@ export async function serve(client: Client) {
     name, description,
     inputSchema: { ...z.toJSONSchema(input, { io: 'input', target: 'draft-7' }), type: 'object' as const },
   }));
-  const server = new Server({ name: 'braidwall', version: '1.1.0' }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'braidwall', version: '1.2.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: definitions }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {

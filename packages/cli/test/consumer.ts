@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TestContext } from 'node:test';
 
-export function consumer(t: TestContext) {
+export function consumer(t: TestContext, bundle?: Uint8Array) {
   const root = mkdtempSync(join(tmpdir(), 'braidwall consumer '));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'empty project');
@@ -15,7 +15,8 @@ export function consumer(t: TestContext) {
   const profiles = join(config, 'braidwall', 'profiles');
   mkdirSync(cwd);
   const entry = join(cwd, 'braidwall.mjs');
-  copyFileSync(new URL('../dist/braidwall.mjs', import.meta.url), entry);
+  if (bundle) writeFileSync(entry, bundle);
+  else copyFileSync(new URL('../dist/braidwall.mjs', import.meta.url), entry);
   assert.deepEqual(readdirSync(cwd), ['braidwall.mjs']);
   assert.equal(existsSync(join(root, 'node_modules')), false);
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -31,14 +32,32 @@ export function consumer(t: TestContext) {
     });
   }
 
-  interface Invocation { env?: NodeJS.ProcessEnv; stdin?: string; directory?: string }
-  async function run(args: string[], { env, stdin, directory }: Invocation = {}) {
+  interface Invocation {
+    env?: NodeJS.ProcessEnv; stdin?: string; directory?: string;
+    onPrompt?: (line: string, child: ChildProcess) => Promise<void>;
+  }
+  async function run(args: string[], { env, stdin, directory, onPrompt }: Invocation = {}) {
     const child = start(args, env, directory);
     const closed = once(child, 'close');
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const prompt = onPrompt && Promise.withResolvers<string>();
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      stderr += chunk;
+      if (prompt && stderr.includes('\n')) prompt.resolve(stderr.slice(0, stderr.indexOf('\n')));
+    });
     child.stdin.end(stdin);
+    if (prompt && onPrompt) {
+      try {
+        const first = await Promise.race([prompt.promise, closed.then(() => null)]);
+        assert.ok(first, 'CLI exited before showing the verification code');
+        await onPrompt(first, child);
+      } catch (error) {
+        child.kill();
+        await closed;
+        throw error;
+      }
+    }
     const [code, signal] = await closed;
     assert.equal(signal, null, 'CLI terminated by signal or timeout');
     const output = stdout + stderr;
@@ -63,17 +82,17 @@ export function consumer(t: TestContext) {
     return stderr;
   }
 
-  function verifyProfiles() {
+  function verifyProfiles(expected = 2) {
     const files = readdirSync(profiles);
-    assert.equal(files.length, 2);
+    assert.equal(files.length, expected);
     if (process.platform === 'win32') {
       const executable = join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       const script = `
         $ErrorActionPreference = 'Stop'
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $folder = [IO.DirectoryInfo]::new($env:BW_CHECK)
-        if (!$folder.GetAccessControl().AreAccessRulesProtected) {exit 2}
-        foreach ($file in @($folder) + $folder.GetFileSystemInfos()) {
+        if (!$folder.GetAccessControl().AreAccessRulesProtected -or !$folder.Parent.GetAccessControl().AreAccessRulesProtected) {exit 2}
+        foreach ($file in @($folder.Parent, $folder) + $folder.GetFileSystemInfos()) {
           $acl = $file.GetAccessControl()
           $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
           if (!$rules.Count) {exit 3}
@@ -83,6 +102,7 @@ export function consumer(t: TestContext) {
         }`;
       execFileSync(executable, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...env, BW_CHECK: profiles }, cwd, windowsHide: true });
     } else {
+      assert.equal(statSync(join(profiles, '..')).mode & 0o777, 0o700);
       assert.equal(statSync(profiles).mode & 0o777, 0o700);
       for (const file of files) assert.equal(statSync(join(profiles, file)).mode & 0o777, 0o600);
     }

@@ -4,13 +4,14 @@ import { z } from 'zod';
 import { maxJsonBytes } from '@braidwall/shared';
 import { createHub, registerAuth } from './auth.ts';
 import { rateLimiter } from './auth/rate-limit.ts';
+import { cleanupRequests, registerMachineRequests } from './auth/requests.ts';
 import { registerBoard } from './board.ts';
 import { connect } from './connection.ts';
 import { fail, RequestError, transaction, type Config, type Env } from './core.ts';
 import { seed } from './seed.ts';
 
-async function jsonBody(request: Request): Promise<Record<string, unknown>> {
-  if (Number(request.headers.get('content-length')) > maxJsonBytes) fail(413, 'Body too large');
+async function jsonBody(request: Request, limit = maxJsonBytes): Promise<Record<string, unknown>> {
+  if (Number(request.headers.get('content-length')) > limit) fail(413, 'Body too large');
   if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     fail(415, 'JSON body required');
   }
@@ -25,7 +26,7 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxJsonBytes) {
+      if (size > limit) {
         void reader.cancel();
         fail(413, 'Body too large');
       }
@@ -42,7 +43,8 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
 
 export function createApp(config: Config, withSeed = false) {
   const db = connect(config.dataDir);
-  const hub = createHub();
+  let cleanup: NodeJS.Timeout | undefined;
+  const hub = createHub(() => clearInterval(cleanup));
   const services = { db, hub, config, limit: rateLimiter(config.trustProxy) };
   const app = new Hono<Env>();
   app.use('*', async (c, next) => {
@@ -69,12 +71,13 @@ export function createApp(config: Config, withSeed = false) {
       }
       if (primary === 19) return c.json({ error: 'Conflicting record or reference' }, 409);
     }
-    // Do not log bodies, SQL values, credential-bearing headers or request URLs.
-    console.error('Request failed:', e.name, sqlite.code ?? '', e.stack?.split('\n')[1]);
+    // Even a stack's second line can contain arbitrary multiline error text.
+    console.error('Request failed:', typeof sqlite.errcode === 'number' ? `SQLite ${sqlite.errcode}` : 'internal error');
     return c.json({ error: 'Internal error' }, 500);
   });
 
   const api = new Hono<Env>();
+  registerMachineRequests(api, services, jsonBody);
   api.use('*', async (c, next) => {
     const body = ['GET', 'HEAD'].includes(c.req.method) ? {} : await jsonBody(c.req.raw);
     const match = c.req.header('If-Match');
@@ -90,6 +93,15 @@ export function createApp(config: Config, withSeed = false) {
   try {
     registerAuth(api, services);
     registerBoard(api, services);
+    cleanupRequests(db, Date.now());
+    cleanup = setInterval(() => {
+      try {
+        cleanupRequests(db, Date.now());
+      } catch {
+        // Expired rows remain inaccessible even if maintenance meets a busy writer.
+        console.error('Enrollment cleanup failed');
+      }
+    }, 60_000).unref();
     if (withSeed) transaction(db, () => seed(db));
   } catch (error) {
     hub.close();

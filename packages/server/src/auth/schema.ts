@@ -1,7 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { Config } from '../core.ts';
+import { createTables } from '../domain/store.ts';
+import { ensureObjects } from '../schema.ts';
+import { bootstrapPasswords } from './crypto.ts';
+import { initializeRequests, validateRequests, validProjects } from './request-schema.ts';
 
 // v1 left SQLite's application-managed user_version at zero.
-const schemaVersion = 1;
+const schemaVersion = 2;
 const permissions = {
   all_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
   can_create_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0,1))',
@@ -37,57 +42,69 @@ const tables: Table[] = [
   },
 ];
 
-// table_info reports columns in declaration order but omits CHECK, UNIQUE and
-// foreign keys. Match the complete known STRICT declarations, not a CHECK
-// substring that could occur inside a comment or a weaker expression.
-function normalized(sql: string) {
-  return sql.toLowerCase().replace(/\s+/g, '').replace('check(profile_version>=1)', 'check(profile_version>0)');
-}
+const indexes = [
+  'CREATE INDEX actor_projects_project ON actor_projects(project_id,actor_id)',
+  'CREATE INDEX session_expiry ON sessions(expires_at)',
+  'CREATE INDEX session_grant ON sessions(grant_id)',
+];
 
 function ensureTable(db: DatabaseSync, { name, columns, additions = {} }: Table, fresh: boolean, version: number) {
   const planned = Object.keys(additions);
   const present = fresh ? planned : db.prepare(`PRAGMA table_info(${name})`).all().map(row => String(row.name))
     .filter(column => Object.hasOwn(additions, column));
   const extra = present.map(column => `${column} ${additions[column]}`);
-  const expected = `CREATE TABLE ${name}(${[columns, ...extra].join(', ')}) STRICT`;
-  if (fresh) {
-    db.exec(expected);
-    return;
-  }
-  const sql = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").get(name)?.sql;
-  if (typeof sql !== 'string' || normalized(sql) !== normalized(expected)) {
-    throw new Error(`Incompatible authentication schema: ${name}`);
-  }
+  ensureObjects(db, fresh, [`CREATE TABLE ${name}(${[columns, ...extra].join(', ')}) STRICT`]);
   for (const column of planned) {
     if (present.includes(column)) continue;
-    if (version === schemaVersion) throw new Error(`Missing column in current schema: ${name}.${column}`);
+    // Only v1 (user_version=0) predates these columns. A 1 or 2 without
+    // every column is mislabeled, not a candidate for an automatic repair.
+    if (version !== 0) throw new Error(`Missing column in current schema: ${name}.${column}`);
     db.exec(`ALTER TABLE ${name} ADD COLUMN ${column} ${additions[column]}`);
   }
 }
 
-// Called under the auth initializer's BEGIN IMMEDIATE, before password bootstrap.
-export function initializeSchema(db: DatabaseSync): void {
-  if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
-  const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  if (version !== 0 && version !== schemaVersion) throw new Error(`Unsupported database schema version: ${version}`);
-  const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
-  for (const table of tables) ensureTable(db, table, fresh, version);
-  if (fresh) {
-    db.exec(`INSERT INTO actors(id,slug,name,color,icon,origin)
-      VALUES ('admin','admin','管理员','#38bdf8','user','admin');
-      CREATE INDEX actor_projects_project ON actor_projects(project_id,actor_id);
-      CREATE INDEX session_expiry ON sessions(expires_at);
-      CREATE INDEX session_grant ON sessions(grant_id);`);
-  }
-  if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
-  if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Database foreign key check failed');
-  if (!db.prepare("SELECT 1 FROM actors WHERE id='admin' AND origin='admin'").get() ||
-      db.prepare(`SELECT 1 FROM actors WHERE (origin<>'actor' AND (all_projects OR can_create_projects))
-        OR (all_projects AND EXISTS (SELECT 1 FROM actor_projects WHERE actor_id=actors.id))`).get() ||
-      db.prepare(`SELECT 1 FROM tokens WHERE NOT json_valid(projects) OR json_type(projects)<>'array'
-        OR (json_array_length(projects)=0)<>all_projects
-        OR ((all_projects OR can_create_projects) AND (kind<>'join' OR max_uses IS NOT 1))`).get()) {
+function validateAuth(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM actors WHERE id='admin' AND slug='admin' AND origin='admin' AND revoked=0").get() ||
+      db.prepare(`SELECT 1 FROM actors WHERE origin NOT IN ('admin','actor','key','snapshot')
+        OR (origin='admin' AND id<>'admin') OR revoked NOT IN (0,1)
+        OR (origin<>'actor' AND (all_projects OR can_create_projects
+          OR EXISTS (SELECT 1 FROM actor_secrets WHERE actor_id=actors.id)))
+        OR ((origin<>'actor' OR all_projects) AND EXISTS (SELECT 1 FROM actor_projects WHERE actor_id=actors.id))`).get() ||
+      db.prepare('SELECT 1 FROM actor_projects GROUP BY actor_id HAVING count(*)>512').get() ||
+      db.prepare(`SELECT 1 FROM tokens t WHERE kind NOT IN ('join','tv','write_key') OR revoked NOT IN (0,1)
+        OR uses_count<0 OR max_uses<1 OR uses_count>max_uses
+        OR (kind='tv' AND max_uses IS NOT 1) OR (kind='write_key' AND max_uses IS NOT NULL)
+        OR ((all_projects OR can_create_projects) AND (kind<>'join' OR max_uses IS NOT 1))
+        OR NOT json_valid(projects) OR json_type(projects)<>'array' OR json_array_length(projects)>512
+        OR (json_array_length(projects)=0)<>all_projects OR NOT (${validProjects('t.projects')})`).get() ||
+      db.prepare(`SELECT 1 FROM sessions s LEFT JOIN tokens t ON t.id=s.grant_id
+        WHERE s.role NOT IN ('admin','viewer','tv_session') OR (s.role='tv_session')<>(s.grant_id IS NOT NULL)
+          OR (s.role='tv_session' AND (t.kind<>'tv' OR t.revoked))`).get()) {
     throw new Error('Inconsistent authentication data');
   }
+}
+
+// The caller holds BEGIN IMMEDIATE through the final version stamp, including
+// board DDL, missing password bootstrap, and all cross-table checks.
+export function initializeSchema(db: DatabaseSync, config: Config): void {
+  if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
+  const version = db.prepare('PRAGMA user_version').get()!.user_version;
+  if (version !== 0 && version !== 1 && version !== schemaVersion) {
+    throw new Error(`Unsupported database schema version: ${version}`);
+  }
+  const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
+  for (const table of tables) ensureTable(db, table, fresh, version);
+  ensureObjects(db, fresh, indexes);
+  createTables(db, fresh);
+  if (fresh) {
+    db.exec(`INSERT INTO actors(id,slug,name,color,icon,origin)
+      VALUES ('admin','admin','管理员','#38bdf8','user','admin')`);
+  }
+  initializeRequests(db, version < schemaVersion);
+  bootstrapPasswords(db, config);
+  if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
+  if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Database foreign key check failed');
+  validateAuth(db);
+  validateRequests(db);
   if (version !== schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);
 }

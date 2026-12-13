@@ -3,13 +3,9 @@ import type { Actor, Grant, ManagedActor } from '@braidwall/shared';
 import { fail, transaction, type Principal, type Services } from '../core.ts';
 import { actorFrom, boardActors, nextVersion } from '../domain/store.ts';
 import { initializeSchema } from './schema.ts';
-import { bootstrapPasswords } from './crypto.ts';
 
 export function initialize({ db, config }: Services) {
-  transaction(db, () => {
-    initializeSchema(db);
-    bootstrapPasswords(db, config);
-  });
+  transaction(db, () => initializeSchema(db, config));
 }
 
 export const profiles = `SELECT a.*, (SELECT json_group_array(project_id ORDER BY project_id)

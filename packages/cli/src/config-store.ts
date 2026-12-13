@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
-  renameSync, rmSync, writeFileSync,
+  chmodSync, closeSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { id, profileName } from '@braidwall/shared';
 
@@ -26,14 +26,17 @@ const profileSchema = z.strictObject({
 });
 type Profile = z.output<typeof profileSchema>;
 
-function privateDirectory(path: string, create: boolean) {
-  if (create) {
+type DirectoryMode = 'inspect' | 'create' | 'read';
+
+function privateDirectory(path: string, mode: DirectoryMode) {
+  if (mode === 'create') {
     try { mkdirSync(path, { mode: 0o700 }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   }
   const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info && mode === 'inspect') return;
   if (!info?.isDirectory()) throw new Error('Missing or unsafe profile directory. Enroll first.');
-  if (process.platform !== 'win32') chmodSync(path, 0o700);
+  if (mode !== 'inspect' && process.platform !== 'win32') chmodSync(path, 0o700);
 }
 
 // Set an exact protected DACL, not an additive grant that leaves explicit third-party ACEs.
@@ -49,31 +52,42 @@ function restrictWindows(root: string) {
       $acl.SetAccessRuleProtection($true, $false)
       $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
       [IO.Directory]::SetAccessControl($path, $acl)
+      $check = [IO.Directory]::GetAccessControl($path)
+      $rules = $check.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+      if (!$check.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow') {exit 1}
     }`;
   execFileSync(join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], {
-      cwd: system32, windowsHide: true, stdio: 'ignore',
+      cwd: system32, windowsHide: true, stdio: 'ignore', timeout: 10_000,
       env: { SystemRoot: system, BW_PROFILE_ROOT: root, TEMP: process.env.TEMP, USERPROFILE: process.env.USERPROFILE },
     });
 }
 
-function profilePath(name: string, create: boolean) {
+function profilePath(name: string, mode: DirectoryMode) {
   profileName.parse(name);
   const windows = process.platform === 'win32';
-  const base = windows ? process.env.LOCALAPPDATA : process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  if (!base || !isAbsolute(base)) throw new Error('A local absolute configuration directory is required.');
-  if (create) mkdirSync(base, { recursive: true, mode: 0o700 });
+  const config = windows ? process.env.LOCALAPPDATA : process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  if (!config || !isAbsolute(config) || (windows && !/^[a-z]:[\\/]/i.test(config))) {
+    throw new Error('A local absolute configuration directory is required.');
+  }
+  const base = resolve(config);
+  // Reject links and junctions before mkdir or ACL changes, including in the configured base.
+  for (let here = base; dirname(here) !== here; here = dirname(here)) {
+    const info = lstatSync(here, { throwIfNoEntry: false });
+    if (info && !info.isDirectory()) throw new Error('Unsafe configuration directory.');
+  }
+  if (mode === 'create') mkdirSync(base, { recursive: true, mode: 0o700 });
   const root = join(base, 'braidwall');
   const directory = join(root, 'profiles');
-  privateDirectory(root, create);
-  privateDirectory(directory, create);
-  if (windows && create) restrictWindows(root);
+  privateDirectory(root, mode);
+  privateDirectory(directory, mode);
+  if (windows && mode === 'create') restrictWindows(root);
   // The filename also serializes case-only competitors on case-sensitive volumes.
   return join(directory, name.toLowerCase() + '.json');
 }
 
 export function readProfile(name: string): Profile {
-  const path = profilePath(name, false);
+  const path = profilePath(name, 'read');
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info?.isFile() || info.nlink !== 1) throw new Error('Missing or unsafe profile. Enroll first.');
   if (process.platform !== 'win32') chmodSync(path, 0o600);
@@ -87,29 +101,65 @@ export function writeJson(path: string, data: unknown) {
 }
 
 export function writeAtomic(path: string, text: string) {
+  publish(path, text, true);
+}
+
+function publish(path: string, text: string, replace: boolean) {
   const temp = `${path}.${randomUUID()}.tmp`;
   const fd = openSync(temp, 'wx', 0o600);
+  let moved = false;
   try {
     try {
+      if (process.platform !== 'win32') fchmodSync(fd, 0o600);
       writeFileSync(fd, text);
       fsyncSync(fd);
     } finally { closeSync(fd); }
-    renameSync(temp, path);
-  } finally { rmSync(temp, { force: true }); }
+    if (replace) {
+      renameSync(temp, path);
+      moved = true;
+    } else {
+      // Atomic create-only publication; rename could replace an external profile.
+      linkSync(temp, path);
+    }
+  } finally {
+    if (!moved) unlinkSync(temp);
+  }
+}
+
+function requireVacant(path: string) {
+  if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Profile already exists (names may not differ only by case).');
+}
+
+// No creation, permission changes or reservation while the user waits for approval or types a Join token.
+export function preflightProfile(name: string) {
+  const path = profilePath(name, 'inspect');
+  requireVacant(path);
+  if (lstatSync(path + '.lock', { throwIfNoEntry: false })) throw new Error('Profile registration in progress.');
 }
 
 export async function enrollProfile<T>(name: string, enroll: () => Promise<{ profile: Profile; result: T }>) {
-  const path = profilePath(name, true);
+  const path = profilePath(name, 'create');
   const lock = path + '.lock';
-  try { closeSync(openSync(lock, 'wx', 0o600)); }
+  let fd: number;
+  try { fd = openSync(lock, 'wx', 0o600); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('Profile registration in progress.');
     throw error;
   }
+  // A manually removed and recreated lock is not ours to release.
+  const ownsLock = () => {
+    const held = fstatSync(fd, { bigint: true });
+    const current = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    return current?.dev === held.dev && current.ino === held.ino;
+  };
   try {
-    if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Profile already exists (names may not differ only by case).');
+    requireVacant(path);
     const { profile, result } = await enroll();
-    writeJson(path, profileSchema.parse(profile));
+    if (profilePath(name, 'inspect') !== path || !ownsLock()) throw new Error('Profile directory or lock changed.');
+    publish(path, JSON.stringify(profileSchema.parse(profile), null, 2) + '\n', false);
     return result;
-  } finally { rmSync(lock, { force: true }); }
+  } finally {
+    try { if (ownsLock()) unlinkSync(lock); }
+    finally { closeSync(fd); }
+  }
 }

@@ -23,6 +23,7 @@ interface Subscription {
 class StreamHub implements Hub {
   private clients = new Set<Subscription>();
   private pulse?: NodeJS.Timeout;
+  onClose?: () => void;
   private closed = false;
   isPublished!: (projectId: string) => boolean;
 
@@ -105,12 +106,15 @@ class StreamHub implements Hub {
 
   close() {
     this.closed = true;
+    this.onClose?.();
     for (const client of this.clients) this.end(client);
   }
 }
 
-export function createHub(): Hub {
-  return new StreamHub();
+export function createHub(onClose?: () => void): Hub {
+  const hub = new StreamHub();
+  hub.onClose = onClose;
+  return hub;
 }
 
 export function registerStream(app: Hono<Env>, { db, hub }: Services) {

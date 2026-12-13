@@ -38,7 +38,8 @@
 .adm-stack, .adm-grid, .adm-nav { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .adm-stack .adm-stack { gap: 12px; }
 .adm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.adm-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.adm-nav { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.adm-window { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .adm-nav button { padding-inline: 4px; background: transparent; border-color: transparent; color: var(--muted); }
 .adm-nav button:hover { background-color: var(--panel); color: var(--text); }
 .adm-toolbar, .adm-actions, .adm-chips, .adm-scope, .adm-notice { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -87,7 +88,8 @@
 .adm-warning button { margin: 6px 0 0 6px; }
 @media (max-width: 600px) {
   .adm-grid { grid-template-columns: minmax(0, 1fr); }
-  .adm-nav { gap: 3px; }
+  .adm-window { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .adm-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; }
   .adm-nav button { flex-direction: column; gap: 3px; padding: 6px 2px; font-size: 13px; }
   .adm-root :is(input, select, textarea) { font-size: 16px; }
   .adm-root button, .adm-root .adm-check { min-height: 44px; }

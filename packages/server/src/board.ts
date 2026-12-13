@@ -9,7 +9,7 @@ import {
   advanceRun, createProject, deleteLane, deleteNode, patchProject, writeLane, writeNode, writeRun, type Write,
 } from './domain/mutations.ts';
 import {
-  board, checkCapacity, conflict, consistentRead, createTables, getProject, nextVersion, projects, snapshot,
+  board, checkCapacity, conflict, consistentRead, getProject, nextVersion, projects, snapshot,
 } from './domain/store.ts';
 import { importSnapshot, preview } from './domain/snapshots.ts';
 export { seedProject } from './domain/snapshots.ts';
@@ -115,7 +115,6 @@ function mutate(c: Context<Env>, services: Services, operation: string, perform?
 
 export function registerBoard(app: Hono<Env>, services: Services): void {
   const { db } = services;
-  createTables(db);
   const root = '/projects/:pid';
   const read = (c: Context<Env>, access: Access, projectView: (p: Project) => object) => {
     const pid = id.parse(c.req.param('pid'));

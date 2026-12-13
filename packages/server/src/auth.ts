@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import { actorColor, actorSchema, color, icon, id, slug, version, type Actor } from '@braidwall/shared';
+import { actorSchema, color, id, version } from '@braidwall/shared';
 import { fail, transaction, type Env, type Services } from './core.ts';
 import { digest, randomSecret } from './auth/crypto.ts';
 import { adminOnly, currentPrincipal, middleware } from './auth/middleware.ts';
 import { changePassword, consume, login, logout, pair, publicIdentity } from './auth/sessions.ts';
-import { bindProjects, grantFields, grantRecord, initialize, insertActor, managedActor, profileChange, profiles } from './auth/store.ts';
+import { bindProjects, grantFields, grantRecord, initialize, managedActor, profileChange, profiles } from './auth/store.ts';
+import { activeProjects, identityFields, issueActor, projectIds } from './auth/enrollment.ts';
+import { registerRequestAdmin } from './auth/requests.ts';
 import { nextVersion } from './domain/store.ts';
 import { registerStream } from './sse.ts';
 
@@ -17,9 +19,8 @@ const role = z.enum(['admin', 'viewer']);
 const secret = z.string().min(1).max(1024);
 const name = actorSchema.shape.name;
 const enroll = z.strictObject({
-  token: secret, slug, name, color: color.optional(), icon: icon.optional(), supportsAllProjects: z.boolean().optional(),
+  token: secret, ...identityFields, supportsAllProjects: z.boolean().optional(),
 });
-const projectIds = z.array(id).max(512).refine(items => new Set(items).size === items.length);
 const permissions = { allProjects: z.boolean().optional(), canCreateProjects: z.boolean().optional() };
 const profile = z.strictObject({
   name: name.optional(), color: color.optional(), revoked: z.literal(true).optional(),
@@ -38,9 +39,11 @@ const grant = z.strictObject({
 
 function checkProjects({ db }: Services, ids: string[], existing: string[] = []) {
   if (!ids.length) return;
-  const keep = new Set(existing);
-  const active = db.prepare('SELECT 1 FROM projects WHERE id=? AND archived=0');
-  if (ids.some(id => !keep.has(id) && !active.get(id))) fail(400, 'Unknown or archived project');
+  if (existing.length) {
+    const keep = new Set(existing);
+    ids = ids.filter(id => !keep.has(id));
+  }
+  if (!activeProjects(db, ids)) fail(400, 'Unknown or archived project');
 }
 
 function registerGrants(app: Hono<Env>, services: Services) {
@@ -163,19 +166,9 @@ export function registerAuth(app: Hono<Env>, services: Services) {
     const input = enroll.parse(c.get('body'));
     limit(c, 'join', input.token);
     const result = profileChange(services, observe => {
-      const { projects, allProjects, canCreateProjects } = consume(db, 'join', input.token);
-      if (allProjects && !input.supportsAllProjects) fail(400, 'Upgrade client for all-project enrollment');
-      const actor: Actor = {
-        id: randomUUID(), slug: input.slug, name: input.name, color: input.color ?? actorColor(input.slug),
-        icon: input.icon ?? 'bot', origin: 'actor', revoked: false,
-      };
-      // The unique index rejects collisions; the same transaction rolls back the use.
-      if (projects.length) observe([actor.id], projects);
-      insertActor(db, actor, allProjects, canCreateProjects);
-      const token = `bw_act_${randomSecret()}`;
-      db.prepare('INSERT INTO actor_secrets(actor_id,digest) VALUES (?,?)').run(actor.id, digest(token));
-      bindProjects(db, actor.id, projects);
-      return { actor, token, allProjects, canCreateProjects, projects: allProjects ? null : projects };
+      const grant = consume(db, 'join', input.token);
+      if (grant.allProjects && !input.supportsAllProjects) fail(400, 'Upgrade client for all-project enrollment');
+      return issueActor(db, observe, input, grant);
     });
     return c.json(result);
   });
@@ -192,5 +185,6 @@ export function registerAuth(app: Hono<Env>, services: Services) {
   });
   registerGrants(app, services);
   registerProfiles(app, services);
+  registerRequestAdmin(app, services);
   registerStream(app, services);
 }
