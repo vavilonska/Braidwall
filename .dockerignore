@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+.git
+.env*
+data
+.tmp
+**/*.sqlite*
+**/*.db*
+**/*.log
+**/.braidwall.json
+**/braidwall.snapshot.json

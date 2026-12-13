@@ -1,0 +1,16 @@
+services:
+  braidwall:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      BRAIDWALL_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    volumes:
+      - braidwall-data:/data
+volumes:
+  braidwall-data:

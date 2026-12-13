@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { actorColor, artifactUrl, color, duration, icon, isStale, localDate, nowSchema, profileName, status } from '../src/index.ts';
+import { randomUUID } from 'node:crypto';
+
+test('only web links become anchors; untrusted styles, icon names and reserved profiles fail closed', () => {
+  for (const value of ['javascript:alert(1)', 'file:///tmp/readme', 'data:text/html,<script>', 'notes/entry.md', '//example.org', '<b>markup</b>']) {
+    assert.equal(artifactUrl(value), null);
+  }
+  assert.equal(artifactUrl('https://example.org/a b'), 'https://example.org/a%20b');
+  assert.equal(artifactUrl('http://localhost:8080'), 'http://localhost:8080/');
+  for (const value of ['#000', '#12345678', 'red', '#000000;background:url(x)']) assert.ok(!color.safeParse(value).success);
+  assert.ok(!icon.safeParse('<svg onload=alert(1)>').success);
+  for (const key of ['A', 'B', '维护组']) assert.ok(color.safeParse(actorColor(key)).success);
+  for (const value of ['CON', 'Prn', 'COM1', 'aux', 'LPT9', 'NUL', '..', 'a/b', 'A\\B', 'q:', 'key.']) assert.ok(!profileName.safeParse(value).success);
+  assert.equal(status.parse('forward'), 'running');
+});
+
+test('elapsed and stale transitions use server instants; date changes at local midnight', () => {
+  const run = nowSchema.parse({
+    runId: randomUUID(), laneId: null, slug: 'live', title: 'Run', submittedBy: 'one', actors: ['one'],
+    summary: '', version: 1, startedAt: 123, lastHeartbeatAt: 456, staleAfterSec: 12,
+  });
+  assert.equal(isStale(run, 12455), false);
+  assert.equal(isStale(run, 12456), true);
+  assert.equal(duration(90061000), '1天1小时');
+  const midnight = new Date(2028, 2, 1).getTime();
+  assert.equal(localDate(midnight - 1), '2028-02-29');
+  assert.equal(localDate(midnight), '2028-03-01');
+});

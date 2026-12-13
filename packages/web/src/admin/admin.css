@@ -1,0 +1,96 @@
+.adm-root {
+  color: var(--text);
+  color-scheme: dark;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  --adm-tint: color-mix(in srgb, var(--accent) 11%, var(--panel));
+  --adm-alert: color-mix(in srgb, var(--danger) 9%, var(--panel));
+}
+.adm-root :where(fieldset, legend, h3, p, pre) { margin: 0; padding: 0; }
+.adm-root :where(fieldset, section, div, label, button, input, textarea, select) { min-width: 0; }
+.adm-root fieldset { border: none; min-inline-size: 0; }
+.adm-root legend { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+.adm-root h3 { font-size: 16px; font-weight: 650; }
+.adm-root :where(form, div) + h3 { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 6px; }
+.adm-root svg { flex: none; }
+.adm-root a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.adm-root code, .adm-root textarea[readonly], .adm-root input[name="slug"] {
+  font-family: ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.adm-root button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; white-space: normal; }
+.adm-root button[aria-pressed="true"] { color: var(--accent); background: var(--adm-tint); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.adm-root .adm-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+.adm-root .adm-danger:enabled:hover { background: var(--adm-alert); }
+.adm-root :is(button, input, textarea, select):disabled { opacity: .62; cursor: not-allowed; }
+.adm-root :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.adm-root .adm-toolbar:focus { outline: none; }
+.adm-root :is(label, summary) { color: var(--muted); font-size: 13px; }
+.adm-root label { display: flex; flex-direction: column; gap: 5px; }
+.adm-root :is(input, select, textarea) { box-sizing: border-box; max-width: 100%; width: 100%; min-height: 40px; font-size: 14px; color: var(--text); }
+.adm-root :is(input, select, textarea)[readonly] { background-color: var(--bg); }
+.adm-root input[type="color"] { padding: 5px; }
+.adm-root input[type="file"]::file-selector-button { color: var(--accent); margin-right: 8px; cursor: pointer; }
+.adm-root textarea { resize: vertical; line-height: 1.5; }
+.adm-root .adm-check { flex-direction: row; align-items: center; gap: 10px; padding-block: 4px; min-height: 36px; color: var(--text); cursor: pointer; }
+.adm-check input[type="checkbox"] { flex: none; width: 17px; height: 17px; min-height: 0; accent-color: var(--accent); }
+.adm-stack, .adm-grid, .adm-nav { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.adm-stack .adm-stack { gap: 12px; }
+.adm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.adm-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.adm-nav button { padding-inline: 4px; background: transparent; border-color: transparent; color: var(--muted); }
+.adm-nav button:hover { background-color: var(--panel); color: var(--text); }
+.adm-toolbar, .adm-actions, .adm-chips, .adm-scope, .adm-notice { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.adm-toolbar :is(input[type="search"], textarea) { flex: 1 1 130px; }
+.adm-toolbar strong { flex: 1 1 130px; text-align: right; }
+.adm-toolbar a { margin-inline-end: 8px; }
+.adm-actions { justify-content: flex-end; padding-top: 4px; }
+.adm-actions .adm-danger:first-child { margin-inline-end: auto; }
+.adm-scope { color: var(--muted); }
+.adm-scope strong { color: var(--text); }
+.adm-grow { flex: 1 1 0; }
+.adm-info { display: block; color: var(--muted); font-size: 13px; line-height: 1.65; font-weight: 400; }
+.adm-empty { color: var(--muted); text-align: center; padding: 24px 12px; }
+.adm-list { border-radius: 10px; background: var(--panel); }
+.adm-root .adm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+  width: 100%;
+  padding: 12px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+}
+.adm-row + .adm-row { border-top: 1px solid var(--line); }
+.adm-root button.adm-row:hover { background: var(--adm-tint); }
+.adm-row > svg { color: var(--muted); }
+.adm-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.adm-refs summary { cursor: pointer; color: var(--accent); padding-block: 6px; }
+.adm-chips button { max-width: 100%; padding: 4px 8px; font-size: 13px; text-align: start; }
+.adm-chips:empty { display: none; }
+.adm-options, .adm-json, .adm-notice .adm-grow { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
+.adm-options { padding: 4px; max-height: 200px; }
+.adm-options button { border: 0; width: 100%; text-align: start; justify-content: flex-start; background: transparent; }
+.adm-options button:hover { background: var(--panel); }
+.adm-json { max-height: 32dvh; background: var(--bg); white-space: pre-wrap; font-size: 13px; }
+.adm-download { display: flex; gap: 6px; align-items: center; }
+.adm-json, .adm-notice, .adm-warning, .adm-receipt { border-radius: 10px; padding: 12px; border: 1px solid var(--line); }
+.adm-notice, .adm-receipt { background: var(--panel); border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
+.adm-notice { position: sticky; bottom: 0; margin-top: 12px; color: var(--success); z-index: 1; }
+.adm-notice .adm-grow { white-space: pre-wrap; max-height: 25dvh; }
+.adm-notice button { min-height: 32px; padding: 6px; }
+.adm-warning { color: var(--danger); background: var(--adm-alert); border-color: color-mix(in srgb, var(--danger) 50%, var(--line)); }
+.adm-warning button { margin: 6px 0 0 6px; }
+@media (max-width: 600px) {
+  .adm-grid { grid-template-columns: minmax(0, 1fr); }
+  .adm-nav { gap: 3px; }
+  .adm-nav button { flex-direction: column; gap: 3px; padding: 6px 2px; font-size: 13px; }
+  .adm-root :is(input, select, textarea) { font-size: 16px; }
+  .adm-root button, .adm-root .adm-check { min-height: 44px; }
+  .adm-root .adm-row { padding: 10px; }
+  .adm-notice { bottom: env(safe-area-inset-bottom, 0); }
+}

@@ -1,0 +1,41 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { Identity } from '@braidwall/shared';
+
+export type Principal = Identity & { key: string; sessionId?: string; grantId?: string; displayName?: string };
+export type Env = { Variables: { principal: Principal; body: Record<string, unknown> } };
+export type Config = {
+  publicUrl: string; host: string; port: number; open: boolean; trustProxy: boolean;
+  adminPassword?: string; viewPassword?: string; dataDir: string;
+};
+export interface Hub {
+  publish(projectId: string, boardVersion: number): void;
+  revoke(sessionIds: string[]): void;
+  close(): void;
+}
+export type Services = { db: DatabaseSync; config: Config; hub: Hub };
+
+export class RequestError extends Error {
+  status: number;
+  conflicts?: string[];
+  constructor(status: number, message: string, conflicts?: string[]) {
+    super(message);
+    this.status = status;
+    this.conflicts = conflicts;
+  }
+}
+export function fail(status: number, message: string, conflicts?: string[]): never {
+  throw new RequestError(status, message, conflicts);
+}
+
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    if (result instanceof Promise) throw new TypeError('Write transactions must be synchronous');
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
