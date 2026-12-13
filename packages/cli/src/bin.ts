@@ -19,6 +19,7 @@ function once(value: string, previous?: string) {
 }
 
 const cli = new Command('braidwall')
+  .configureOutput({ outputError: (text, write) => write(message(new Error(text))) })
   .description('Braidwall CLI. Use an explicit profile or BRAIDWALL_URL + BRAIDWALL_TOKEN (+ BRAIDWALL_ACTOR for write keys).')
   .option('--profile <name>', 'exact local profile name', once)
   .option('--project <id>', 'project ID (must match any repository link)', once)
@@ -37,7 +38,7 @@ for (const [command, description, run] of [
   cli.command(command).description(`${description} Requires --profile and --url.`)
     .requiredOption('--slug <slug>', 'new actor slug', once).requiredOption('--name <name>', 'actor name', once)
     .option('--color <hex>', 'actor color', once).option('--icon <icon>', 'actor icon', once)
-    .action(async fields => { console.log(await run(repository(), options(), fields)); });
+    .action(async fields => { console.log(await run(options(), fields)); });
 }
 
 cli.command('whoami').description('Verify credentials and print the current actor and project scope.')

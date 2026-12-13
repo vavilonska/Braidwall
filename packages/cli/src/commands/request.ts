@@ -2,7 +2,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import type { Options } from '../client.ts';
 import { enrollProfile } from '../config-store.ts';
-import type { Repository } from '../repository.ts';
 import { enrollmentResult, prepareEnrollment } from './enroll.ts';
 
 const pollInterval = 5_000;
@@ -84,23 +83,30 @@ async function waitForApproval(url: string, requestId: string, pollSecret: strin
   }
 }
 
-export async function request(repo: Repository, opts: Options, input: unknown) {
+export async function request(opts: Options, input: unknown) {
   if (opts.project !== undefined || opts.idempotencyKey !== undefined ||
       Object.keys(process.env).some(key => /^BRAIDWALL_(?:.*(?:TOKEN|PASSWORD|SECRET)|PROFILE|ACTOR|URL|COOKIE|CSRF)$/i.test(key))) {
     throw new Error('Use request with an explicit site and profile only. Remove other credentials and project options.');
   }
-  const target = prepareEnrollment(repo, opts, input);
-  const site = new URL(target.serverUrl);
-  if (site.protocol !== 'https:' && !/^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(site.hostname)) {
-    throw new Error('Use HTTPS outside the local loopback interface.');
-  }
-  const url = `${target.serverUrl}/api/v1/auth/requests`;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   const { signal } = controller;
   process.on('SIGINT', cancel);
   let claiming = false;
   try {
+    // Repository discovery and profile inspection can raise OS errors containing private paths.
+    const target = prepareEnrollment(opts, input);
+    const site = new URL(target.serverUrl);
+    if (site.protocol !== 'https:' && !/^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(site.hostname)) {
+      throw new RequestError('Use HTTPS outside the local loopback interface.');
+    }
+    // Don't submit a pasted 32-byte proof as a public display name. This is
+    // local to new requests, never a length restriction on stored identities.
+    const name = target.fields.name;
+    if (name.length === 43 && Buffer.from(name, 'base64url').toString('base64url') === name) {
+      throw new RequestError('Use a display name, not a credential.');
+    }
+    const url = `${target.serverUrl}/api/v1/auth/requests`;
     // Count transit time against the server's remaining TTL without relying on synchronized clocks.
     const start = performance.now();
     const response = await post(url, { ...target.fields, supportsAllProjects: true }, signal);

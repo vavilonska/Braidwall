@@ -3,7 +3,7 @@ import { actorSchema, slug } from '@braidwall/shared';
 import { containsCredential, explicitUrl, http, publicJson, type Options } from '../client.ts';
 import { enrollProfile, preflightProfile, projectIds } from '../config-store.ts';
 import { secret } from '../secret.ts';
-import type { Repository } from '../repository.ts';
+import { repository } from '../repository.ts';
 
 const actorInput = actorSchema.pick({ name: true, color: true, icon: true })
   .partial({ color: true, icon: true }).extend({ slug });
@@ -14,10 +14,10 @@ export interface EnrollmentTarget {
   fields: z.output<typeof actorInput>;
 }
 
-export function prepareEnrollment(repo: Repository, opts: Options, input: unknown): EnrollmentTarget {
+export function prepareEnrollment(opts: Options, input: unknown): EnrollmentTarget {
   const name = opts.profile;
   if (!name || opts.admin) throw new Error('Registration requires --profile NAME and --url ORIGIN, without --admin.');
-  const serverUrl = explicitUrl(repo, opts);
+  const serverUrl = explicitUrl(repository(), opts);
   if (containsCredential(serverUrl)) throw new Error('Unsafe server origin.');
   const fields = actorInput.parse(input);
   preflightProfile(name);
@@ -52,8 +52,8 @@ export function enrollmentResult(target: EnrollmentTarget, data: unknown, secret
   return { profile: { name, serverUrl, actorId: actor.id, token, projects }, result };
 }
 
-export async function enroll(repo: Repository, opts: Options, input: unknown) {
-  const target = prepareEnrollment(repo, opts, input);
+export async function enroll(opts: Options, input: unknown) {
+  const target = prepareEnrollment(opts, input);
   const token = await secret('BRAIDWALL_JOIN_TOKEN', 'Join Token');
   return enrollProfile(target.name, async () => {
     try {

@@ -20,9 +20,10 @@ export interface Client {
   logout?: () => Promise<unknown>;
 }
 
-// The two unprefixed request secrets are 32 bytes encoded as unpadded base64url.
+// Bare Base64URL also describes valid profile names, slugs and public IDs.
+// The request process additionally checks its actual secrets before publication.
 export function containsCredential(text: string) {
-  return /bw_(?:act|join|key|tv|poll|claim)_|bw_session=|(?:poll|claim)[_-]?secret\b|(?<![a-z0-9_-])[a-z0-9_-]{43}(?![a-z0-9_-])/i.test(text);
+  return /bw_(?:act|join|key|tv|poll|claim)_|bw_session=|--(?:poll|claim)[_-]?secret\b|(?:poll|claim)[_-]?secret["']?\s*[:=]/i.test(text);
 }
 
 export function message(error: unknown): string {
@@ -30,7 +31,8 @@ export function message(error: unknown): string {
   const text = error instanceof z.ZodError
     ? error.issues.map(i => `${i.path.join('.') || 'Input'}: ${i.code}`).join('; ')
     : error instanceof Error ? error.message : 'Operation failed.';
-  return containsCredential(text) ? 'Operation failed; sensitive diagnostic suppressed.' : text;
+  return containsCredential(text) || /(?<![a-z0-9_-])[a-z0-9_-]{43}(?![a-z0-9_-])/i.test(text)
+    ? 'Operation failed; sensitive diagnostic suppressed.' : text;
 }
 
 // Untrusted free text can also contain a credential, even in an otherwise public response.

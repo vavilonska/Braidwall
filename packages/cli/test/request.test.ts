@@ -194,6 +194,37 @@ test('HTTP Agent Kit: both release digests, standalone approval, old profile reu
   assert.ok(readFileSync(legacy).equals(original));
 });
 
+test('legacy 43-character profile and public IDs remain usable in packaged CLI and MCP', async t => {
+  const { f, admin } = await site(t);
+  const app = consumer(t);
+  const name = 'worker-00000000-0000-4000-8000-00000000000f';
+  // Also cover a slug that happens to be a canonical Base64URL encoding.
+  const slug = 'worker-00000000-0000-4000-8000-000000000000';
+  const project = await admin<Project>('/projects', { slug, name });
+  const joinToken = await admin<{ token: string }>('/tokens', { kind: 'join', projects: [project.id] });
+  const response = await f.request('/auth/enroll', { body: { token: joinToken.token, slug, name } });
+  assert.equal(response.status, 200);
+  const { actor, token } = await response.json() as { actor: Actor; token: string };
+  const path = join(app.profiles, `${name}.json`);
+  const original = JSON.stringify({ name, serverUrl: f.origin, actorId: actor.id, token, projects: [project.id] });
+  mkdirSync(app.profiles, { recursive: true });
+  writeFileSync(path, original, { flag: 'wx', mode: 0o600 });
+  const profile = ['--profile', name];
+  const scope = [...profile, '--project', project.id];
+  assert.equal((await app.ok<Identity>([...profile, 'whoami'])).actor?.slug, slug);
+  assert.equal((await app.ok<Board>([...scope, 'project', 'board'])).project.name, name);
+  await app.mcp<ToolReply>(scope, async rpc => {
+    const call = async (name: string) => {
+      const reply = await rpc('tools/call', { name, arguments: {} });
+      assert.ok(!reply.isError);
+      return JSON.parse(reply.content[0].text);
+    };
+    assert.equal((await call('whoami')).actor.slug, slug);
+    assert.equal((await call('board')).project.slug, slug);
+  });
+  assert.ok(readFileSync(path, 'utf8') === original);
+});
+
 test('after a real claim: lost HTTP reply, failed fsync and interrupted success output never cause a second claim', async t => {
   const { admin, pending, approve, relay } = await site(t);
   const app = consumer(t);
@@ -296,6 +327,24 @@ test('request preflight rejects mismatched sites, ambiguous credentials and unsa
   writeFileSync(hints, JSON.stringify({ serverUrl: origin }));
   const base = args(origin, 'guarded');
   const value = secret();
+  for (const [method, file] of [['readFileSync', '.braidwall.json'], ['lstatSync', 'guarded.json']]) {
+    const env = inject(`
+      import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      import {basename} from 'node:path';
+      const original = fs.${method};
+      fs.${method} = (path, ...rest) => {
+        if (typeof path === 'string' && basename(path) === '${file}') {
+          fs.writeFileSync('fault-${method}', 'observed');
+          throw new Error('EACCES private-read-error: ' + path);
+        }
+        return original(path, ...rest);
+      };
+      syncBuiltinESMExports();`);
+    const error = await app.reject(base, { env });
+    assert.ok(existsSync(join(app.cwd, `fault-${method}`)));
+    assert.ok(!error.includes(app.root) && !error.includes(file));
+    assert.doesNotMatch(error, /EACCES|private-read-error/);
+  }
   const invalid = [
     [...base, '--admin'], [...base, '--display-name', 'alias'], args(origin, '../escape', 'unsafe'),
     args(origin, 'CON'), args(origin + '/unsafe/..', 'path'),
