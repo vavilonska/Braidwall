@@ -6,7 +6,7 @@ import { digest } from './crypto.ts';
 
 interface Bucket { count: number; until: number }
 
-export type RateLimiter = (c: Context<Env>, kind: 'login' | 'tv' | 'join' | 'write_key', credential: string) => void;
+export type RateLimiter = (c: Context<Env>, kind: 'login' | 'tv' | 'join' | 'write_key' | 'project.create', credential: string) => void;
 export function rateLimiter(trustProxy: boolean): RateLimiter {
   const buckets = new Map<string, Bucket>();
   function take(c: Context<Env>, key: string, max: number) {
@@ -22,7 +22,10 @@ export function rateLimiter(trustProxy: boolean): RateLimiter {
       if (bucket.until > now) break;
       buckets.delete(id);
     }
-    if (buckets.size >= 8192) fail(429, 'Too many requests');
+    if (buckets.size >= 8192) {
+      c.header('Retry-After', '60');
+      fail(429, 'Too many requests');
+    }
     buckets.set(key, { count: 1, until: now + 60_000 });
   }
   return (c, kind, credential) => {

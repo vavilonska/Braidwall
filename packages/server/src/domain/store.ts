@@ -159,8 +159,8 @@ export function saveHistorical(db: DatabaseSync, actors: Actor[]) {
   for (const a of actors) insert.run(a.id, a.slug, a.name, a.color, a.icon, Number(a.revoked));
 }
 
-// This roster records attribution, never project access. Only auth's actor_projects
-// relation can grant credentials access to a project.
+// Historical attribution never grants access. Dynamic access alone also
+// doesn't make somebody an author or a candidate for third-party attribution.
 export function rememberActors(db: DatabaseSync, pid: string, ids: string[]) {
   if (!ids.length) return;
   db.prepare(`INSERT OR IGNORE INTO project_authors(project_id,actor_id) SELECT ?,value FROM json_each(?)`)
@@ -178,12 +178,8 @@ export function attribute(db: DatabaseSync, pid: string, owner: string, ids: str
   rememberActors(db, pid, [owner, ...ids]);
 }
 
-export function snapshot(db: DatabaseSync, project: Project): Snapshot {
-  const pid = project.id;
+function records(db: DatabaseSync, pid: string) {
   return {
-    schema: 'braidwall.snapshot/v1', project,
-    actors: db.prepare(`SELECT a.id,a.slug,a.name,a.color,a.icon,a.origin,a.revoked FROM actors a
-      JOIN project_authors pa ON pa.actor_id=a.id WHERE pa.project_id=? ORDER BY a.id`).all(pid).map(actorFrom),
     lanes: db.prepare('SELECT payload FROM lanes WHERE project_id=? ORDER BY slug').all(pid).map(decode<Lane>),
     nodes: db.prepare('SELECT payload FROM nodes WHERE project_id=? ORDER BY slug').all(pid).map(decode<WallNode>),
     now: db.prepare("SELECT payload FROM now_items WHERE project_id=? AND state='active' ORDER BY slug")
@@ -191,16 +187,29 @@ export function snapshot(db: DatabaseSync, project: Project): Snapshot {
   };
 }
 
+export function snapshot(db: DatabaseSync, project: Project): Snapshot {
+  const actors = db.prepare(`SELECT a.id,a.slug,a.name,a.color,a.icon,a.origin,a.revoked FROM actors a
+    JOIN project_authors pa ON pa.actor_id=a.id WHERE pa.project_id=? ORDER BY a.id`).all(project.id).map(actorFrom);
+  return { schema: 'braidwall.snapshot/v1', project, actors, ...records(db, project.id) };
+}
+
+// Keep every author; only fill spare slots with explicit members and admin.
+// Apply any observation filter *after* truncation so displacement is visible.
+export function boardActors(db: DatabaseSync, pid: string, observe?: string) {
+  return db.prepare(`WITH roster AS (
+      SELECT actor_id, 0 AS tier FROM project_authors WHERE project_id=?
+      UNION ALL
+      SELECT actor_id, 1 FROM (SELECT actor_id FROM actor_projects WHERE project_id=? UNION SELECT 'admin')
+      WHERE actor_id NOT IN (SELECT actor_id FROM project_authors WHERE project_id=?)
+      ORDER BY tier,actor_id LIMIT 4096
+    )
+    SELECT a.id,a.slug,a.name,a.color,a.icon,a.origin,a.revoked FROM roster r JOIN actors a ON a.id=r.actor_id
+    WHERE ? IS NULL OR a.id IN (SELECT value FROM json_each(?)) ORDER BY r.tier,a.id`)
+    .all(pid, pid, pid, observe ?? null, observe ?? null).map(actorFrom);
+}
+
 export function board(db: DatabaseSync, project: Project): Board {
-  const { actors, lanes, nodes, now } = snapshot(db, project);
-  // Show available contributors even before their first write, but do not export
-  // the project membership list or leave out an already referenced attribution.
-  const available = db.prepare(`SELECT id,slug,name,color,icon,origin,revoked FROM actors
-    WHERE (id='admin' OR id IN (SELECT actor_id FROM actor_projects WHERE project_id=?))
-      AND id NOT IN (SELECT actor_id FROM project_authors WHERE project_id=?) ORDER BY id LIMIT ?`)
-    .all(project.id, project.id, 4096 - actors.length);
-  for (const row of available) actors.push(actorFrom(row));
-  return { project, actors, lanes, nodes, now, serverTime: Date.now() };
+  return { project, actors: boardActors(db, project.id), ...records(db, project.id), serverTime: Date.now() };
 }
 
 function decode<T>(row: Row): T {

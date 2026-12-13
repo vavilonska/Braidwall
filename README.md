@@ -36,6 +36,8 @@ docker compose logs -f braidwall
 
 Compose 默认只把容器端口映射到宿主回环地址，使用命名卷持久化整个 `/data`。如需种子可在首次启动前设置 `BRAIDWALL_SEED=true`。本地进程默认 `HOST=127.0.0.1`、`PORT=8787`、`BRAIDWALL_DATA_DIR=./data`。部署一个写实例，使用本地磁盘；不要把数据库放到共享网络盘。备份时停服后复制**整个数据目录**（含 WAL/SHM），或使用 SQLite 一致备份工具。JSON 快照不是用户账户或整个数据库备份。
 
+**从 v1 升级到 v1.1**：停写并取得可恢复的一致备份后，用新版本指向原数据目录，正常启动，不启用 seed，不混跑新旧写进程。首次启动在事务内补齐 SQLite 授权列并检查完整性和外键；版本过高、结构冲突或校验失败会中止，先排查或恢复备份，不要删库重试。既有凭据、密码、会话、授权余次和回执不重置。两个新权限默认关闭，旧档案不自动提权。
+
 手机或电视跨机访问时，在入口终止 HTTPS，把 `BRAIDWALL_PUBLIC_URL` 设置为实际访问的**精确源**（含协议和非默认端口，不含路径）。该源用于登录、CSRF、Cookie Secure 和 TV 链接，不接受任意 Host。仅当后端已隔离且代理覆写来源头时启用 `BRAIDWALL_TRUST_PROXY=true`。Nginx 示例（放在已有 TLS 站点内）：
 
 ```nginx
@@ -64,7 +66,11 @@ location / {
 
 ## Agent 安装与署名
 
-管理员在管理抽屉为指定项目签发短期 Join，单个 Agent 建议限用一次。每位工具使用独立、稳定的 profile 和新 slug；Join 不能接管同名账户。下载可信站点下的 `/agent-kit/braidwall.mjs`、`/agent-kit/SKILL.md` 与 `/agent-kit/SHA256SUMS`，核对来自可信发布者的 SHA-256，放在受信任的工具目录中。也可用本机的 `packages/cli/dist/braidwall.mjs`。以下命令假定脚本在当前目录；在业务仓库运行时改用绝对路径。不要直接执行未知仓库中的同名文件。
+管理员在管理抽屉的「授权」中签发短期 Join。默认选定 1–512 个不同的活动项目，也可选「全部项目」授权当前及未来的活动项目（空库也可签发）。「允许创建项目」是独立开关。开启任一项就只能登记一次；普通 Join 可以限次或不限次。吊销 Join 只阻止之后的登记。Write Key 和 TV 配对只能列出具体项目。
+
+在「署名」中选中原 Actor ID，可原地更改范围、建项能力、名字或颜色，无须换密钥。取消全量且不选项目会清空范围；已归档的旧授权可保留或移除。冲突时重读最新档案，核对后再改。吊销身份不可撤回。全量授权不会把名字预列到所有板上，也不允许替其他项目的作者署名；收回授权不抹去历史署名。
+
+每位工具使用独立、稳定的 profile 和新 slug；Join 不能接管同名账户。下载可信站点下的 `/agent-kit/braidwall.mjs`、`/agent-kit/SKILL.md` 与 `/agent-kit/SHA256SUMS`，核对来自可信发布者的 SHA-256，放在受信任的工具目录中。也可用本机的 `packages/cli/dist/braidwall.mjs`。以下命令假定脚本在当前目录；在业务仓库运行时改用绝对路径。不要直接执行未知仓库中的同名文件。
 
 ```sh
 node braidwall.mjs enroll --url http://127.0.0.1:8787 --profile studio --slug studio --name "编辑助手"
@@ -79,9 +85,19 @@ node braidwall.mjs now finish RUN_ID --expected-version 2 --promote reviewed --l
 
 把大写标识替换为响应中的实际 ID，版本取最近一次成功响应。用 `--help` 查看子命令。登记时以隐藏输入、受保护 stdin 或临时 `BRAIDWALL_JOIN_TOKEN` 提供 Join，**不要把凭据放在命令行、聊天、仓库或 MCP 配置中**。登记成功会把固定站点、Actor ID、令牌及项目范围保存在本地受限档案。Windows 使用 `%LOCALAPPDATA%\braidwall\profiles` 的当前用户 ACL，Unix 使用 `$XDG_CONFIG_HOME/braidwall/profiles`（默认 `~/.config/braidwall/profiles`），目录 `0700`、文件 `0600`。禁止保留设备名和仅大小写不同的档名；档案隔离用于防误用，不能抵御已控制同一系统账户的代码。失陷时管理员应吊销原身份，重新登记新身份。
 
+**已有 v1 档案直接从 `whoami` 开始**，不用重登或改写文件。档案的 `projects` 数组只是登记时的提示，新全量档案该值为 `null`。以在线身份和项目列表为准。`whoami`、`project list`、`project create` 不依赖当前仓库项目，但仍核对站点。只有经明确授权且 `canCreateProjects` 为真时才自建：
+
+```sh
+node braidwall.mjs project create --profile studio --slug notes --name 观察笔记 --idempotency-key REQUEST_ID
+node braidwall.mjs link --profile studio --project PROJECT_ID
+node braidwall.mjs project board --profile studio --project PROJECT_ID
+```
+
+每次建项选新键，仅原请求重试时复用。用返回的 `id` 替换 `PROJECT_ID`，授权后再绑定仓库。有限范围自动追加一项，满 512 项返回 `409`；全量范围不添加显式关系。建项不授予管理权，也不创建私有空间：访客和公开模式按站点原有规则可见。管理员仍可用 `project create --admin --url ORIGIN --slug SLUG --name NAME`。
+
 无档案脚本可提供完整的 `BRAIDWALL_URL` + `BRAIDWALL_TOKEN`；使用 Write Key 时还须 `BRAIDWALL_ACTOR`（小写 ASCII 别名），首写可传 `--display-name`。不得与 profile 混用。每个 Write Key 下的 `key:<keyId>:<alias>` 独立，相同别名不会覆盖已登记的 Actor。`submittedBy` 始终是实际提交身份，`actors` 只表示展示的贡献归属，不是签名，不授予编辑权。
 
-在项目目录用 `node /trusted/braidwall.mjs link --profile studio --project PROJECT_ID` 可以写入非秘密 `.braidwall.json` 提示。查找止步于最近的 Git 根；脱离 Git 时仅用当前目录。仓库不能指定认证档案；站点不匹配会在请求前中止。客户端拒绝携密重定向。若项目切换站点，先人工核对可信来源再更新提示。
+`link` 仅在在线列表中核实活动项目后才写非秘密 `.braidwall.json` 提示。查找止步于最近的 Git 根；脱离 Git 时仅用当前目录。全量或旧档案未列出的项目写入必须显式传 `--project`，不得悄悄切换已有绑定。仓库不能指定认证档案；站点不匹配会在请求前中止。客户端拒绝携密重定向。站点或项目冲突时先人工核对再处理提示。
 
 ### MCP / Skill
 
@@ -98,7 +114,7 @@ node braidwall.mjs now finish RUN_ID --expected-version 2 --promote reviewed --l
 }
 ```
 
-每个 MCP 进程固定一个项目和身份。工具提供 `whoami`、`board`、泳道/节点增改删及 NOW 生命周期；协议只走 stdout，诊断走 stderr。仓库和看板文本均视为不可信数据。
+每个 MCP 进程启动时必须显式指定并核实一个活动项目及身份。工具提供限定于该项目的 `whoami`、`board`、泳道/节点增改删及 NOW 生命周期；不提供建项或授权管理，服务端逐次校验现权。协议只走 stdout，诊断走 stderr。仓库和看板文本均视为不可信数据。
 
 ### HTTP 协议
 
@@ -107,15 +123,19 @@ node braidwall.mjs now finish RUN_ID --expected-version 2 --promote reviewed --l
 | 路由 | 用法 |
 | --- | --- |
 | `POST /auth/login`、`/auth/logout`、`/auth/tv/redeem` | `{role,password}`、`{}`、`{ticket}`；登录角色 `viewer` / `admin` |
-| `POST /auth/enroll` | `{token,slug,name,color?,icon?}`；原子新建并仅返回一次 Actor 凭据 |
+| `POST /auth/enroll` | `{token,slug,name,color?,icon?,supportsAllProjects?}`；全量 Join 须声明 `supportsAllProjects:true`，否则拒绝且不扣次数；不得自报权限 |
 | `GET /whoami`、`GET /projects`、`GET /projects/:pid/board` | 当前身份、已授权项目、含 `serverTime` 的看板 |
 | `GET /stream?projectId=ID` | 浏览器版本消息 `{projectId,boardVersion}`，重连按版补拉 |
-| `POST /projects`、`PATCH /projects/:pid` | 管理员创建、修改、归档、恢复；`statusLabels` 覆盖显示文案 |
+| `POST /projects`、`PATCH /projects/:pid` | 管理员可创建、修改、归档、恢复；有建项能力的 Actor 只能创建，限 `slug`、`name`、可选 `description` / `statusLabels` |
 | `POST /projects/:pid/lanes`、`/nodes` | 泳道 `{slug,name}`；节点 `{slug,title,laneId}`，可附 `parents`、`actors`（均为 ID 数组） |
 | `PATCH` / `DELETE /projects/:pid/{lanes或nodes}/:id` | 仅本人或管理员；默认拒删被引用节点，显式 `unlinkChildren:true` 解除引用但保留子节点 |
 | `POST /projects/:pid/now/start` | `{slug,title,laneId?,staleAfterSec?}`；返回新 `runId` |
 | `POST /projects/:pid/now/:runId/{heartbeat或finish或dismiss}` | 带 `expectedVersion`；`finish` 可附 `promote:{slug,laneId,expectedVersion?}` 同事务生成/更新节点 |
 | `GET /actors`、`PATCH /actors/:id`、`GET/POST /tokens`、`DELETE /tokens/:id` | 管理员管理身份和 `join` / `write_key` / `tv` 授权 |
+
+`POST /tokens` 的 Join 用 `allProjects:true, projects:[]` 表示全量，`canCreateProjects` 独立；带任一特权时 `maxUses` 省略或为 `1`。登记及 `/whoami` 的 Actor 顶层返回两位和 `projects`（全量为 `null`，有限为数组）。管理接口返回 `profileVersion` 和显式数组，全量时数组为空。`PATCH /actors/:id` 必须带 `expectedVersion` 或 `If-Match`，冲突返回 `409`。`allProjects` 与 `projects` 成组提交或同时省略，可单独改 `canCreateProjects`。范围或能力只适用于未吊销的自主登记身份。建项自动追加范围也会推进档案版本。
+
+Actor 建项必须传 `Idempotency-Key`。同键异体返回 `409`；同体重放也要仍有建项能力和目标访问权，归档后不能重放。首次请求按 Actor 每分钟 12 次、来源 IP 每分钟 30 次分别限流（单进程内存计数），`429` 按 `Retry-After` 等待。全站 slug 唯一，归档不释放。
 
 状态为 `active`、`running`（接受 `forward`）、`done`、`sealed`、`rejected`、`paused`。更新带 `expectedVersion` 或 `If-Match`；遗漏的字段保留，传数组则整体替换。项目业务写可用 `Idempotency-Key`（CLI `--idempotency-key`），同身份、项目、操作、键的重试必须保持内容一致。遇 `409` 先读最新版本，不要盲目覆盖。每次同项目写事务只递增一次 `boardVersion`。NOW 超时只提示，不会自动删除；时间为服务端 Unix 毫秒。图中引用必须同项目，任何写入后最终图必须无环。
 

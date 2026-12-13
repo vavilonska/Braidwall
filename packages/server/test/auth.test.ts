@@ -5,12 +5,15 @@ import { createApp } from '../src/app.ts';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { artifactUrl, type Actor, type Board, type Grant, type Identity, type Lane, type Preview, type Project, type Snapshot, type WallNode } from '@braidwall/shared';
+import {
+  actorSchema, artifactUrl, snapshotSchema, type Actor, type Board, type Grant, type Identity, type Lane,
+  type ManagedActor, type Preview, type Project, type Snapshot, type WallNode,
+} from '@braidwall/shared';
 import { fixture } from './fixture.ts';
 
 type Headers = Record<string, string>;
 type Issued = Grant & { token: string; url?: string };
-type Enrolled = { actor: Actor; token: string; projects: string[] };
+type Enrolled = Pick<Grant, 'allProjects' | 'canCreateProjects'> & { actor: Actor; token: string; projects: string[] | null };
 const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 const asKey = (token: string, alias: string) => ({ ...bearer(token), 'X-Braidwall-Actor': alias });
 
@@ -26,23 +29,35 @@ async function denied(response: Promise<Response>, ...codes: number[]) {
   await res.body?.cancel();
 }
 
-async function setup(t: TestContext, open = false) {
+async function site(t: TestContext, open = false) {
   const f = await fixture({ open });
   t.after(f.close);
   const admin = await f.login();
   const get = (path: string, headers?: Headers) => f.request(path, { headers });
   const write = (path: string, body: unknown, headers = admin, method = 'POST') => f.request(path, { body, headers, method });
   const create = (slug: string) => json<Project>(write('/projects', { slug, name: slug }));
+  const enroll = (token: string, slug: string, extra = {}) => write('/auth/enroll', { token, slug, name: slug, ...extra }, {});
+  const grants = () => json<Grant[]>(get('/tokens', admin));
+  const actors = () => json<ManagedActor[]>(get('/actors', admin));
+  const profile = async (id: string) => {
+    const actor = (await actors()).find(a => a.id === id);
+    assert.ok(actor);
+    return actor;
+  };
+  const patch = (id: string, body: unknown, headers = admin) => write(`/actors/${id}`, body, headers, 'PATCH');
+  const revoke = (g: Grant) => json(write(`/tokens/${g.id}`, {}, admin, 'DELETE'));
+  return { ...f, admin, get, write, create, enroll, grants, actors, profile, patch, revoke };
+}
+
+async function setup(t: TestContext, open = false) {
+  const f = await site(t, open);
+  const { admin, get, write, create } = f;
   const first = await create('one');
   const other = await create('two');
   const p = `/projects/${first.id}`;
   const q = `/projects/${other.id}`;
   const grant = (kind: Grant['kind'], limits = {}) => json<Issued>(write('/tokens', { kind, projects: [first.id], ...limits }));
-  const enroll = (token: string, slug: string, extra = {}) => write('/auth/enroll', { token, slug, name: slug, ...extra }, {});
-  const grants = () => json<Grant[]>(get('/tokens', admin));
-  const actors = () => json<Actor[]>(get('/actors', admin));
   const board = (path = p) => json<Board>(get(path + '/board', admin));
-  const revoke = (g: Grant) => json(write(`/tokens/${g.id}`, {}, admin, 'DELETE'));
   const streamPath = `/stream?projectId=${first.id}`;
   async function stream(headers: Headers, projectId = first.id) {
     const response = await fetch(`${f.base}/stream?projectId=${projectId}`, { headers, signal: AbortSignal.timeout(5_000) });
@@ -76,7 +91,19 @@ async function setup(t: TestContext, open = false) {
     }
     return { version, disconnected, cancel: () => reader.cancel() };
   }
-  return { ...f, admin, get, write, first, other, p, q, grant, grants, enroll, revoke, actors, board, streamPath, stream };
+  // Drain after admin logout: the terminal frame proves no extra event was queued,
+  // including duplicates with the right version or a notification for another board.
+  async function watch(project = first) {
+    const feed = await stream(admin, project.id);
+    const expectVersion = async (boardVersion: number) =>
+      assert.deepEqual(await feed.version(), { projectId: project.id, boardVersion });
+    await expectVersion(project.boardVersion);
+    return async (updates: number) => {
+      for (let i = 1; i <= updates; i++) await expectVersion(project.boardVersion + i);
+      await feed.disconnected();
+    };
+  }
+  return { ...f, first, other, p, q, grant, board, streamPath, stream, watch };
 }
 
 test('protected authentication, exact origin, cookie flags, CSRF and credential separation', async t => {
@@ -130,6 +157,7 @@ test('open is read-only; malformed, mixed, expired and logged-out credentials ne
   assert.equal((await stream.version()).projectId, f.first.id);
   await stream.cancel();
   for (const path of ['/tokens', '/actors', f.p + '/snapshot']) await denied(f.get(path), 403);
+  await denied(f.write('/projects', { slug: 'open', name: 'Open' }, { 'Idempotency-Key': randomUUID() }), 403);
   await denied(f.write(f.p + '/lanes', { slug: 'x', name: 'X' }, {}), 403);
   const name = f.admin.Cookie.split('=')[0];
   const invalid: Headers[] = [{ Cookie: `${name}=` }, { Cookie: `${name}=invalid` }, bearer('invalid'), { Authorization: 'Basic xyz' }];
@@ -198,6 +226,7 @@ test('TV prefetch cannot consume a ticket; atomic pairing produces an independen
   await denied(f.get('/stream?projectId=' + f.other.id, tv), 403);
   await denied(f.get(f.p + '/snapshot', tv), 403);
   await denied(f.get('/tokens', tv), 403);
+  await denied(f.write('/projects', { slug: 'tv', name: 'TV' }, { ...tv, 'Idempotency-Key': randomUUID() }), 403);
   await denied(f.write(f.p + '/lanes', { slug: 'a', name: 'A' }, tv), 403);
   const tvStream = await f.stream(tv);
   const current = (await f.board()).project.boardVersion;
@@ -211,6 +240,158 @@ test('TV prefetch cannot consume a ticket; atomic pairing produces an independen
   await denied(f.get('/whoami', tv), 401);
   await denied(pair({ Origin: f.origin }), 401);
   assert.equal((await json<Identity>(f.get('/whoami', f.admin))).role, 'admin');
+});
+
+test('all-project Join on an empty site follows future active projects without granting creation or public credit', async t => {
+  const f = await site(t, true);
+  const grant = await json<Issued>(f.write('/tokens', { kind: 'join', allProjects: true, projects: [] }));
+  assert.equal(grant.maxUses, 1);
+  assert.equal(grant.canCreateProjects, false);
+  await denied(f.enroll(grant.token, 'global'), 400);
+  await denied(f.enroll(grant.token, 'global', { supportsAllProjects: false }), 400);
+  assert.equal((await f.grants())[0].usesCount, 0);
+  assert.deepEqual((await f.actors()).map(a => a.id), ['admin']);
+  const { actor, token } = await json<Enrolled>(f.enroll(grant.token, 'global', { supportsAllProjects: true }));
+  const auth = bearer(token);
+  const projects = () => json<Project[]>(f.get('/projects', auth));
+  assert.deepEqual(await projects(), []);
+  await f.revoke(grant);
+  const body = { slug: 'future', name: 'Future' };
+  await denied(f.write('/projects', body, { ...auth, 'Idempotency-Key': randomUUID() }), 403);
+  const future = await f.create(body.slug);
+  const p = `/projects/${future.id}`;
+  assert.deepEqual(await projects(), [future]);
+  const board = () => json<Board>(f.get(p + '/board', auth));
+  assert.deepEqual((await board()).actors.map(a => a.id), ['admin']);
+  const lane = await json<Lane>(f.write(p + '/lanes', body, auth));
+  assert.equal(lane.submittedBy, actor.id);
+  assert.deepEqual((await board()).actors.map(a => a.id), [actor.id, 'admin']);
+  const snapshot = await json<Snapshot>(f.get(p + '/snapshot', auth));
+  assert.deepEqual(snapshotSchema.parse(snapshot).actors, [actorSchema.parse(actor)]);
+  assert.equal(f.db.prepare('SELECT 1 FROM actor_projects WHERE actor_id=?').get(actor.id), undefined);
+  const archived = await json<Project>(f.write(p, { expectedVersion: future.version }, f.admin, 'DELETE'));
+  assert.deepEqual(await projects(), []);
+  await denied(f.get(p + '/board', auth), 404);
+  await denied(f.write(p + '/lanes', { slug: 'hidden', name: 'Hidden' }, auth), 404);
+  const restored = await json<Project>(f.write(p, { archived: false, expectedVersion: archived.version }, f.admin, 'PATCH'));
+  assert.deepEqual(await projects(), [restored]);
+  assert.deepEqual((await board()).lanes, [lane]);
+  assert.deepEqual(await f.profile(actor.id), {
+    ...actor, allProjects: true, projects: [], canCreateProjects: false, profileVersion: 1,
+  });
+});
+
+test('Join copies scope and creation independently; only the admin DTO includes management version', async t => {
+  const f = await setup(t);
+  for (const allProjects of [false, true]) {
+    for (const canCreateProjects of [false, true]) {
+      const scope = { allProjects, canCreateProjects, projects: allProjects ? [] : [f.first.id] };
+      const maxUses = allProjects || canCreateProjects ? 1 : null;
+      const grant = await f.grant('join', { ...scope, maxUses });
+      const listed = (await f.grants()).find(g => g.id === grant.id)!;
+      for (const item of [grant, listed]) {
+        assert.equal(item.maxUses, maxUses);
+        assert.equal(item.allProjects, allProjects);
+        assert.equal(item.canCreateProjects, canCreateProjects);
+        assert.deepEqual(item.projects, scope.projects);
+      }
+      const slug = `agent-${allProjects}-${canCreateProjects}`;
+      const result = await json<Enrolled>(f.enroll(grant.token, slug, { supportsAllProjects: true }));
+      const actor = actorSchema.parse(result.actor);
+      const online = { ...scope, projects: allProjects ? null : scope.projects };
+      assert.deepEqual(result.projects, online.projects);
+      assert.equal(result.allProjects, allProjects);
+      assert.equal(result.canCreateProjects, canCreateProjects);
+      const auth = bearer(result.token);
+      assert.deepEqual(await json(f.get('/whoami', auth)), { role: 'actor', actor, ...online });
+      assert.deepEqual(await f.profile(actor.id), { ...actor, ...scope, profileVersion: 1 });
+      const visible = await json<Project[]>(f.get('/projects', auth));
+      assert.deepEqual(visible.map(p => p.id).sort(), allProjects ? [f.first.id, f.other.id].sort() : scope.projects);
+      assert.equal((await f.grants()).find(g => g.id === grant.id)?.usesCount, 1);
+    }
+  }
+  assert.deepEqual((await json<Snapshot>(f.get(f.p + '/snapshot', f.admin))).actors, []);
+  const board = await f.board();
+  assert.deepEqual(board.actors.map(a => actorSchema.parse(a).slug).sort(), ['admin', 'agent-false-false', 'agent-false-true']);
+});
+
+test('grants reject ambiguous, invalid and privileged multi-use scopes; enrollment cannot self-authorize', async t => {
+  const f = await setup(t);
+  await json(f.write(f.q, { expectedVersion: f.other.version }, f.admin, 'DELETE'));
+  const projects = [f.first.id];
+  const invalid = (body: object) => denied(f.write('/tokens', body), 400);
+  for (const kind of ['tv', 'write_key']) {
+    for (const bit of ['allProjects', 'canCreateProjects']) {
+      for (const value of [true, false]) await invalid({ kind, projects, [bit]: value });
+    }
+    await invalid({ kind, projects: [], allProjects: true });
+    await invalid({ kind, projects: [] });
+  }
+  for (const ids of [[], [f.first.id, f.first.id], [randomUUID()], [f.other.id]]) {
+    await invalid({ kind: 'join', projects: ids });
+  }
+  await invalid({ kind: 'join', allProjects: true, projects });
+  await invalid({ kind: 'join', allProjects: true, projects: null });
+  for (const maxUses of [2, null]) {
+    await invalid({ kind: 'join', allProjects: true, projects: [], maxUses });
+    await invalid({ kind: 'join', canCreateProjects: true, projects, maxUses });
+  }
+  assert.deepEqual(await f.grants(), []);
+  const ordinary = await f.grant('join', { maxUses: 2 });
+  for (const extra of [{ allProjects: true }, { canCreateProjects: true }, { projects: [f.other.id] }, { origin: 'admin' }]) {
+    await denied(f.enroll(ordinary.token, 'spoof', extra), 400);
+  }
+  assert.equal((await f.grants())[0].usesCount, 0);
+  for (const slug of ['first', 'second']) {
+    const result = await json<Enrolled>(f.enroll(ordinary.token, slug));
+    assert.equal(result.allProjects, false);
+    assert.equal(result.canCreateProjects, false);
+  }
+  await denied(f.enroll(ordinary.token, 'third'), 401);
+  const privileged = await f.grant('join', { projects: [], allProjects: true, canCreateProjects: true });
+  const race = await Promise.all(['left', 'right'].map(slug => f.enroll(privileged.token, slug, { supportsAllProjects: true })));
+  assert.deepEqual(race.map(r => r.status).sort(), [200, 401]);
+  const { actor } = await race.find(r => r.ok)!.json() as Enrolled;
+  const winners = (await f.actors()).filter(a => a.allProjects || a.canCreateProjects);
+  assert.deepEqual(winners, [{ ...actor, profileVersion: 1, projects: [], allProjects: true, canCreateProjects: true }]);
+  assert.equal((await f.grants()).find(g => g.id === privileged.id)?.usesCount, 1);
+});
+
+test('a global creator is not an administrator, cannot impersonate or edit another submitter, and still needs a trusted origin', async t => {
+  const f = await setup(t);
+  const grant = await f.grant('join', { allProjects: true, projects: [], canCreateProjects: true });
+  const { actor, token } = await json<Enrolled>(f.enroll(grant.token, 'creator', { supportsAllProjects: true }));
+  const auth = bearer(token);
+  for (const path of ['/tokens', '/actors', f.streamPath]) await denied(f.get(path, auth), 403);
+  await denied(f.write('/tokens', { kind: 'join', projects: [f.first.id] }, auth), 403);
+  await denied(f.write(`/tokens/${grant.id}`, {}, auth, 'DELETE'), 403);
+  await denied(f.patch(actor.id, { expectedVersion: 1, name: 'Self' }, auth), 403);
+  await denied(f.write('/auth/password', { role: 'admin', password: randomUUID() }, auth), 403);
+  await denied(f.write(f.p, { expectedVersion: f.first.version, name: 'Changed' }, auth, 'PATCH'), 403);
+  await denied(f.write(f.p, { expectedVersion: f.first.version }, auth, 'DELETE'), 403);
+  const key = { ...auth, 'Idempotency-Key': randomUUID() };
+  const body = { slug: 'forged', name: 'Forged' };
+  await denied(f.write('/projects', body, { ...key, Origin: f.origin + '.invalid' }), 403);
+  await denied(f.write('/projects', body, { ...key, Cookie: f.admin.Cookie }), 400);
+  await denied(f.write('/projects', body, { ...key, 'X-Braidwall-CSRF': f.admin['X-Braidwall-CSRF'] }), 400);
+  await denied(f.write('/projects', body, { ...key, 'X-Braidwall-Actor': 'admin' }), 400);
+  const lane = await json<Lane>(f.write(f.p + '/lanes', body));
+  await denied(f.write(`${f.p}/lanes/${lane.id}`, { name: 'Edited', expectedVersion: lane.version }, auth, 'PATCH'), 403);
+  await denied(f.write(`${f.p}/lanes/${lane.id}`, { expectedVersion: lane.version }, auth, 'DELETE'), 403);
+  const note = { laneId: lane.id, slug: 'note', title: 'Note', actors: [actor.id] };
+  await denied(f.write(f.p + '/nodes', note), 409);
+  await denied(f.write(f.p + '/now/start', { slug: 'run', title: 'Run', actors: [actor.id] }), 409);
+  await denied(f.write(f.p + '/nodes', { ...note, submittedBy: 'admin' }, auth), 400);
+  const node = await json<WallNode>(f.write(f.p + '/nodes', note, auth));
+  assert.equal(node.submittedBy, actor.id);
+  const snapshot = await json<Snapshot>(f.get(f.p + '/snapshot', auth));
+  assert.deepEqual(snapshotSchema.parse(snapshot).actors.find(a => a.id === actor.id), actor);
+  const request = { mode: 'replace', snapshot };
+  await denied(f.write(f.p + '/snapshot/preview', request, auth), 403);
+  const { boardVersion, confirmation } = await json<Preview>(f.write(f.p + '/snapshot/preview', request));
+  await denied(f.write(f.p + '/snapshot/import', { ...request, boardVersion, confirmation }, auth), 403);
+  const archived = await json<Project>(f.write(f.p, { expectedVersion: f.first.version }, f.admin, 'DELETE'));
+  await denied(f.write(f.p, { expectedVersion: archived.version, archived: false }, auth, 'PATCH'), 403);
 });
 
 test('Join conflict rolls back use; concurrent last use cannot sign two actors or hijack a profile', async t => {
@@ -227,7 +408,9 @@ test('Join conflict rolls back use; concurrent last use cannot sign two actors o
   assert.deepEqual(attempts.map(r => r.status).sort(), [200, 401, 401]);
   const winner = await attempts.find(r => r.ok)!.json() as Enrolled;
   const actors = await f.actors();
-  assert.deepEqual(actors.find(a => a.id === alice.actor.id), alice.actor);
+  assert.deepEqual(actors.find(a => a.id === alice.actor.id), {
+    ...actorSchema.parse(alice.actor), profileVersion: 1, projects: [f.first.id], allProjects: false, canCreateProjects: false,
+  });
   assert.equal(actors.filter(a => a.origin === 'actor').length, 2);
   assert.equal((await f.grants()).find(g => g.id === grant.id)?.usesCount, 1);
   const auth = bearer(alice.token);
@@ -240,7 +423,7 @@ test('Join conflict rolls back use; concurrent last use cannot sign two actors o
   await denied(f.write('/tokens', { kind: 'join', projects: [f.first.id] }, auth), 403);
   await denied(f.write('/projects', { slug: 'third', name: 'Third' }, auth), 403);
   await denied(f.write(f.p, { archived: true, expectedVersion: 1 }, auth, 'PATCH'), 403);
-  await denied(f.write(`/actors/${alice.actor.id}`, { name: 'changed' }, second, 'PATCH'), 403);
+  await denied(f.patch(alice.actor.id, { name: 'changed', expectedVersion: 1 }, second), 403);
   const lane = await json<Lane>(f.write(f.p + '/lanes', { slug: 'a', name: 'A' }, auth));
   const data = { laneId: lane.id, slug: 'note', title: 'Note', actors: [winner.actor.id] };
   await denied(f.write(f.p + '/nodes', { ...data, submittedBy: winner.actor.id }, auth), 400);
@@ -257,14 +440,128 @@ test('Join conflict rolls back use; concurrent last use cannot sign two actors o
   for (const secret of [f.adminPassword, f.viewPassword, f.admin.Cookie.split('=')[1], alice.token, initial.token, grant.token, winner.token]) {
     assert.ok(!visible.includes(secret) && !persisted.includes(secret));
   }
-  const route = `/actors/${alice.actor.id}`;
-  const updated = await json<Actor>(f.write(route, { expectedName: 'alice', name: 'Updated', color: '#123456' }, f.admin, 'PATCH'));
-  assert.deepEqual((await json<Identity>(f.get('/whoami', auth))).actor, updated);
-  await denied(f.write(route, { expectedName: 'alice', name: 'Stale' }, f.admin, 'PATCH'), 409);
-  await json(f.write(route, { revoked: true }, f.admin, 'PATCH'));
+  const id = alice.actor.id;
+  const edit = { name: 'Updated', color: '#123456' };
+  const updated = await json<ManagedActor>(f.patch(id, { expectedVersion: 1, ...edit }));
+  assert.deepEqual(updated, { ...actors.find(a => a.id === id), ...edit, profileVersion: 2 });
+  assert.deepEqual((await json<Identity>(f.get('/whoami', auth))).actor, { ...alice.actor, ...edit });
+  await denied(f.patch(id, { expectedVersion: 1, name: 'Stale' }), 409);
+  const revoked = await json<ManagedActor>(f.patch(id, { expectedVersion: 2, revoked: true }));
+  assert.deepEqual(revoked, { ...updated, revoked: true, profileVersion: 3 });
   await denied(f.get('/whoami', auth), 401);
-  await denied(f.write(route, { revoked: false }, f.admin, 'PATCH'), 400);
+  await denied(f.patch(id, { expectedVersion: 3, revoked: false }), 400);
+  await denied(f.patch(id, { expectedVersion: 3, name: 'Renamed' }), 403);
+  await denied(f.patch(id, { expectedVersion: 3, canCreateProjects: true }), 403);
   await denied(f.write(f.p + '/lanes', { slug: 'after', name: 'After' }, auth), 401);
+});
+
+test('concurrent administrators cannot merge stale edits, bypass version checks or partially replace scope', async t => {
+  const f = await setup(t);
+  const second = await f.login();
+  const { actor } = await json<Enrolled>(f.enroll((await f.grant('join')).token, 'shared'));
+  const initial = await f.profile(actor.id);
+  const expectedVersion = initial.profileVersion;
+  const updates = await f.watch((await f.board()).project);
+  const edit = { name: 'Changed' };
+  await denied(f.patch(actor.id, edit), 400);
+  await denied(f.patch(actor.id, { ...edit, expectedVersion }, { ...second, 'If-Match': '"2"' }), 400);
+  await denied(f.patch('admin', { ...edit, expectedVersion: 1 }), 403);
+  for (const fields of [
+    { allProjects: true }, { projects: [] }, { allProjects: true, projects: [f.first.id] },
+    { allProjects: false, projects: [f.first.id, f.first.id] }, { allProjects: false, projects: [randomUUID()] },
+  ]) {
+    await denied(f.patch(actor.id, { ...fields, expectedVersion, ...edit }), 400);
+  }
+  assert.deepEqual(await f.profile(actor.id), initial);
+  const left = { name: 'Left', canCreateProjects: true };
+  const right = { color: '#112233', allProjects: true, projects: [] };
+  const results = await Promise.all([
+    f.patch(actor.id, { expectedVersion, ...left }),
+    f.patch(actor.id, right, { ...second, 'If-Match': `"${expectedVersion}"` }),
+  ]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const winner = results[0].ok ? left : right;
+  const current = { ...initial, ...winner, profileVersion: expectedVersion + 1 };
+  assert.deepEqual(await results.find(r => r.ok)!.json(), current);
+  assert.deepEqual(await f.profile(actor.id), current);
+  await denied(f.patch(actor.id, { expectedVersion, ...winner }), 409);
+  assert.deepEqual(await json(f.patch(actor.id, { ...winner, expectedVersion: current.profileVersion })), current);
+  assert.equal((await f.board()).project.boardVersion, f.first.boardVersion + 2);
+  await json(f.write('/auth/logout', {}));
+  await updates(1);
+});
+
+test('existing archived assignments can be retained or removed but never added; restore shows the latest profile', async t => {
+  const f = await setup(t);
+  const { actor } = await json<Enrolled>(f.enroll((await f.grant('join')).token, 'assigned'));
+  const archived = await json<Project>(f.write(f.p, { expectedVersion: f.first.version }, f.admin, 'DELETE'));
+  const both = { allProjects: false, projects: [f.first.id, f.other.id] };
+  const retained = await json<ManagedActor>(f.patch(actor.id, { ...both, name: 'Latest', expectedVersion: 1 }));
+  assert.deepEqual([...retained.projects].sort(), [...both.projects].sort());
+  assert.equal(retained.profileVersion, 2);
+  const same = await json<ManagedActor>(f.patch(actor.id, { ...both, projects: [...both.projects].reverse(), expectedVersion: 2 }));
+  assert.deepEqual(same, retained);
+  const restored = await json<Project>(f.write(f.p, { archived: false, expectedVersion: archived.version }, f.admin, 'PATCH'));
+  assert.equal(restored.boardVersion, archived.boardVersion + 1);
+  assert.deepEqual((await f.board()).actors.find(a => a.id === actor.id), { ...actor, name: 'Latest' });
+  await json(f.write(f.p, { expectedVersion: restored.version }, f.admin, 'DELETE'));
+  const removed = await json<ManagedActor>(f.patch(actor.id, { allProjects: false, projects: [f.other.id], expectedVersion: 2 }));
+  assert.equal(removed.profileVersion, 3);
+  await denied(f.patch(actor.id, { ...both, expectedVersion: 3 }), 400);
+  assert.deepEqual(await f.profile(actor.id), removed);
+});
+
+test('access can move independently of attribution; only changed public projections notify each board', async t => {
+  const f = await setup(t);
+  const a = await f.watch();
+  const b = await f.watch(f.other);
+  const grant = await f.grant('join', { projects: [f.first.id, f.other.id] });
+  const { actor, token } = await json<Enrolled>(f.enroll(grant.token, 'member'));
+  const auth = bearer(token);
+  await json(f.write(f.p + '/lanes', { slug: 'work', name: 'Work' }, auth));
+  const expectBoards = async (first: number, other: number, publicActor: Actor, onOther: boolean) => {
+    const p = await f.board();
+    const q = await f.board(f.q);
+    assert.equal(p.project.boardVersion, f.first.boardVersion + first);
+    assert.equal(q.project.boardVersion, f.other.boardVersion + other);
+    assert.deepEqual(p.actors.filter(a => a.id === actor.id), [publicActor]);
+    assert.deepEqual(q.actors.filter(a => a.id === actor.id), onOther ? [publicActor] : []);
+  };
+  await expectBoards(2, 1, actor, true);
+  const all = { allProjects: true, projects: [] };
+  const global = await json<ManagedActor>(f.patch(actor.id, { ...all, expectedVersion: 1 }));
+  assert.equal(global.profileVersion, 2);
+  assert.equal(f.db.prepare('SELECT 1 FROM actor_projects WHERE actor_id=?').get(actor.id), undefined);
+  await expectBoards(2, 2, actor, false);
+  assert.deepEqual(await json(f.get('/whoami', auth)), { role: 'actor', actor, allProjects: true, projects: null, canCreateProjects: false });
+  const creator = await json<ManagedActor>(f.patch(actor.id, { canCreateProjects: true, expectedVersion: 2 }));
+  assert.deepEqual(creator, { ...global, profileVersion: 3, canCreateProjects: true });
+  await expectBoards(2, 2, actor, false);
+  const limited = { allProjects: false, projects: [f.other.id] };
+  const moved = await json<ManagedActor>(f.patch(actor.id, { ...limited, expectedVersion: 3 }));
+  assert.deepEqual(moved, { ...creator, ...limited, profileVersion: 4 });
+  await expectBoards(2, 3, actor, true);
+  await denied(f.get(f.p + '/board', auth), 403);
+  await denied(f.get(f.p + '/snapshot', auth), 403);
+  await denied(f.write(f.p + '/lanes', { slug: 'again', name: 'Again' }, auth), 403);
+  assert.deepEqual((await json<Snapshot>(f.get(f.q + '/snapshot', auth))).actors, []);
+  const empty = { allProjects: false, projects: [], canCreateProjects: false };
+  const cleared = await json<ManagedActor>(f.patch(actor.id, { ...empty, expectedVersion: 4 }));
+  assert.deepEqual(cleared, { ...moved, ...empty, profileVersion: 5 });
+  assert.deepEqual(await json(f.get('/projects', auth)), []);
+  assert.deepEqual(await json(f.get('/whoami', auth)), { role: 'actor', actor, ...empty });
+  await denied(f.get(f.q + '/board', auth), 403);
+  await expectBoards(2, 4, actor, false);
+  const fields = { name: 'Historical', color: '#102030' };
+  await json(f.patch(actor.id, { ...fields, expectedVersion: 5 }));
+  await expectBoards(3, 4, { ...actor, ...fields }, false);
+  await json(f.patch(actor.id, { revoked: true, expectedVersion: 6 }));
+  const historical = { ...actor, ...fields, revoked: true };
+  await expectBoards(4, 4, historical, false);
+  const snapshot = await json<Snapshot>(f.get(f.p + '/snapshot', f.admin));
+  assert.deepEqual(snapshotSchema.parse(snapshot).actors, [historical]);
+  await json(f.write('/auth/logout', {}));
+  await Promise.all([a(4), b(4)]);
 });
 
 test('scoped enrollment, rename and revocation leave another board, stream and import preview intact', async t => {
@@ -283,11 +580,16 @@ test('scoped enrollment, rename and revocation leave another board, stream and i
   assert.deepEqual(await a.version(), { projectId: f.first.id, boardVersion: ++version });
   assert.deepEqual((await f.board()).actors.find(item => item.id === actor.id), actor);
   assert.equal((await f.board(f.q)).project.boardVersion, boardVersion);
-  const route = `/actors/${actor.id}`;
-  await json(f.write(route, { name: 'Renamed' }, f.admin, 'PATCH'));
+  await json(f.patch(actor.id, { allProjects: true, projects: [], expectedVersion: 1 }));
+  assert.deepEqual(await a.version(), { projectId: f.first.id, boardVersion: ++version });
+  assert.ok(!(await f.board()).actors.some(item => item.id === actor.id));
+  await json(f.patch(actor.id, { allProjects: false, projects: [f.first.id], expectedVersion: 2 }));
+  assert.deepEqual(await a.version(), { projectId: f.first.id, boardVersion: ++version });
+  await json(f.patch(actor.id, { name: 'Renamed', expectedVersion: 3 }));
   assert.equal((await a.version()).boardVersion, ++version);
-  await json(f.write(route, { name: 'Renamed' }, f.admin, 'PATCH'));
-  await json(f.write(route, { revoked: true }, f.admin, 'PATCH'));
+  const unchanged = await json<ManagedActor>(f.patch(actor.id, { name: 'Renamed', expectedVersion: 4 }));
+  assert.equal(unchanged.profileVersion, 4);
+  await json(f.patch(actor.id, { revoked: true, expectedVersion: 4 }));
   assert.equal((await a.version()).boardVersion, ++version);
   const current = await f.board();
   assert.equal(current.project.boardVersion, version);
@@ -309,16 +611,33 @@ test('write-key profile changes follow attribution, not grant scope, once per pr
   const key = await f.grant('write_key', { projects: [f.first.id, f.other.id] });
   const lane = await json<Lane>(f.write(f.p + '/lanes', { name: 'Data', slug: 'data' }, asKey(key.token, 'one')));
   await json(f.write(f.p + '/now/start', { slug: 'work', title: 'Work' }, asKey(key.token, 'two')));
-  const before = (await f.board()).project.boardVersion;
-  await json(f.write(`/actors/${lane.submittedBy}`, { name: 'New name' }, f.admin, 'PATCH'));
+  const { project } = await f.board();
+  const before = project.boardVersion;
+  const a = await f.watch(project);
+  const b = await f.watch(f.other);
+  for (const fields of [
+    { allProjects: false, projects: [] }, { allProjects: true, projects: [] },
+    { canCreateProjects: true }, { canCreateProjects: false },
+  ]) {
+    await denied(f.patch(lane.submittedBy, { expectedVersion: 1, ...fields }), 403);
+  }
+  const edit = { name: 'New name', color: '#654321' };
+  const alias = await json<ManagedActor>(f.patch(lane.submittedBy, { ...edit, expectedVersion: 1 }));
+  assert.equal(alias.profileVersion, 2);
   const renamed = await json<Snapshot>(f.get(f.p + '/snapshot', f.admin));
   assert.equal(renamed.project.boardVersion, before + 1);
-  assert.equal(renamed.actors.find(item => item.id === lane.submittedBy)?.name, 'New name');
+  const publicAlias = snapshotSchema.parse(renamed).actors.find(item => item.id === lane.submittedBy)!;
+  assert.equal(publicAlias.name, edit.name);
+  assert.equal(publicAlias.color, edit.color);
+  assert.deepEqual((await json<Identity>(f.get('/whoami', asKey(key.token, 'one')))).actor, publicAlias);
   await f.revoke(key);
   const after = await f.board();
   assert.equal(after.project.boardVersion, before + 2);
   assert.deepEqual(after.actors.filter(item => item.origin === 'key').map(item => item.revoked), [true, true]);
   assert.equal((await f.board(f.q)).project.boardVersion, f.other.boardVersion);
+  assert.deepEqual(await f.profile(lane.submittedBy), { ...alias, profileVersion: 3, revoked: true });
+  await json(f.write('/auth/logout', {}));
+  await Promise.all([a(2), b(0)]);
 });
 
 test('registered profiles outside a full board roster do not invalidate it', async t => {
@@ -333,6 +652,51 @@ test('registered profiles outside a full board roster do not invalidate it', asy
   assert.equal(other.actors.some(item => item.id === actor.id), false);
   assert.equal(other.project.boardVersion, f.other.boardVersion);
   assert.equal((await f.board()).project.boardVersion, f.first.boardVersion + 1);
+});
+
+test('4095 authors leave one ordered slot: displacement, backfill and overflow preserve attribution and exact events', async t => {
+  const f = await setup(t);
+  f.db.exec(`WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<4095)
+    INSERT INTO actors(id,slug,name,color,icon,origin)
+    SELECT 'past:'||n,'past:'||n,'Past','#123456','user','snapshot' FROM history;
+    INSERT INTO actors(id,slug,name,color,icon,origin) VALUES
+      ('0-first','first','First','#123456','bot','actor'),
+      ('1-next','next','Next','#123456','bot','actor')`);
+  f.db.prepare("INSERT INTO project_authors SELECT ?,id FROM actors WHERE origin='snapshot'").run(f.first.id);
+  const authors = Array.from({ length: 4095 }, (_, i) => `past:${i + 1}`).sort();
+  const changes = await f.watch();
+  const roster = async (last: string, updates: number) => {
+    const board = await f.board();
+    assert.deepEqual(board.actors.map(a => a.id), [...authors, last]);
+    assert.equal(board.project.boardVersion, f.first.boardVersion + updates);
+    return board.actors.at(-1)!;
+  };
+  const explicit = { allProjects: false, projects: [f.first.id] };
+  await roster('admin', 0);
+  await denied(f.patch('past:1', { name: 'Tampered', expectedVersion: 1 }), 403);
+  await json(f.patch('1-next', { ...explicit, expectedVersion: 1 }));
+  await roster('1-next', 1);
+  await json(f.patch('0-first', { ...explicit, expectedVersion: 1 }));
+  await roster('0-first', 2);
+  await json(f.patch('1-next', { name: 'Backfill', expectedVersion: 2 }));
+  await json(f.patch('1-next', { allProjects: false, projects: [], expectedVersion: 3 }));
+  await json(f.patch('1-next', { ...explicit, expectedVersion: 4 }));
+  await roster('0-first', 2);
+  await json(f.patch('0-first', { allProjects: true, projects: [], expectedVersion: 2 }));
+  assert.equal((await roster('1-next', 3)).name, 'Backfill');
+  const lane = await json<Lane>(f.write(f.p + '/lanes', { name: 'Last author', slug: 'last' }));
+  await json(f.patch('1-next', { revoked: true, expectedVersion: 5 }));
+  const grant = await f.grant('join', { projects: [], allProjects: true });
+  const { token } = await json<Enrolled>(f.enroll(grant.token, 'overflow', { supportsAllProjects: true }));
+  await denied(f.write(f.p + '/lanes', { name: 'Overflow', slug: 'overflow' }, bearer(token)), 409);
+  const full = await f.board();
+  assert.equal(full.project.boardVersion, f.first.boardVersion + 4);
+  assert.deepEqual(full.actors.map(a => a.id), ['admin', ...authors]);
+  assert.deepEqual(full.lanes, [lane]);
+  const snapshot = await json<Snapshot>(f.get(f.p + '/snapshot', f.admin));
+  assert.deepEqual(snapshot.actors, full.actors);
+  await json(f.write('/auth/logout', {}));
+  await changes(4);
 });
 
 test('write-key aliases materialize only upon successful write, remain scoped to their key and show their origin', async t => {
@@ -361,7 +725,7 @@ test('write-key aliases materialize only upon successful write, remain scoped to
   await denied(f.write(f.q + '/lanes', lane, first), 403, 404);
   await denied(f.write('/projects', lane, first), 403);
   await denied(f.write(f.p + '/lanes', { ...lane, color: 'invalid' }, first), 400);
-  await denied(f.write(`/actors/${alice.actor.id}`, { name: 'changed' }, first, 'PATCH'), 403);
+  await denied(f.patch(alice.actor.id, { name: 'changed', expectedVersion: 1 }, first), 403);
   assert.deepEqual(await f.actors(), before);
   const written = await json<Lane>(f.write(f.p + '/lanes', lane, first));
   assert.equal(written.submittedBy, identity.actor?.id);
@@ -376,8 +740,11 @@ test('write-key aliases materialize only upon successful write, remain scoped to
   const alias = board.actors.find(a => a.id === written.submittedBy);
   assert.equal(alias?.name, lane.displayName);
   assert.equal(alias?.origin, 'key');
-  assert.deepEqual((await f.actors()).find(a => a.id === alice.actor.id), alice.actor);
-  await json(f.write(`/actors/${written.submittedBy}`, { revoked: true }, f.admin, 'PATCH'));
+  assert.deepEqual(await f.profile(alice.actor.id), {
+    ...actorSchema.parse(alice.actor), profileVersion: 1, allProjects: false, canCreateProjects: false, projects: [f.first.id],
+  });
+  await json(f.patch(written.submittedBy, { revoked: true, expectedVersion: 1 }));
+  await denied(f.patch(written.submittedBy, { name: 'Revived', expectedVersion: 2 }), 403);
   await denied(f.get('/whoami', first), 401);
   await denied(f.write(f.p + '/lanes', { ...lane, slug: 'again' }, first), 401);
   assert.equal((await json<Identity>(f.get('/whoami', other))).role, 'write_key');

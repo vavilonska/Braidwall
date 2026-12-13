@@ -12,15 +12,17 @@ import { id, profileName } from '@braidwall/shared';
 export function origin(input: string): string {
   const url = URL.parse(input);
   if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-      url.href !== url.origin + '/' || input.includes('\\')) {
+      !/^https?:\/\/[^\\/?#@\s]+\/?$/i.test(input) || url.href !== url.origin + '/') {
     throw new Error('Use a server origin (http[s]://host[:port]) without credentials, path, query or fragment.');
   }
   return url.origin;
 }
 
+export const projectIds = z.array(id).max(512).refine(ids => new Set(ids).size === ids.length, 'Duplicate project ID');
+
 const profileSchema = z.strictObject({
   name: profileName, serverUrl: z.string().transform(origin), actorId: id,
-  token: z.string().regex(/^bw_act_[A-Za-z0-9_-]+$/), projects: z.array(id).min(1),
+  token: z.string().regex(/^bw_act_[A-Za-z0-9_-]+$/), projects: projectIds.min(1).nullable(),
 });
 type Profile = z.output<typeof profileSchema>;
 
@@ -96,7 +98,7 @@ export function writeAtomic(path: string, text: string) {
   } finally { rmSync(temp, { force: true }); }
 }
 
-export async function enrollProfile(name: string, enroll: () => Promise<Profile>) {
+export async function enrollProfile<T>(name: string, enroll: () => Promise<{ profile: Profile; result: T }>) {
   const path = profilePath(name, true);
   const lock = path + '.lock';
   try { closeSync(openSync(lock, 'wx', 0o600)); }
@@ -106,7 +108,8 @@ export async function enrollProfile(name: string, enroll: () => Promise<Profile>
   }
   try {
     if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('Profile already exists (names may not differ only by case).');
-    const profile = profileSchema.parse(await enroll());
-    writeJson(path, profile);
+    const { profile, result } = await enroll();
+    writeJson(path, profileSchema.parse(profile));
+    return result;
   } finally { rmSync(lock, { force: true }); }
 }

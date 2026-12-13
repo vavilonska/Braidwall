@@ -1,11 +1,15 @@
 import { z } from 'zod';
-import { id, slug, type Identity } from '@braidwall/shared';
-import { origin, readProfile } from './config-store.ts';
+import { actorSchema, id, slug, type Identity, type Project } from '@braidwall/shared';
+import { origin, projectIds, readProfile } from './config-store.ts';
 import { checkServer, type Repository } from './repository.ts';
 import { secret } from './secret.ts';
 
 export interface Options {
   url?: string; profile?: string; project?: string; admin?: boolean; displayName?: string; idempotencyKey?: string;
+}
+export interface Access {
+  target: 'site' | 'read' | 'write';
+  admin?: 'allowed' | 'required';
 }
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
 export interface Client {
@@ -17,12 +21,20 @@ export interface Client {
 }
 
 export function message(error: unknown): string {
-  if (error instanceof z.ZodError) {
-    return error.issues.map(i => `${i.path.join('.') || 'Input'}: ${i.code}`).join('; ');
-  }
   if (error instanceof SyntaxError) return 'Invalid JSON.';
-  const text = error instanceof Error ? error.message : 'Operation failed.';
-  return text.replace(/bw_(?:act|join|key|tv)_\S+/g, '[redacted]');
+  const text = error instanceof z.ZodError
+    ? error.issues.map(i => `${i.path.join('.') || 'Input'}: ${i.code}`).join('; ')
+    : error instanceof Error ? error.message : 'Operation failed.';
+  return text.replace(/(?:bw_(?:act|join|key|tv)_|bw_session=)\S+/gi, '[redacted]');
+}
+
+// Untrusted free text can also contain a credential, even in an otherwise public response.
+export function publicJson(value: unknown) {
+  const json = JSON.stringify(value);
+  if (/bw_(?:act|join|key|tv)_[A-Za-z0-9_-]+|bw_session=/i.test(json)) {
+    throw new Error('Response contains a credential; refusing to print it.');
+  }
+  return json;
 }
 
 export async function http<T>(url: string, path: string, method: Method, headers: Record<string, string>, body?: object) {
@@ -42,7 +54,8 @@ const conflict = 'Conflicting credentials; select only one of --profile, environ
 
 export function explicitUrl(repo: Repository, opts: Options) {
   const env = process.env;
-  if (env.BRAIDWALL_URL !== undefined || env.BRAIDWALL_TOKEN !== undefined || env.BRAIDWALL_ACTOR !== undefined || opts.displayName) {
+  if (env.BRAIDWALL_URL !== undefined || env.BRAIDWALL_TOKEN !== undefined || env.BRAIDWALL_ACTOR !== undefined ||
+      (opts.admin ? env.BRAIDWALL_JOIN_TOKEN : env.BRAIDWALL_ADMIN_PASSWORD) !== undefined || opts.displayName !== undefined) {
     throw new Error(conflict);
   }
   if (!opts.url) throw new Error('Specify --url with a trusted server origin.');
@@ -52,7 +65,8 @@ export function explicitUrl(repo: Repository, opts: Options) {
 }
 
 function credentials(repo: Repository, opts: Options) {
-  if (opts.admin || opts.url !== undefined) throw new Error(conflict);
+  if (opts.admin || opts.url !== undefined || process.env.BRAIDWALL_JOIN_TOKEN !== undefined ||
+      process.env.BRAIDWALL_ADMIN_PASSWORD !== undefined) throw new Error(conflict);
   const { BRAIDWALL_URL: url, BRAIDWALL_TOKEN: token, BRAIDWALL_ACTOR: actor } = process.env;
   if (opts.profile !== undefined) {
     if (url !== undefined || token !== undefined || actor !== undefined || opts.displayName !== undefined) throw new Error(conflict);
@@ -78,13 +92,39 @@ export function project(client: Client): string {
   return client.projectId;
 }
 
-export async function connect(repo: Repository, opts: Options, adminAllowed = false): Promise<Client> {
-  const projectId = id.optional().parse(opts.project ?? repo.projectId);
+// Legacy responses may omit both flags, never the explicit finite list.
+export const publicAccess = z.object({
+  actor: actorSchema, projects: projectIds.nullable(),
+  allProjects: z.boolean().default(false), canCreateProjects: z.boolean().default(false),
+}).refine(p => !p.actor.revoked && p.allProjects === (p.projects === null) &&
+  (p.actor.origin === 'actor' || (p.actor.origin === 'key' && !p.allProjects && !p.canCreateProjects)));
+
+export function verifyIdentity(result: Identity, role: Identity['role'], actorId?: string, projectId?: string) {
+  const access = publicAccess.parse(result);
+  if (result.role !== role || role !== (access.actor.origin === 'actor' ? 'actor' : 'write_key') ||
+      (actorId !== undefined && access.actor.id !== actorId)) throw new Error('Credential identity mismatch.');
+  if (projectId && !access.allProjects && !access.projects?.includes(projectId)) throw new Error('Project outside credential scope.');
+  return { role, ...access };
+}
+
+export async function activeProject(client: Client) {
+  const projectId = project(client);
+  const projects = await client.request<Project[]>('/projects');
+  if (!projects.some(p => p.id === projectId && p.archived === false)) throw new Error('No authorized active project with this ID.');
+  return projectId;
+}
+
+export async function connect(repo: Repository, opts: Options, access: Access): Promise<Client> {
+  if (access.admin === 'required' && !opts.admin) throw new Error('Project administration requires --admin --url.');
+  const projectId = access.target === 'site' ? undefined : id.optional().parse(opts.project ?? repo.projectId);
+  if (projectId && repo.projectId && projectId !== repo.projectId) {
+    throw new Error('--project conflicts with .braidwall.json; review the repository link first.');
+  }
   let serverUrl: string;
   const headers: Record<string, string> = {};
   let identity: Identity;
   if (opts.admin) {
-    if (!adminAllowed || opts.profile !== undefined) throw new Error(conflict);
+    if (!access.admin || opts.profile !== undefined) throw new Error(conflict);
     serverUrl = explicitUrl(repo, opts);
     headers.Origin = serverUrl;
     const login = await http<Identity>(serverUrl, '/auth/login', 'POST', headers, {
@@ -98,14 +138,16 @@ export async function connect(repo: Repository, opts: Options, adminAllowed = fa
   } else {
     const auth = credentials(repo, opts);
     serverUrl = auth.serverUrl;
-    if (projectId && auth.projects && !auth.projects.includes(projectId)) throw new Error('Project outside profile scope.');
     headers.Authorization = `Bearer ${auth.token}`;
     if (auth.alias) headers['X-Braidwall-Actor'] = auth.alias;
-    identity = (await http<Identity>(serverUrl, '/whoami', 'GET', headers)).result;
-    if (identity.role !== (auth.alias ? 'write_key' : 'actor') || (auth.actorId && identity.actor?.id !== auth.actorId)) {
-      throw new Error('Credential identity mismatch.');
+    const { result } = await http<Identity>(serverUrl, '/whoami', 'GET', headers);
+    identity = verifyIdentity(result, auth.alias ? 'write_key' : 'actor', auth.actorId, projectId);
+    if (auth.alias && !identity.actor!.id.endsWith(`:${auth.alias}`)) throw new Error('Credential alias mismatch.');
+    // The enrollment hint can require confirmation, but never grants or denies access.
+    if (access.target === 'write' && projectId && !opts.project &&
+        (identity.allProjects || (auth.projects !== undefined && !auth.projects?.includes(projectId)))) {
+      throw new Error('Confirm this write target with --project ID.');
     }
-    if (projectId && !identity.projects?.includes(projectId)) throw new Error('Project outside credential scope.');
   }
   const client: Client = {
     serverUrl, projectId, identity,

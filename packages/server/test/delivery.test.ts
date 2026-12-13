@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { fixture } from './fixture.ts';
 import { boardSchema, type Project } from '@braidwall/shared';
 import { seed } from '../src/seed.ts';
@@ -16,7 +17,10 @@ test('public agent kit checksums match served artifacts and TV is a local no-sto
   for (const [hash, file] of entries) {
     const response = await get('/agent-kit/' + file);
     assert.ok(response.ok);
-    assert.equal(createHash('sha256').update(new Uint8Array(await response.arrayBuffer())).digest('hex'), hash);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), hash);
+    const source = file === 'SKILL.md' ? 'skills/braidwall/SKILL.md' : 'packages/cli/dist/braidwall.mjs';
+    assert.ok(readFileSync(source).equals(bytes), `${file} download differs from release`);
   }
   assert.equal((await get('/agent-kit/index.mjs')).status, 404);
   const page = await get('/tv');

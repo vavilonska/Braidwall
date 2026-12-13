@@ -1,5 +1,5 @@
 import { Command, InvalidArgumentError } from 'commander';
-import { connect, message, type Options } from './client.ts';
+import { connect, message, publicJson, type Access, type Options } from './client.ts';
 import { enroll } from './commands/enroll.ts';
 import { lane } from './commands/lane.ts';
 import { link } from './commands/link.ts';
@@ -20,21 +20,21 @@ function once(value: string, previous?: string) {
 const cli = new Command('braidwall')
   .description('Braidwall CLI. Use an explicit profile or BRAIDWALL_URL + BRAIDWALL_TOKEN (+ BRAIDWALL_ACTOR for write keys).')
   .option('--profile <name>', 'exact local profile name', once)
-  .option('--project <id>', 'project ID (overrides repository project hint)', once)
+  .option('--project <id>', 'project ID (must match any repository link)', once)
   .option('--url <origin>', 'trusted server origin for enrollment or admin login', once)
   .option('--admin', 'use one temporary session via BRAIDWALL_ADMIN_PASSWORD or hidden stdin')
   .option('--display-name <name>', 'UTF-8 display name for a write-key alias', once)
   .option('--idempotency-key <key>', 'stable key for one write operation', once);
 
 const options = () => cli.opts<Options>();
-function print(result: unknown) { console.log(JSON.stringify(result)); }
+function print(result: unknown) { console.log(publicJson(result)); }
 
 cli.command('enroll').description('Create a profile from BRAIDWALL_JOIN_TOKEN or hidden stdin. Requires --profile and --url.')
   .requiredOption('--slug <slug>').requiredOption('--name <name>').option('--color <hex>').option('--icon <icon>')
   .action(async fields => { print(await enroll(repository(), options(), fields)); });
 
 cli.command('whoami').description('Verify credentials and print the current actor and project scope.')
-  .action(async () => { print(whoami(await connect(repository(), options()))); });
+  .action(async () => { print(whoami(await connect(repository(), options(), { target: 'site' }))); });
 
 cli.command('link').description('Save project hints only in .braidwall.json. Requires --project.')
   .option('--file <relative.json>', 'snapshot path relative to the project root')
@@ -42,7 +42,7 @@ cli.command('link').description('Save project hints only in .braidwall.json. Req
     const opts = options();
     if (!opts.project) throw new Error('Specify --project ID.');
     const repo = repository();
-    print(link(repo, await connect(repo, opts), file));
+    print(await link(repo, await connect(repo, opts, { target: 'read' }), file));
   });
 
 function addField(command: Command, field: string) {
@@ -62,7 +62,7 @@ function addField(command: Command, field: string) {
   }
 }
 
-function register(group: Command, name: string, op: Operation, admin: boolean) {
+function register(group: Command, name: string, op: Operation, access: Access) {
   const command = group.command(name).description(op.description);
   const target = 'runId' in op.input.shape ? 'runId' : 'id' in op.input.shape ? 'id' : undefined;
   if (target) command.argument(`<${target}>`);
@@ -76,7 +76,6 @@ function register(group: Command, name: string, op: Operation, admin: boolean) {
   }
   command.action(async (...argv: unknown[]) => {
     const opts = options();
-    if (admin && !opts.admin) throw new Error('Project administration requires --admin --url.');
     let fields = command.opts();
     if ('promote' in op.input.shape) {
       const { expectedVersion, promote, nodeVersion, ...details } = fields;
@@ -85,25 +84,26 @@ function register(group: Command, name: string, op: Operation, admin: boolean) {
       if (promote) fields.promote = { ...details, slug: promote, expectedVersion: nodeVersion };
     }
     const args = { ...fields, ...(target && { [target]: argv[0] }), idempotencyKey: opts.idempotencyKey };
-    const client = await connect(repository(), opts, admin);
+    const client = await connect(repository(), opts, access);
     try { print(await op.execute(client, args)); }
     finally { await client.logout?.(); }
   });
 }
 
-for (const [resource, actions] of Object.entries({ project: projectWrites, lane, node, now })) {
+const projects = cli.command('project');
+register(projects, 'create', projectWrites.create, { target: 'site', admin: 'allowed' });
+register(projects, 'update', projectWrites.update, { target: 'write', admin: 'required' });
+for (const name of ['list', 'board']) {
+  projects.command(name).description(name === 'list' ? 'List authorized projects.' : 'Read a project board.')
+    .action(async () => {
+      const client = await connect(repository(), options(), { target: name === 'list' ? 'site' : 'read', admin: 'allowed' });
+      try { print(await (name === 'list' ? client.request('/projects') : board(client))); }
+      finally { await client.logout?.(); }
+    });
+}
+for (const [resource, actions] of Object.entries({ lane, node, now })) {
   const group = cli.command(resource);
-  if (resource === 'project') {
-    for (const name of ['list', 'board']) {
-      group.command(name).description(name === 'list' ? 'List authorized projects.' : 'Read a project board.')
-        .action(async () => {
-          const client = await connect(repository(), options(), true);
-          try { print(await (name === 'list' ? client.request('/projects') : board(client))); }
-          finally { await client.logout?.(); }
-        });
-    }
-  }
-  for (const [name, op] of Object.entries(actions)) register(group, name, op, resource === 'project');
+  for (const [name, op] of Object.entries(actions)) register(group, name, op, { target: 'write' });
 }
 
 const snapshots = cli.command('snapshot').description('Transfer a project snapshot. Review free text and artifacts before committing.');
@@ -119,13 +119,13 @@ cli.command('mcp').description('Serve MCP over stdio, bound to one identity and 
   .action(async () => {
     const opts = options();
     if (!opts.project || opts.idempotencyKey !== undefined) throw new Error('MCP requires --project ID. Set idempotencyKey per tool call.');
-    const client = await connect(repository(), opts);
+    const client = await connect(repository(), opts, { target: 'write' });
     await serve(client);
   });
 
 try {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Node.js >= 24 is required.');
-  if (process.argv.slice(2).some(arg => /bw_(join|key|act|tv)_/.test(arg))) throw new Error('Do not pass credentials on the command line.');
+  if (process.argv.slice(2).some(arg => /bw_(join|key|act|tv)_|bw_session=/i.test(arg))) throw new Error('Do not pass credentials on the command line.');
   await cli.parseAsync();
 } catch (error) {
   console.error(message(error));

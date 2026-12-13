@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Identity } from '@braidwall/shared';
+import type { RateLimiter } from './auth/rate-limit.ts';
 
 export type Principal = Identity & { key: string; sessionId?: string; grantId?: string; displayName?: string };
 export type Env = { Variables: { principal: Principal; body: Record<string, unknown> } };
@@ -12,7 +13,7 @@ export interface Hub {
   revoke(sessionIds: string[]): void;
   close(): void;
 }
-export type Services = { db: DatabaseSync; config: Config; hub: Hub };
+export type Services = { db: DatabaseSync; config: Config; hub: Hub; limit: RateLimiter };
 
 export class RequestError extends Error {
   status: number;

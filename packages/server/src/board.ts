@@ -3,6 +3,7 @@ import type { Context, Hono } from 'hono';
 import { z } from 'zod';
 import { id, idemKey, type Project } from '@braidwall/shared';
 import { materializeAlias } from './auth.ts';
+import { currentPrincipal } from './auth/middleware.ts';
 import { fail, transaction, type Env, type Principal, type Services } from './core.ts';
 import {
   advanceRun, createProject, deleteLane, deleteNode, patchProject, writeLane, writeNode, writeRun, type Write,
@@ -15,9 +16,10 @@ export { seedProject } from './domain/snapshots.ts';
 
 const runId = z.uuid();
 
-type Access = 'read' | 'write' | 'export' | 'admin';
+type Access = 'read' | 'write' | 'create' | 'export' | 'admin';
 function authorize(p: Principal, access: Access) {
   if (p.role === 'admin') return;
+  if (access === 'create' && p.role === 'actor' && p.actor?.origin === 'actor' && !p.actor.revoked && p.canCreateProjects) return;
   if (access === 'read' && ['actor', 'write_key', 'open', 'viewer', 'tv_session'].includes(p.role)) return;
   if (access === 'export' && p.role === 'actor') return;
   if (access === 'write' && (p.role === 'actor' || p.role === 'write_key') && p.actor && !p.actor.revoked) return;
@@ -44,28 +46,34 @@ function canonical(value: unknown, depth = 0): string {
 type Mutator = (w: Write) => object;
 function mutate(c: Context<Env>, services: Services, operation: string, perform?: Mutator) {
   const { db, hub } = services;
-  const principal = c.get('principal');
   const body = c.get('body');
   const metadata = operation === 'project.patch' || operation === 'project.archive';
   const importing = operation === 'snapshot.import';
-  authorize(principal, !perform || metadata || importing ? 'admin' : 'write');
-  const admin = principal.role === 'admin';
-  const actorId = admin ? 'admin' : principal.actor!.id;
+  const creating = operation === 'project.create';
+  const access = creating ? 'create' : metadata || importing ? 'admin' : 'write';
+  authorize(c.get('principal'), access);
   const pid = perform ? id.parse(c.req.param('pid')) : '';
   const header = c.req.header('Idempotency-Key');
   let fingerprint: string | undefined;
   if (header !== undefined) {
     idemKey.parse(header);
-    const { displayName } = principal;
+    const { displayName } = c.get('principal');
     fingerprint = createHash('sha256').update(canonical({ params: c.req.param(), body, displayName: displayName ?? null })).digest('hex');
   }
   const result = transaction(db, () => {
+    const principal = currentPrincipal(c, services);
+    authorize(principal, access);
+    const admin = principal.role === 'admin';
+    const actorId = admin ? 'admin' : principal.actor!.id;
+    if (creating && !admin && header === undefined) fail(400, 'Idempotency-Key required');
     const project = perform ? accessible(services, principal, pid, metadata) : undefined;
     if (header !== undefined) {
       const replay = db.prepare(`SELECT request_hash,response FROM board_requests
         WHERE principal_key=? AND project_id=? AND operation=? AND idem_key=?`).get(principal.key, pid, operation, header);
       if (replay) {
         if (replay.request_hash !== fingerprint) conflict('Idempotency-Key already used for a different request');
+        // Creation receipts live in the site bucket, not the target's bucket.
+        if (creating && !admin) accessible(services, principal, JSON.parse(String(replay.response)).id);
         return { json: String(replay.response), event: null };
       }
     }
@@ -82,7 +90,15 @@ function mutate(c: Context<Env>, services: Services, operation: string, perform?
       if (!metadata) checkCapacity(db, pid);
       event = { id: pid, boardVersion };
     } else {
-      const created = createProject(db, body, time);
+      if (!admin) {
+        services.limit(c, 'project.create', actorId);
+        if (principal.projects && principal.projects.length >= 512) conflict('Project scope is full');
+      }
+      const created = createProject(db, body, time, admin);
+      if (!admin && !principal.allProjects) {
+        db.prepare('INSERT INTO actor_projects(actor_id,project_id) VALUES (?,?)').run(actorId, created.id);
+        db.prepare('UPDATE actors SET profile_version=profile_version+1 WHERE id=?').run(actorId);
+      }
       output = created;
       event = created;
     }
@@ -102,18 +118,20 @@ export function registerBoard(app: Hono<Env>, services: Services): void {
   createTables(db);
   const root = '/projects/:pid';
   const read = (c: Context<Env>, access: Access, projectView: (p: Project) => object) => {
-    const principal = c.get('principal');
-    authorize(principal, access);
     const pid = id.parse(c.req.param('pid'));
-    const value = consistentRead(db, () => projectView(accessible(services, principal, pid)));
+    const value = consistentRead(db, () => {
+      const principal = currentPrincipal(c, services);
+      authorize(principal, access);
+      return projectView(accessible(services, principal, pid));
+    });
     return c.json(value);
   };
 
-  app.get('/projects', c => {
-    const p = c.get('principal');
+  app.get('/projects', c => c.json(consistentRead(db, () => {
+    const p = currentPrincipal(c, services);
     authorize(p, 'read');
-    return c.json(projects(db, p.role === 'admin', p.projects));
-  });
+    return projects(db, p.role === 'admin', p.projects);
+  })));
   app.post('/projects', c => mutate(c, services, 'project.create'));
   app.patch(root, c => mutate(c, services, 'project.patch', patchProject));
   app.delete(root, c => mutate(c, services, 'project.archive', w => patchProject(w, true)));

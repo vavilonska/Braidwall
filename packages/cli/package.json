@@ -1,10 +1,10 @@
 {
   "name": "@braidwall/cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@braidwall/shared": "1.0.0",
+    "@braidwall/shared": "1.1.0",
     "commander": "^14.0.0",
     "@modelcontextprotocol/sdk": "^1.27.0",
     "zod": "^4.2.0"

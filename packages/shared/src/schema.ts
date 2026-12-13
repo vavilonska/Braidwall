@@ -58,8 +58,14 @@ export type NowItem = z.infer<typeof nowSchema>;
 export type Board = z.infer<typeof boardSchema>;
 export type Snapshot = z.infer<typeof snapshotSchema>;
 export type Role = 'open' | 'viewer' | 'admin' | 'tv_session' | 'actor' | 'write_key';
-export interface Identity { role: Role; projects: string[] | null; actor?: Actor; csrf?: string }
-export interface Grant {
+interface Permissions { allProjects: boolean; canCreateProjects: boolean }
+export interface Identity extends Partial<Permissions> {
+  role: Role; projects: string[] | null; actor?: Actor; csrf?: string;
+}
+// Management uses an empty explicit list for dynamic access. Never spread
+// this record into the public actor schema, a board or an export.
+export type ManagedActor = Actor & Permissions & { profileVersion: number; projects: string[] };
+export interface Grant extends Permissions {
   id: string; kind: 'join' | 'write_key' | 'tv'; projects: string[]; expiresAt: number;
   maxUses: number | null; usesCount: number; revoked: boolean;
 }

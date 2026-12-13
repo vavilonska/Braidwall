@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Context } from 'hono';
 import type { Identity } from '@braidwall/shared';
 import { fail, transaction, type Env, type Principal, type Services } from '../core.ts';
-import { actorRecord } from './store.ts';
+import { actorFrom } from '../domain/store.ts';
+import { permissions } from './store.ts';
 import { csrfFor, derive, digest, matches, randomSecret } from './crypto.ts';
 
 type PasswordRole = 'admin' | 'viewer';
@@ -38,7 +39,7 @@ export function lookupSession(c: Context<Env>, services: Services, cookie: strin
   }
   const role = row.role as SessionRole;
   const p: Principal = { role, key: role, sessionId, projects: null, csrf: csrfFor(cookie) };
-  if (role === 'admin') p.actor = actorRecord(db.prepare("SELECT * FROM actors WHERE id='admin'").get()!);
+  if (role === 'admin') p.actor = actorFrom(db.prepare("SELECT * FROM actors WHERE id='admin'").get()!);
   if (role === 'tv_session') {
     p.projects = JSON.parse(String(row.projects));
     p.grantId = String(row.grant_id);
@@ -47,17 +48,18 @@ export function lookupSession(c: Context<Env>, services: Services, cookie: strin
 }
 
 export function publicIdentity(p: Principal): Identity {
-  return { role: p.role, projects: p.projects, actor: p.actor, csrf: p.csrf };
+  const { role, projects, actor, csrf, allProjects, canCreateProjects } = p;
+  return { role, projects, actor, csrf, allProjects, canCreateProjects };
 }
 
 export function consume(db: DatabaseSync, kind: 'join' | 'tv', token: string) {
   const hash = digest(token);
   const update = db.prepare(`UPDATE tokens SET uses_count=uses_count+1
     WHERE digest=? AND kind=? AND revoked=0 AND expires_at>?
-    AND (max_uses IS NULL OR uses_count<max_uses)`).run(hash, kind, Date.now());
-  if (update.changes !== 1) fail(401, 'Authentication failed');
-  const grant = db.prepare('SELECT id, projects FROM tokens WHERE digest=?').get(hash)!;
-  return { id: String(grant.id), projects: JSON.parse(String(grant.projects)) as string[] };
+    AND (max_uses IS NULL OR uses_count<max_uses)
+    RETURNING id,projects,all_projects,can_create_projects`).get(hash, kind, Date.now());
+  if (!update) fail(401, 'Authentication failed');
+  return { id: String(update.id), projects: JSON.parse(String(update.projects)) as string[], ...permissions(update) };
 }
 
 function issue(c: Context<Env>, services: Services, role: SessionRole, authorize: () => string | null) {

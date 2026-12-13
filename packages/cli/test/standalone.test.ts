@@ -1,21 +1,20 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import test from 'node:test';
-import type { Actor, Board, Lane, NowItem, Preview, Project, Snapshot, WallNode } from '@braidwall/shared';
+import test, { type TestContext } from 'node:test';
+import type { Actor, Board, Identity, Lane, ManagedActor, NowItem, Preview, Project, Snapshot, WallNode } from '@braidwall/shared';
 import { seedProject } from '../../server/src/board.ts';
 import { transaction } from '../../server/src/core.ts';
-import { fixture } from '../../server/test/fixture.ts';
+import { fixture, listenHttp } from '../../server/test/fixture.ts';
 import { consumer } from './consumer.ts';
 
 interface Enrollment { actor: Actor; projects: string[] }
 interface ToolResponse { tools: { name: string }[]; content: { text: string }[]; isError?: boolean }
 
-test('standalone consumers outside the workspace', async t => {
-  const f = await fixture();
+async function standalone(t: TestContext) {
+  const f = await fixture({ seed: false });
   t.after(f.close);
   const app = consumer(t);
   const headers = await f.login();
@@ -24,6 +23,11 @@ test('standalone consumers outside the workspace', async t => {
     assert.ok(response.ok, `${path}: HTTP ${response.status}`);
     return await response.json() as T;
   }
+  return { f, app, admin };
+}
+
+test('standalone consumers outside the workspace', async t => {
+  const { f, app, admin } = await standalone(t);
   const project = await admin<Project>('/projects', { slug: 'isolated', name: 'Consumer Board' });
   const scope = ['--project', project.id];
   const apiBoard = `/projects/${project.id}/board`;
@@ -121,20 +125,13 @@ test('standalone consumers outside the workspace', async t => {
   await t.test('wrong-site hints stop before I/O, redirects never carry credentials and discovery stops at Git', async t => {
     let hits = 0;
     const trap = createServer((_req, res) => { hits++; res.writeHead(403); res.end(); });
-    trap.listen(0, '127.0.0.1');
-    await once(trap, 'listening');
+    const { origin: hostile } = await listenHttp(trap);
     t.after(() => { trap.close(); });
-    const address = trap.address();
-    assert.ok(address && typeof address !== 'string');
-    const hostile = `http://127.0.0.1:${address.port}`;
     let initial = 0;
     const redirect = createServer((_req, res) => { initial++; res.writeHead(307, { Location: hostile }); res.end(); });
-    redirect.listen(0, '127.0.0.1');
-    await once(redirect, 'listening');
+    const { origin } = await listenHttp(redirect);
     t.after(() => { redirect.close(); });
-    const endpoint = redirect.address();
-    assert.ok(endpoint && typeof endpoint !== 'string');
-    const env = { BRAIDWALL_URL: `http://127.0.0.1:${endpoint.port}`, BRAIDWALL_TOKEN: `bw_act_${randomUUID()}` };
+    const env = { BRAIDWALL_URL: origin, BRAIDWALL_TOKEN: `bw_act_${randomUUID()}` };
     const hints = JSON.stringify({ serverUrl: hostile, projectId: project.id });
     writeFileSync(join(app.root, '.braidwall.json'), hints);
     assert.equal((await app.ok<Enrollment>(['whoami', ...a], { directory: nested })).actor.id, alice.actor.id);
@@ -144,6 +141,10 @@ test('standalone consumers outside the workspace', async t => {
     try {
       await Promise.all([
         app.reject(['whoami'], { env, directory: nested }),
+        app.reject(['project', 'list'], { env }),
+        app.reject(['project', 'create', '--slug', 'blocked', '--name', 'Blocked', '--idempotency-key', randomUUID()], { env }),
+        app.reject(['link', ...scope], { env }),
+        app.reject(['mcp', ...scope], { env }),
         app.reject(['project', 'board', ...b], { directory: nested }),
         app.reject(enroll(['--profile', 'wrong-site'], 'wrong-site'), { stdin: tokenA.token }),
       ]);
@@ -184,11 +185,218 @@ test('standalone consumers outside the workspace', async t => {
     app.verifyProfiles();
   });
 
+  await t.test('legacy explicit scope works, but forged identities, ambiguous scope and mixed credentials fail closed', async t => {
+    const legacy = { actor: alice.actor, role: 'actor', projects: [project.id] };
+    let identity: object = legacy;
+    const requests: string[] = [];
+    const endpoint = createServer((req, res) => {
+      requests.push(req.url!);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(identity));
+    });
+    const { origin: serverUrl } = await listenHttp(endpoint);
+    t.after(() => { endpoint.close(); });
+    const token = `bw_act_${randomUUID()}`;
+    const args = ['--profile', 'protocol'];
+    const directory = join(app.root, 'isolated protocol');
+    mkdirSync(directory);
+    writeFileSync(join(app.profiles, 'protocol.json'), JSON.stringify({
+      name: 'protocol', serverUrl, actorId: alice.actor.id, token, projects: [project.id],
+    }), { mode: 0o600, flag: 'wx' });
+    const create = ['project', 'create', '--slug', 'blocked', '--name', 'Blocked', '--idempotency-key', randomUUID()];
+    await Promise.all([
+      app.reject([...args, ...create], { directory, env: { BRAIDWALL_TOKEN: token } }),
+      app.reject([...args, 'whoami'], { directory, env: { BRAIDWALL_ADMIN_PASSWORD: randomUUID() } }),
+      app.reject([...args, 'whoami', '--url', serverUrl], { directory }),
+      app.reject(['whoami'], { directory, env: { BRAIDWALL_TOKEN: token, BRAIDWALL_URL: `${serverUrl}/foo/..` } }),
+    ]);
+    assert.equal(requests.length, 0);
+    const old = await app.ok<Identity>([...args, 'whoami'], { directory });
+    assert.equal(old.allProjects, false);
+    assert.equal(old.canCreateProjects, false);
+    assert.deepEqual(old.projects, [project.id]);
+    await app.reject([...args, ...create], { directory });
+    for (const invalid of [
+      { actor: bob.actor }, { role: 'admin' }, { actor: { ...alice.actor, revoked: true } },
+      { projects: undefined }, { projects: null }, { projects: null, allProjects: false },
+      { allProjects: true }, { allProjects: 'true', projects: null }, { canCreateProjects: 'false' },
+      { projects: [project.id, project.id] }, { projects: Array.from({ length: 513 }, (_, i) => `p${i}`) },
+      { actor: { ...alice.actor, name: token } },
+    ]) {
+      identity = { ...legacy, ...invalid };
+      await app.reject([...args, 'whoami'], { directory });
+    }
+    identity = { ...legacy, projects: [] };
+    await app.reject([...args, ...scope, 'project', 'board'], { directory });
+    identity = { ...legacy, role: 'write_key', actor: { ...alice.actor, origin: 'key', id: 'key:id:alias' }, projects: null, allProjects: true };
+    await app.reject(['whoami'], { directory, env: {
+      BRAIDWALL_TOKEN: `bw_key_${randomUUID()}`, BRAIDWALL_ACTOR: 'alias', BRAIDWALL_URL: serverUrl,
+    } });
+    assert.ok(requests.every(path => path === '/api/v1/whoami'));
+  });
+
   await t.test('revocation rejects the profile without affecting the other profile', async () => {
-    await admin(`/actors/${alice.actor.id}`, { revoked: true }, 'PATCH');
+    await admin(`/actors/${alice.actor.id}`, { revoked: true, expectedVersion: 1 }, 'PATCH');
     await app.reject([...a, 'whoami']);
     assert.equal((await app.ok<Enrollment>([...b, 'whoami'])).actor.id, bob.actor.id);
   });
+});
+
+test('v1 credentials follow live grants, independent creation rights and tightening without rewriting the profile', async t => {
+  const { f, app, admin } = await standalone(t);
+  const joinToken = async (allProjects: boolean, projects: string[]) => (await admin<{ token: string }>('/tokens', {
+    kind: 'join', maxUses: 1, projects, allProjects,
+  })).token;
+  const wide = ['--profile', 'dynamic'];
+  const dynamic = await app.ok<Identity>(['enroll', '--url', f.origin, ...wide, '--slug', 'dynamic', '--name', 'Dynamic'],
+    { stdin: await joinToken(true, []) });
+  assert.equal(dynamic.allProjects, true);
+  assert.equal(dynamic.canCreateProjects, false);
+  assert.equal(dynamic.projects, null);
+  const saved = JSON.parse(readFileSync(join(app.profiles, 'dynamic.json'), 'utf8'));
+  assert.deepEqual(Object.keys(saved).sort(), ['actorId', 'name', 'projects', 'serverUrl', 'token']);
+  assert.equal(saved.projects, null);
+  assert.equal(saved.actorId, dynamic.actor!.id);
+  assert.deepEqual(await app.ok([...wide, 'project', 'list']), []);
+
+  const newProject = (slug: string) => ['project', 'create', '--slug', slug, '--name', slug];
+  const create = (slug: string) => [...newProject(slug), '--idempotency-key', randomUUID()];
+  await app.reject([...wide, ...create('forbidden')]);
+  const adminArgs = ['--admin', '--url', f.origin, ...newProject('initial')];
+  const adminSession = { env: { BRAIDWALL_ADMIN_PASSWORD: f.adminPassword } };
+  const initial = await app.ok<Project>(adminArgs, adminSession);
+  await app.reject(adminArgs, adminSession);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM sessions').get()!.n, 1, 'only the fixture login should remain');
+  assert.deepEqual((await app.ok<Project[]>([...wide, 'project', 'list'])).map(p => p.id), [initial.id]);
+  const write = (slug: string) => ['lane', 'create', '--slug', slug, '--name', slug];
+  const dynamicLane = await app.ok<Lane>([...wide, '--project', initial.id, ...write('future')]);
+  assert.equal(dynamicLane.submittedBy, dynamic.actor!.id);
+  const bindings = (id: string) => f.db.prepare('SELECT project_id FROM actor_projects WHERE actor_id=? ORDER BY project_id')
+    .all(id).map(row => row.project_id);
+  assert.deepEqual(bindings(dynamic.actor!.id), []);
+
+  // Exchange an ordinary Join exactly as a v1 client did. No v1.1 profile writer is involved.
+  const response = await f.request('/auth/enroll', {
+    body: { token: await joinToken(false, [initial.id]), slug: 'agy-gemini', name: 'Synthetic' },
+  });
+  assert.equal(response.status, 200);
+  const { actor, token } = await response.json() as { actor: Actor; token: string };
+  const name = 'agy-gemini';
+  const profile = ['--profile', name];
+  const path = join(app.profiles, `${name}.json`);
+  const original = JSON.stringify({ name, serverUrl: f.origin, actorId: actor.id, token, projects: [initial.id] }) + '\n';
+  writeFileSync(path, original, { mode: 0o600, flag: 'wx' });
+  app.verifyProfiles();
+  const current = async () => (await admin<ManagedActor[]>('/actors')).find(item => item.id === actor.id)!;
+  const patch = async (changes: object) => admin<ManagedActor>(`/actors/${actor.id}`,
+    { ...changes, expectedVersion: (await current()).profileVersion }, 'PATCH');
+  const whoami = () => app.ok<Identity>([...profile, 'whoami']);
+  const before = await whoami();
+  assert.deepEqual(before.actor, actor);
+  assert.deepEqual(before.projects, [initial.id]);
+  assert.equal(before.allProjects, false);
+  assert.equal(before.canCreateProjects, false);
+  await app.reject([...profile, ...create('before')]);
+  assert.equal((await app.ok<Board>([...profile, 'project', 'board', '--project', initial.id])).project.id, initial.id);
+
+  const full = await patch({ allProjects: true, projects: [], canCreateProjects: true });
+  const elevated = await whoami();
+  assert.deepEqual(elevated.actor, actor);
+  assert.equal(elevated.allProjects, true);
+  assert.equal(elevated.projects, null);
+  assert.equal(elevated.canCreateProjects, true);
+  await Promise.all([
+    app.reject([...profile, ...newProject('no-key')]),
+    app.reject([...profile, ...create('archived-override'), '--archived', 'false']),
+    app.reject([...profile, 'project', 'update', '--project', initial.id, '--expected-version', '1', '--name', 'Denied']),
+  ]);
+  const publications: [string, number][] = [];
+  const publish = f.hub.publish.bind(f.hub);
+  f.hub.publish = (id, version) => { publications.push([id, version]); publish(id, version); };
+  const config = join(app.cwd, '.braidwall.json');
+  async function createOnce(args: string[], prior: ManagedActor) {
+    const start = publications.length;
+    const project = await app.ok<Project>(args);
+    assert.deepEqual(await app.ok(args), project);
+    assert.deepEqual(publications.slice(start), [[project.id, 1]]);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM projects WHERE slug=?').get(project.slug)!.n, 1);
+    assert.equal(f.db.prepare(`SELECT COUNT(*) AS n FROM board_requests
+      WHERE principal_key=? AND project_id='' AND operation='project.create' AND idem_key=?`).get(`actor:${actor.id}`, args.at(-1)!)!.n, 1);
+    assert.deepEqual(bindings(actor.id), prior.allProjects ? [] : [project.id]);
+    assert.equal((await current()).profileVersion, prior.profileVersion + Number(!prior.allProjects));
+    return project;
+  }
+  async function linkAndWrite(project: Project, directory: string) {
+    const target = ['--project', project.id];
+    const opts = { directory };
+    await app.ok(['link', ...profile, ...target], opts);
+    assert.deepEqual(JSON.parse(readFileSync(join(directory, '.braidwall.json'), 'utf8')), { serverUrl: f.origin, projectId: project.id });
+    assert.equal((await app.ok<Board>([...profile, 'project', 'board'], opts)).project.id, project.id);
+    const lane = [...profile, ...write('attached')];
+    await app.reject(lane, opts);
+    const submitted = await app.ok<Lane>([...lane, ...target], opts);
+    assert.equal(submitted.submittedBy, actor.id);
+    assert.equal((await admin<Board>(`/projects/${project.id}/board`)).lanes[0].id, submitted.id);
+  }
+  const unlimitedArgs = [...profile, ...create('unlimited')];
+  const unlimited = await createOnce(unlimitedArgs, full);
+  assert.equal(existsSync(config), false);
+  const archived = await admin<Project>('/projects', { slug: 'archived', name: 'Archived', archived: true });
+  for (const id of [archived.id, randomUUID()]) {
+    await Promise.all(['link', 'mcp'].map(command => app.reject([command, ...profile, '--project', id])));
+    assert.equal(existsSync(config), false);
+  }
+  await linkAndWrite(unlimited, app.cwd);
+  const conflict = [...profile, '--project', initial.id];
+  await Promise.all([
+    app.reject([...conflict, ...write('wrong-board')]), app.reject([...conflict, 'link']), app.reject([...conflict, 'mcp']),
+  ]);
+  assert.equal(JSON.parse(readFileSync(config, 'utf8')).projectId, unlimited.id);
+
+  await app.mcp<ToolResponse>([...profile, '--project', unlimited.id], async rpc => {
+    const tools = (await rpc('tools/list', {})).tools.map(tool => tool.name);
+    assert.ok(tools.every(tool => /^(whoami|board|lane_.+|node_.+|now_.+)$/.test(tool)));
+    const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: args });
+    const own = await call('whoami');
+    assert.deepEqual(JSON.parse(own.content[0].text), { role: 'actor', actor, projectId: unlimited.id });
+    assert.equal(JSON.parse((await call('board')).content[0].text).project.id, unlimited.id);
+    const fields = { slug: 'via-mcp', name: 'MCP', idempotencyKey: randomUUID() };
+    for (const override of [{ projectId: initial.id }, { serverUrl: f.origin }, { profile: 'dynamic' }, { token: 'forged' }]) {
+      assert.equal((await call('lane_create', { ...fields, ...override })).isError, true);
+    }
+    assert.equal((await call('project_create', {})).isError, true);
+    assert.equal(JSON.parse((await call('lane_create', fields)).content[0].text).submittedBy, actor.id);
+    await patch({ allProjects: false, projects: [] });
+    for (const tool of ['whoami', 'board', 'lane_create']) {
+      assert.equal((await call(tool, tool === 'lane_create' ? fields : {})).isError, true);
+    }
+  });
+  assert.deepEqual((await whoami()).projects, []);
+  assert.deepEqual(await app.ok([...profile, 'project', 'list']), []);
+  await app.reject([...profile, 'project', 'board']);
+  assert.match(await app.reject(unlimitedArgs), /HTTP 403/);
+  const directory = join(app.root, 'new link');
+  mkdirSync(directory);
+  await app.reject([...profile, '--project', initial.id, 'project', 'board'], { directory });
+  const limitedArgs = [...profile, ...create('limited')];
+  const limited = await createOnce(limitedArgs, await current());
+  assert.deepEqual((await whoami()).projects, [limited.id]);
+  assert.equal(JSON.parse(readFileSync(config, 'utf8')).projectId, unlimited.id);
+  await linkAndWrite(limited, directory);
+  await patch({ canCreateProjects: false });
+  await app.reject(limitedArgs);
+  assert.equal((await whoami()).canCreateProjects, false);
+  await app.reject(['mcp', ...profile, '--project', unlimited.id]);
+  await app.mcp<ToolResponse>([...profile, '--project', limited.id], async rpc => {
+    const call = (name: string) => rpc('tools/call', { name, arguments: {} });
+    assert.equal(JSON.parse((await call('whoami')).content[0].text).actor.id, actor.id);
+    await patch({ revoked: true });
+    assert.equal((await call('whoami')).isError, true);
+    assert.equal((await call('board')).isError, true);
+  }, directory);
+  await Promise.all([app.reject([...profile, 'whoami']), app.reject(limitedArgs), app.reject([...profile, 'project', 'board'], { directory })]);
+  assert.ok(readFileSync(path, 'utf8') === original, 'v1 profile bytes changed');
+  app.verifyProfiles();
 });
 
 test('a dense 5,000-node export fits the upload limit and restores all 139,216 edges', async t => {

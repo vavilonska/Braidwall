@@ -3,28 +3,43 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { getRequestListener } from '@hono/node-server';
 import { createApp } from '../src/app.ts';
 import type { Identity } from '@braidwall/shared';
 
 interface RequestOptions { method?: string; body?: unknown; headers?: Record<string, string> }
 
-export async function fixture(options: { open?: boolean; seed?: boolean } = {}) {
+// Some Windows installations allocate ephemeral ports from 1024. Fetch
+// blocks these non-privileged ports before any HTTP request reaches the app.
+const blocked = new Set([1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
+
+export async function listenHttp(server: Server) {
+  const host = '127.0.0.1';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    server.listen(0, host);
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a local TCP listener');
+    const { port } = address;
+    if (port >= 1024 && !blocked.has(port)) return { host, port, origin: `http://${host}:${port}` };
+    const closed = once(server, 'close');
+    server.close();
+    await closed;
+  }
+  throw new Error('No Fetch-compatible loopback port allocated');
+}
+
+export async function fixture(options: { open?: boolean; seed?: boolean; trustProxy?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bw-server-'));
   const adminPassword = randomBytes(24).toString('hex');
   const viewPassword = randomBytes(24).toString('hex');
-  const host = '127.0.0.1';
   const server = createServer();
-  server.listen(0, host);
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('Expected a local TCP listener');
-  const { port } = address;
-  const origin = `http://${host}:${port}`;
+  const { host, port, origin } = await listenHttp(server);
   const base = origin + '/api/v1';
   const { app, db, hub } = createApp({
-    host, port, publicUrl: origin, dataDir: dir, open: options.open ?? false, trustProxy: false,
+    host, port, publicUrl: origin, dataDir: dir, open: options.open ?? false, trustProxy: options.trustProxy ?? false,
     adminPassword, viewPassword,
   }, options.seed);
   server.on('request', getRequestListener(app.fetch));
@@ -55,5 +70,5 @@ export async function fixture(options: { open?: boolean; seed?: boolean } = {}) 
     db.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
   }
-  return { base, origin, adminPassword, viewPassword, db, dir, close, request, login };
+  return { base, origin, adminPassword, viewPassword, db, hub, dir, close, request, login };
 }

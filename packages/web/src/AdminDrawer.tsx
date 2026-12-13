@@ -40,7 +40,7 @@ export function AdminDrawer({ board, projects, refresh, onClose, edit }: {
   function panel() {
     switch (section) {
       case '项目': return <Projects projects={projects} current={board?.project.id}/>;
-      case '署名': return <Actors/>;
+      case '署名': return <Actors projects={projects}/>;
       case '授权': return <Grants projects={projects} current={board?.project.id}/>;
       case '密码': return <Password/>;
     }
@@ -63,6 +63,7 @@ export function AdminDrawer({ board, projects, refresh, onClose, edit }: {
               onClick={() => {
                 if (section === name) return;
                 clearNotice(); setInitial(null); setSection(name);
+                if (name === '署名' || name === '授权') refresh();
                 top.current?.scrollIntoView({ block: 'nearest' });
               }}><Icon size={16} aria-hidden="true"/>{name}</button>)}
           </nav>

@@ -24,7 +24,7 @@ export async function snapshot(action: 'export' | 'preview' | 'import', repo: Re
   const authorization = action === 'import' ? {
     boardVersion: version.parse(args.boardVersion), confirmation: z.string().min(1).parse(args.confirmation),
   } : undefined;
-  const client = await connect(repo, opts, true);
+  const client = await connect(repo, opts, { target: 'read', admin: 'allowed' });
   try {
     const base = `/projects/${project(client)}/snapshot`;
     if (action === 'export') {

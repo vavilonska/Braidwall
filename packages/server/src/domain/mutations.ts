@@ -21,6 +21,7 @@ export interface Write {
 }
 
 const expected = z.strictObject({ expectedVersion: version });
+const actorProject = projectFields.omit({ archived: true });
 const editProject = projectFields.partial().extend(expected.shape);
 const editLane = laneFields.partial().extend(expected.shape);
 const editNode = nodeFields.partial().extend(expected.shape);
@@ -39,8 +40,9 @@ function checkVersion(entity: { version: number }, expectedVersion: number) {
   if (entity.version !== expectedVersion) conflict(`Version mismatch: expected ${expectedVersion}, current ${entity.version}`);
 }
 
-export function createProject(db: DatabaseSync, body: Record<string, unknown>, time: number): Project {
-  const fields = projectFields.parse({ description: '', statusLabels: {}, archived: false, ...body });
+export function createProject(db: DatabaseSync, body: Record<string, unknown>, time: number, admin: boolean): Project {
+  const input = { description: '', statusLabels: {}, ...body };
+  const fields = admin ? projectFields.parse({ archived: false, ...input }) : { ...actorProject.parse(input), archived: false };
   const project = { ...fields, id: randomUUID(), version: 1, boardVersion: 1, updatedAt: time };
   saveProject(db, project);
   return project;

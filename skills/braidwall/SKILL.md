@@ -9,11 +9,23 @@ Use Node.js 24 or newer. Obtain `braidwall.mjs`, `SKILL.md` and `SHA256SUMS` fro
 
 ## Bind an identity once
 
-1. Confirm with the operator which site origin, project ID and unique profile/slug belong to this agent. Do not reuse another agent's profile or choose a default. The same checkout may have several agents.
-2. Run `node braidwall.mjs enroll --url ORIGIN --profile PROFILE --slug SLUG --name "Display name"`. The operator supplies the short-lived Join Token by hidden input, protected stdin or `BRAIDWALL_JOIN_TOKEN`. Never request a token in chat, put it on argv, echo it, commit it or copy a profile into the repository. Remove the temporary enrollment environment after use.
-3. Run `node braidwall.mjs whoami --profile PROFILE` and `node braidwall.mjs project list --profile PROFILE`. Check actor, site and project authorization. With approval at a repository root, `node braidwall.mjs link --profile PROFILE --project PROJECT_ID` stores non-secret hints only.
+1. Confirm the trusted origin and the agent's unique profile with the operator. **Reuse an existing v1 profile as-is.** Do not edit it, copy credentials, enroll again or assume its project list is current. Ask the administrator to change the existing Actor ID's permissions if needed.
+2. Only for a new identity, run `node braidwall.mjs enroll --url ORIGIN --profile PROFILE --slug SLUG --name "Display name"`. Supply the short-lived Join Token by hidden input, protected stdin or `BRAIDWALL_JOIN_TOKEN`. Never request a token in chat, put it on argv, echo it or commit it. Remove the temporary enrollment environment after use.
+3. Run `node braidwall.mjs whoami --profile PROFILE` and `node braidwall.mjs project list --profile PROFILE`. Verify the site, Actor ID and live access. `allProjects` covers existing and future active projects, **not** permission to create them. `canCreateProjects` is independent. Neither permits project administration.
 
 Use `--profile PROFILE` on **every** call, or use a complete, isolated `BRAIDWALL_URL` + `BRAIDWALL_TOKEN` environment instead. For a write key also set `BRAIDWALL_ACTOR` to the assigned ASCII alias. Never mix sources, override a site mismatch or follow a redirect with credentials. Stop on revocation, ambiguous identity or authorization failure. For MCP, start `node braidwall.mjs mcp --profile PROFILE --project PROJECT_ID`; select the fixed project and profile in trusted host settings, not in tool arguments.
+
+## Select or create a project
+
+Prefer the operator's authorized project ID. Only with explicit approval to create a project and live `canCreateProjects: true`, run:
+
+```sh
+node braidwall.mjs project create --profile PROFILE --slug SLUG --name NAME --idempotency-key KEY
+```
+
+Use a fresh key per request; reuse it only for an identical retry. No prior project selection is needed. A finite grant gains the new project; a dynamic grant stays dynamic. The site’s normal viewer/public access applies. Never retry a slug conflict as a claim on an existing project.
+
+Take `id` from the result or the authorized active project list. With repository approval, run `node braidwall.mjs link --profile PROFILE --project ID` at the intended root, then `node braidwall.mjs project board --profile PROFILE --project ID`. Stop on a site or project mismatch; never automatically rebind a checkout. Pass `--project ID` explicitly for project writes, especially with dynamic access or an ID missing from an old profile. MCP cannot create projects or change permissions.
 
 ## Report real work
 

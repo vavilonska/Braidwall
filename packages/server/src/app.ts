@@ -3,6 +3,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
 import { maxJsonBytes } from '@braidwall/shared';
 import { createHub, registerAuth } from './auth.ts';
+import { rateLimiter } from './auth/rate-limit.ts';
 import { registerBoard } from './board.ts';
 import { connect } from './connection.ts';
 import { fail, RequestError, transaction, type Config, type Env } from './core.ts';
@@ -42,7 +43,7 @@ async function jsonBody(request: Request): Promise<Record<string, unknown>> {
 export function createApp(config: Config, withSeed = false) {
   const db = connect(config.dataDir);
   const hub = createHub();
-  const services = { db, hub, config };
+  const services = { db, hub, config, limit: rateLimiter(config.trustProxy) };
   const app = new Hono<Env>();
   app.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store');

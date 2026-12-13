@@ -2,44 +2,56 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { actorColor, actorSchema, slug, type Actor } from '@braidwall/shared';
 import { fail, type Env, type Principal, type Services } from '../core.ts';
 import { digest, matches } from './crypto.ts';
-import type { RateLimiter } from './rate-limit.ts';
 import { lookupSession, sessionCookie } from './sessions.ts';
-import { actorRecord } from './store.ts';
+import { actorFrom } from '../domain/store.ts';
+import { permissions, profiles } from './store.ts';
 
-function bearer(c: Context<Env>, { db }: Services, limit: RateLimiter, authorization: string): Principal {
+function bearer(c: Context<Env>, { db, limit }: Services, authorization: string, previous?: Principal): Principal {
   const token = /^Bearer (bw_(?:act|key)_[a-z0-9_-]{43})$/i.exec(authorization)?.[1];
   if (!token) fail(401, 'Authentication failed');
   const hash = digest(token);
   const alias = c.req.header('X-Braidwall-Actor');
   if (token.startsWith('bw_act_')) {
     if (alias !== undefined) fail(400, 'Unexpected alias');
-    const row = db.prepare(`SELECT a.* FROM actors a JOIN actor_secrets s ON s.actor_id=a.id
+    const row = db.prepare(`${profiles} JOIN actor_secrets s ON s.actor_id=a.id
       WHERE s.digest=? AND a.origin='actor' AND a.revoked=0`).get(hash);
     if (!row) fail(401, 'Authentication failed');
-    const actor = actorRecord(row);
-    const projects = db.prepare('SELECT project_id FROM actor_projects WHERE actor_id=? ORDER BY project_id')
-      .all(actor.id).map(p => String(p.project_id));
-    return { role: 'actor', key: `actor:${actor.id}`, actor, projects };
+    const actor = actorFrom(row);
+    const access = permissions(row);
+    const projects = access.allProjects ? null : JSON.parse(String(row.projects));
+    return { role: 'actor', key: `actor:${actor.id}`, actor, projects, ...access };
   }
   const grant = db.prepare("SELECT id,projects FROM tokens WHERE kind='write_key' AND digest=? AND revoked=0 AND expires_at>?")
     .get(hash, Date.now());
   if (!grant) fail(401, 'Authentication failed');
   const grantId = String(grant.id);
-  limit(c, 'write_key', grantId);
+  if (!previous) limit(c, 'write_key', grantId);
   const name = slug.parse(alias);
   const key = `key:${grantId}:${name}`;
   const body = c.get('body');
-  const displayName = actorSchema.shape.name.optional().parse(body.displayName);
-  delete body.displayName;
+  const displayName = previous ? previous.displayName : actorSchema.shape.name.optional().parse(body.displayName);
+  if (!previous) delete body.displayName;
   const row = db.prepare('SELECT * FROM actors WHERE id=?').get(key);
   if (row && (row.origin !== 'key' || row.revoked)) fail(401, 'Authentication failed');
-  const actor: Actor = row ? actorRecord(row) : {
+  const actor: Actor = row ? actorFrom(row) : {
     id: key, slug: key, name: displayName ?? name, color: actorColor(key), icon: 'terminal', origin: 'key', revoked: false,
   };
   return { role: 'write_key', key, actor, grantId, displayName, projects: JSON.parse(String(grant.projects)) };
 }
 
-export function middleware(services: Services, limit: RateLimiter) {
+// Re-resolve the actual credential in the board's transaction. A session or
+// bearer that expired while waiting must not fall back to anonymous access.
+export function currentPrincipal(c: Context<Env>, services: Services): Principal {
+  const previous = c.get('principal');
+  if (previous.role === 'open') return previous;
+  const current = previous.sessionId
+    ? lookupSession(c, services, sessionCookie(c)!)
+    : bearer(c, services, c.req.header('Authorization')!, previous);
+  if (current.key !== previous.key || current.role !== previous.role) fail(401, 'Authentication failed');
+  return current;
+}
+
+export function middleware(services: Services) {
   const origin: MiddlewareHandler<Env> = async (c, next) => {
     const supplied = c.req.header('Origin');
     if (supplied !== undefined && supplied !== services.config.publicUrl) fail(403, 'Invalid origin');
@@ -50,7 +62,7 @@ export function middleware(services: Services, limit: RateLimiter) {
     const authorization = c.req.header('Authorization');
     if (authorization !== undefined) {
       if (cookie !== undefined || c.req.header('X-Braidwall-CSRF') !== undefined) fail(400, 'Mixed credentials');
-      return bearer(c, services, limit, authorization);
+      return bearer(c, services, authorization);
     }
     if (c.req.header('X-Braidwall-Actor') !== undefined) fail(401, 'Authentication failed');
     if (cookie !== undefined) return lookupSession(c, services, cookie);
