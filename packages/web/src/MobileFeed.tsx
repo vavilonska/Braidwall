@@ -1,67 +1,59 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, CornerDownRight } from 'lucide-react';
+import { Clock3, CornerDownRight } from 'lucide-react';
 import type { Board, WallNode } from '@braidwall/shared';
-import { ActorChips, indexBoard, LaneIcon, StatusBadge, statusColors } from './ui.tsx';
-import { Elapsed } from './OverviewNow.tsx';
+import { useToday } from './clock.tsx';
+import { ActorChips, dayName, elapsed, Emblem, indexBoard, StatusBadge } from './ui.tsx';
+import { tone } from './controls.tsx';
 
 interface FeedProps {
   board: Board;
   nodes: WallNode[];
-  laneId: string;
-  onLane: (id: string) => void;
   onOpen: (node: WallNode) => void;
-  onWall: () => void;
 }
 
 const batchSize = 60;
 
-export function MobileFeed({ board, nodes, laneId, onLane, onOpen, onWall }: FeedProps) {
+export function MobileFeed({ board, nodes, onOpen }: FeedProps) {
   const [count, setCount] = useState(batchSize);
   const { lanes } = indexBoard(board);
+  const today = useToday();
   const sorted = useMemo(() => [...nodes].sort((a, b) => b.date.localeCompare(a.date)), [nodes]);
-  const names = useMemo(() => new Map(board.nodes.map(node => [node.id, node.title])), [board]);
-  return <section className="bw-feed" aria-label="竖向时间动态流">
-    <div className="bw-lane-cards">
-      {board.lanes.map(lane => <button key={lane.id} className="bw-entry" style={{ borderLeftColor: lane.color }}
-        aria-pressed={laneId === lane.id} onClick={() => onLane(lane.id === laneId ? '' : lane.id)}>
-        <span className="bw-between">
-          <strong className="bw-truncate"><LaneIcon lane={lane} /> {lane.name}</strong>
-          <StatusBadge project={board.project} status={lane.status} />
-        </span>
-        {lane.description && <span className="bw-clamp">{lane.description}</span>}
-      </button>)}
-    </div>
-    <div className="bw-card">
-      <div className="bw-between bw-feed-head">
-        <h2>时间轴记录（最新在上）<span role="status">{sorted.length} 条记录</span></h2>
-        <button onClick={onWall}>切到泳道画布 <ArrowRight size={14} aria-hidden="true" /></button>
-      </div>
-      {!sorted.length && <p className="bw-empty">没有匹配的记录。</p>}
-      <ol>
-        {sorted.slice(0, count).map(node => {
-          const lane = lanes.get(node.laneId);
-          return <li key={node.id}>
-            <span className="bw-dot" aria-hidden="true" style={{ color: statusColors[node.status] }} />
-            <button className="bw-entry" onClick={() => onOpen(node)}>
-              <span className="bw-between">
-                <time>{node.date}</time>
-                {lane && <span className="bw-truncate"><LaneIcon lane={lane} /> {lane.name}</span>}
-                <StatusBadge project={board.project} status={node.status} />
-              </span>
-              <strong>{node.title}</strong>
-              {node.summary && <span className="bw-clamp">{node.summary}</span>}
-              <span className="bw-between bw-entry-foot">
-                <ActorChips board={board} ids={node.actors} limit={3} />
-                {node.durationMs !== null && <Elapsed ms={node.durationMs} />}
-              </span>
-              {node.parents.length > 0 && <span className="bw-clamp">
-                <CornerDownRight aria-hidden="true" size={13} /> 承接自：{node.parents.map(id => names.get(id)).join(' / ')}
-              </span>}
-            </button>
-          </li>;
-        })}
-      </ol>
-      {sorted.length > count && <button onClick={() => setCount(current => current + batchSize)}>加载更多记录</button>}
-    </div>
+  const names = useMemo(() => new Map(board.nodes.map(node => [node.id, node.title])), [board.nodes]);
+  const days = useMemo(() => {
+    const groups = new Map<string, WallNode[]>();
+    for (const node of sorted.slice(0, count)) {
+      const group = groups.get(node.date);
+      if (group) group.push(node);
+      else groups.set(node.date, [node]);
+    }
+    return [...groups];
+  }, [sorted, count]);
+  return <section className="feed" aria-label="竖向时间动态流">
+    {days.map(([date, entries]) => <section key={date} className="day">
+      <h3><time dateTime={date} title={date}>
+        {date === today ? '今天' : date.slice(0,4) === today.slice(0,4) ? date.slice(5).replace('-', ' / ') : date}
+      </time> {dayName(date)}</h3>
+      <div>{entries.map(node => {
+        const lane = lanes.get(node.laneId);
+        const parents = node.parents.map(id => names.get(id) ?? id).join(' / ');
+        return <button type="button" key={node.id} className="story" onClick={() => onOpen(node)} style={tone(lane?.color)}>
+          <Emblem lane={lane}/><span className="story-body">
+            <span className="row"><span className="story-lane cut">{lane?.name}</span>
+              <StatusBadge project={board.project} status={node.status}/>
+            </span>
+            <strong>{node.title}</strong>
+            <span className="story-summary">
+              {node.summary && <span className="story-note">{node.summary}</span>}
+              {parents && <small title={parents} className="story-parents"><CornerDownRight size={13} aria-hidden/>承接自 {parents}</small>}
+            </span>
+            <span className="row"><ActorChips board={board} ids={node.actors}/>
+              {node.durationMs !== null && <span className="duration"><Clock3 size={13} aria-hidden/>{elapsed(node.durationMs)}</span>}
+            </span>
+          </span>
+        </button>;
+      })}</div>
+    </section>)}
+    {sorted.length > count && <button type="button" className="subtle load-more"
+      onClick={() => setCount(current => current + batchSize)}>加载更多记录（剩余 {sorted.length - count} 条）</button>}
   </section>;
 }

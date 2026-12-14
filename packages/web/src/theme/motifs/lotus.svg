@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 328 44" fill="none" stroke="#285a9b" stroke-width="1.6" stroke-linecap="round">
+  <defs>
+    <g id="vine">
+      <path d="M0 4Q-23 -10 -37 0C-66 19 -82 -13 -99 -3Q-108 2 -120 1H-157"/>
+      <path d="M-19 -5Q-39 -17 -42 -9C-45 1 -31 -5 -36 -8M-29 -4Q-21 11 -35 13Q-44 14 -39 7Q-36 4 -34 8M-57 5Q-74 5 -78 -4C-82 -15 -68 -17 -66 -10C-64 -3 -73 -4 -72 -9"/>
+      <g fill="#19468b" stroke-width=".8">
+        <path d="M-7 -3Q-29 -5 -32 -18Q-19 -18 -7 -3M-11 2Q-19 16 -28 13Q-23 4 -11 2"/>
+        <path d="M-41 0Q-50 -14 -61 -9Q-58 1 -41 0M-51 6Q-65 7 -72 14Q-58 16 -51 6"/>
+        <path d="M-77 1Q-88 -2 -95 8Q-82 10 -77 1M-94 -5Q-106 -13 -110 -9Q-102 -4 -94 -5"/>
+        <path d="M-142 1L-129 -2L-116 1L-129 4Z"/>
+        <circle cx="-49" cy="9" r="1.6"/><circle cx="-90" cy="-10" r="1.6"/><circle cx="-118" cy="6" r="1.3"/>
+      </g>
+      <path stroke="#f7fcfc" stroke-width=".8" d="M-15 -8L-27 -15M-15 5L-23 10M-46 -2L-55 -7M-79 3L-91 7"/>
+    </g>
+    <g id="petal">
+      <path d="M0 -2C-12 -16 -1 -16 0 -21C1 -16 12 -16 0 -2Z" fill="#cbe1ef"/>
+      <path d="M0 -6Q-6 -11 0 -16Q6 -11 0 -6Z" fill="#1d488c" stroke-width=".6"/>
+    </g>
+  </defs>
+  <g transform="translate(164 22)">
+    <use href="#vine"/>
+    <use href="#vine" transform="scale(-1 1)"/>
+    <g fill="#fcffff">
+      <use href="#petal"/><use href="#petal" transform="rotate(45)"/>
+      <use href="#petal" transform="rotate(90) scale(.78)"/><use href="#petal" transform="rotate(135)"/>
+      <use href="#petal" transform="rotate(180)"/><use href="#petal" transform="rotate(225)"/>
+      <use href="#petal" transform="rotate(270) scale(.78)"/><use href="#petal" transform="rotate(315)"/>
+      <circle r="7"/><circle r="3.2" fill="#17438b"/>
+    </g>
+  </g>
+</svg>

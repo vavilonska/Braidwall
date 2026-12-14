@@ -2,6 +2,8 @@ import { useRef, useState } from 'react';
 import { Copy, KeyRound } from 'lucide-react';
 import type { Grant, ManagedActor, Project } from '@braidwall/shared';
 import { api, ApiError } from '../api.ts';
+import { PasswordField } from '../controls.tsx';
+import { Palette } from './Fields.tsx';
 import { Collection, Confirm, RemoteList, text, useAdmin } from './common.tsx';
 
 const origins = { admin: '管理员', actor: '自主登记', key: 'Write Key 别名', snapshot: '快照历史署名' };
@@ -91,9 +93,9 @@ export function Actors({ projects }: { projects: Project[] }) {
           save(new FormData(e.currentTarget));
         }}>
           <p className="adm-info">{origins[actor.origin]} · <code>{actor.slug}</code> · 档案版本 v{actor.profileVersion}<br/>ID：<code>{actor.id}</code></p>
-          <fieldset className="adm-grid" disabled={!editable}>
+          <fieldset className="adm-stack" disabled={!editable}>
             <label>显示名<input required name="name" maxLength={80} defaultValue={actor.name}/></label>
-            <label>署名颜色<input type="color" name="color" defaultValue={actor.color}/></label>
+            <Palette initial={actor.color} name="署名颜色"/>
           </fieldset>
           {actor.origin === 'actor' && <fieldset disabled={!editable}><ActorProjects actor={actor} projects={projects}/></fieldset>}
           {editable ? <div className="adm-actions">
@@ -189,7 +191,7 @@ function IssueForm({ projects, current, onIssued }: {
       onIssued({ grant, secret: kind === 'tv' ? url! : token, publicUrl });
     });
   }}>
-    <div className="adm-toolbar">
+    <div className="adm-toolbar adm-kind" role="group" aria-label="授权类型">
       {(Object.keys(kinds) as Grant['kind'][]).map(key => <button key={key} type="button" aria-pressed={kind === key}
         onClick={() => {
           if (kind === key) return;
@@ -268,11 +270,14 @@ export function Password() {
       if (role === 'admin') window.location.reload();
     }, '密码已修改');
   }}>
-    <label>账户<select value={role} onChange={e => setRole(e.target.value as 'admin' | 'viewer')}>
-      <option value="viewer">只读访客</option><option value="admin">管理员</option>
-    </select></label>
-    <label>新密码<input type="password" name="password" autoComplete="new-password" required minLength={8} maxLength={256}/></label>
-    <label>确认新密码<input type="password" name="repeat" autoComplete="new-password" required minLength={8} maxLength={256}/></label>
+    <h3>修改登录口令</h3>
+    <div className="adm-toolbar adm-kind" role="group" aria-label="账户">
+      <button type="button" aria-pressed={role === 'viewer'} onClick={() => setRole('viewer')}>只读访客</button>
+      <button type="button" aria-pressed={role === 'admin'} onClick={() => setRole('admin')}>管理员</button>
+    </div>
+    <input type="hidden" name="username" autoComplete="username" value={role}/>
+    <PasswordField label="新密码" name="password" autoComplete="new-password" required minLength={8} maxLength={256}/>
+    <PasswordField label="确认新密码" name="repeat" autoComplete="new-password" required minLength={8} maxLength={256}/>
     <p className="adm-info">{role === 'admin' ? '修改后所有管理员会话将失效，包括当前会话。请使用新密码重新登录。' : '修改后所有只读访客会话将失效。'}</p>
     <button type="submit" className="primary">修改{role === 'admin' ? '管理员' : '访客'}密码</button>
   </form>;

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 256">
+  <defs>
+    <linearGradient id="pigment" x1=".9" y1="0" x2=".16" y2="1">
+      <stop stop-color="#193879"/><stop offset=".36" stop-color="#3366a6"/><stop offset=".75" stop-color="#578dc3"/><stop offset="1" stop-color="#b6d2e3"/>
+    </linearGradient>
+    <linearGradient id="petal" x1=".1" x2=".95" y2=".12">
+      <stop stop-color="#204486"/><stop offset=".44" stop-color="#5489bc"/><stop offset=".9" stop-color="#e0edf4"/>
+    </linearGradient>
+    <g id="leaf">
+      <path d="M-1 1Q9 -16 27 -13L38 -16L31 -11Q30 1 20 3Q14 5 6 2Z" fill="url(#pigment)" stroke="#204782" stroke-width="1.3"/>
+      <path d="M-2 2Q15 -2 32 -12L24 -5M10 -2L13 -10M17 -5L21 -12M15 -4L22 0" stroke="#e9f3f8" stroke-width="1.1" fill="none"/>
+    </g>
+    <g id="flower">
+      <g fill="url(#petal)" stroke="#1f4580" stroke-width="1.1" stroke-linejoin="round">
+        <path d="M0 9Q-22 5 -25 -2L-41 -13Q-31 -6 -24 -11Q-8 -13 0 9Z"/>
+        <path d="M0 9Q17 13 29 3L44 -5Q30 0 24 -6Q10 -11 0 9Z"/>
+        <path d="M0 9Q-17 6 -22 -8Q-24 -18 -32 -25Q-10 -23 0 9Z"/>
+        <path d="M0 9Q22 8 29 -13L33 -18Q10 -20 0 9Z"/>
+        <path d="M-1 8Q-15 1 -16 -18L-15 -31Q-7 -29 1 -15L5 1Z"/>
+        <path d="M-1 8Q12 9 16 -13Q16 -22 22 -29Q1 -24 -1 8Z"/>
+        <path d="M0 -38C-11 -19 -11 -7 0 4C10 -8 11 -18 0 -38Z"/>
+        <path d="M0 9Q-17 18 -33 1Q-18 6 -16 0Q-7 -1 0 9Z"/>
+        <path d="M0 9Q9 24 34 9Q23 10 17 4Q13 0 0 9Z"/>
+      </g>
+      <path d="M-4 6Q-15 2 -24 -17M3 6Q14 4 25 -13M-2 6Q-10 -3 -13 -22M3 5Q8 -4 15 -22M0 -30V-1M-23 5Q-16 9 -7 9M26 10L6 10" stroke="#f8fbfc" stroke-width="1.25" fill="none"/>
+      <path d="M-17 8Q-6 11 0 -4Q4 9 19 11Q8 18 0 14Q-7 18 -17 8Z" fill="#1d4484"/>
+      <g fill="#315994"><circle cy="-47" r="2"/><circle cx="9" cy="-42" r="1.6"/><circle cx="-10" cy="-43" r="1.7"/></g>
+    </g>
+    <filter id="bleed"><feTurbulence baseFrequency=".08" numOctaves="2" seed="11" result="cloud"/><feDisplacementMap in="SourceGraphic" in2="cloud" scale="2.1" xChannelSelector="R" yChannelSelector="G"/></filter>
+  </defs>
+  <g filter="url(#bleed)">
+    <g fill="none" stroke="#29558e" stroke-linecap="round">
+      <path d="M-12 254Q40 238 66 203C85 174 70 135 108 128C144 121 144 171 116 164C94 157 111 135 122 146M62 206Q91 190 135 210Q181 235 201 200" stroke-width="3.4"/>
+      <path d="M-9 238Q2 206 37 197C72 189 66 150 39 150C21 150 17 173 32 172Q44 170 36 162M64 206Q81 185 112 186T169 144M155 216C122 212 146 182 157 196Q160 203 153 202" stroke-width="2.3"/>
+      <path d="M80 162Q89 126 64 104Q31 72 70 46M74 118Q60 100 43 126Q25 148 -13 139M54 78Q54 98 85 94C123 88 102 57 91 65Q80 73 93 78" stroke-width="2"/>
+      <path d="M73 203Q83 159 65 142M57 232Q114 221 110 245M128 191Q161 185 179 168M144 205Q175 201 207 225" stroke-width="1.7"/>
+    </g>
+    <use href="#leaf" transform="translate(58 80) rotate(-98) scale(1.14)"/>
+    <use href="#leaf" transform="translate(57 83) rotate(183) scale(.94)"/>
+    <use href="#leaf" transform="translate(75 89) rotate(-67) scale(.74)"/>
+    <use href="#leaf" transform="translate(75 118) rotate(-4) scale(1.05)"/>
+    <use href="#leaf" transform="translate(58 109) rotate(-147) scale(1.18)"/>
+    <use href="#leaf" transform="translate(67 131) rotate(144) scale(.7)"/>
+    <use href="#leaf" transform="translate(99 131) rotate(166) scale(.84)"/>
+    <use href="#leaf" transform="translate(63 204) rotate(-18) scale(.86)"/>
+    <use href="#leaf" transform="translate(77 209) rotate(152) scale(1.08)"/>
+    <use href="#leaf" transform="translate(46 220) rotate(197)"/>
+    <use href="#leaf" transform="translate(113 184) rotate(203) scale(.7)"/>
+    <use href="#leaf" transform="translate(145 178) rotate(-82)"/>
+    <use href="#leaf" transform="translate(135 187) rotate(12) scale(1.13)"/>
+    <use href="#leaf" transform="translate(76 201) rotate(54) scale(1.25)"/>
+    <use href="#leaf" transform="translate(38 214) rotate(67) scale(.95)"/>
+    <use href="#leaf" transform="translate(162 217) rotate(48)"/>
+    <use href="#leaf" transform="translate(181 214) rotate(7) scale(.76)"/>
+    <use href="#leaf" transform="translate(68 45) rotate(-42) scale(.8)"/>
+    <use href="#flower" transform="translate(170 143) rotate(37) scale(1.28)"/>
+    <use href="#flower" transform="translate(55 118) rotate(-62) scale(.88)"/>
+    <use href="#flower" transform="translate(97 230) rotate(97) scale(.8)"/>
+    <use href="#flower" transform="translate(201 207) rotate(58) scale(.64)"/>
+    <use href="#flower" transform="translate(65 51) rotate(-10) scale(.78)"/>
+    <use href="#flower" transform="translate(13 202) rotate(-30) scale(.8)"/>
+  </g>
+</svg>

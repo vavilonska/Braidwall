@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Plus, RefreshCw } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
+import { Tool } from '../controls.tsx';
 import { Modal } from '../ui.tsx';
 
 export function message(error: unknown) {
@@ -22,8 +23,8 @@ export function text(data: FormData, key: string) {
   return String(data.get(key) ?? '');
 }
 
-export function Confirm({ label, title, children, onConfirm, disabled, danger = true }: {
-  label: string; title: string; children: ReactNode; onConfirm: () => void; disabled?: boolean; danger?: boolean;
+export function Confirm({ label, title, children, onConfirm, disabled, danger = true, blocked }: {
+  label: string; title: string; children: ReactNode; onConfirm: () => void; disabled?: boolean; danger?: boolean; blocked?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const style = danger ? 'adm-danger' : 'primary';
@@ -33,8 +34,8 @@ export function Confirm({ label, title, children, onConfirm, disabled, danger = 
       <div className="adm-root adm-stack">
         <div>{children}</div>
         <div className="adm-actions">
-          <button type="button" onClick={() => setOpen(false)}>取消</button>
-          <button type="button" className={style} onClick={() => { setOpen(false); onConfirm(); }}>确认{label}</button>
+          <button type="button" className="subtle" onClick={() => setOpen(false)}>{blocked ? '知道了' : '取消'}</button>
+          {!blocked && <button type="button" className={style} onClick={() => { setOpen(false); onConfirm(); }}>确认{label}</button>}
         </div>
       </div>
     </Modal>}
@@ -42,12 +43,12 @@ export function Confirm({ label, title, children, onConfirm, disabled, danger = 
 }
 
 // Editors retain the exact record the user opened, not the latest SSE version.
-export function Collection<T extends object>({ rows, id, name, info, color, search, initial, create, editor, version }: {
+export function Collection<T extends object>({ rows, id, name, info, color, search, initial, create, editor, version, startNew, noun }: {
   rows: T[]; id: (item: T) => string; name: (item: T) => string; info: (item: T) => ReactNode;
-  color?: (item: T) => string; search: (item: T) => string; initial?: T; create?: string;
+  color?: (item: T) => string; search: (item: T) => string; initial?: T; create?: string; startNew?: boolean; noun?: string;
   editor: (item: T | undefined, back: () => void) => ReactNode; version?: (item: T) => number;
 }) {
-  const [selection, select] = useState<{ record?: T } | null>(initial ? { record: initial } : null);
+  const [selection, select] = useState<{ record?: T } | null>(initial ? { record: initial } : startNew ? {} : null);
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(50);
   const { clearNotice } = useAdmin();
@@ -63,22 +64,33 @@ export function Collection<T extends object>({ rows, id, name, info, color, sear
     const item = selection.record;
     const current = item && rows.find(row => id(row) === id(item));
     const stale = item && version && (!current || version(current) !== version(item));
-    return <div className="adm-stack">
-      <div className="adm-toolbar" ref={start} tabIndex={-1}>
-        <button type="button" onClick={back}><ArrowLeft size={16}/>返回列表</button>
-        <strong>{item ? name(item) : create}</strong>
+    return <div className="adm-stack adm-edit">
+      <div className="adm-toolbar form-title" ref={start} tabIndex={-1}>
+        <Tool icon={ArrowLeft} label="返回列表" onClick={back}/>
+        <h3>{item ? (noun ? '编辑' + noun : name(item)) : create}</h3>
+        {noun && <div className="record-switch">
+          {item && current && rows.length <= 60 && <select aria-label={'切换' + noun} value={id(item)}
+            onChange={e => {
+              const next = rows.find(row => id(row) === e.target.value);
+              if (next) { clearNotice(); select({ record: next }); }
+            }}>
+            {rows.map(row => <option key={id(row)} value={id(row)}>{name(row)}</option>)}
+          </select>}
+          {create && item && <Tool label={create} icon={Plus} onClick={() => { clearNotice(); select({}); }}/>}
+        </div>}
       </div>
       {stale && <div role="alert" className="adm-warning">
         {current ? <>这条记录已有新版本。当前草稿仍基于 v{version(item)}。
           <button type="button" onClick={() => { clearNotice(); select({ record: current }); }}>放弃草稿，载入 v{version(current)}</button></>
           : '这条记录已不在当前列表。请返回列表确认后再操作。'}
       </div>}
-      <fieldset key={item && version ? version(item) : 'form'} disabled={!!stale}>{editor(item, back)}</fieldset>
+      <fieldset key={item ? id(item) + '/' + version?.(item) : 'new'} disabled={!!stale}>{editor(item, back)}</fieldset>
     </div>;
   }
   const needle = query.trim().toLowerCase();
   const results = needle ? rows.filter(row => search(row).toLowerCase().includes(needle)) : rows;
   return <div className="adm-stack">
+    {noun && <h3 className="list-title">{noun}列表</h3>}
     <div className="adm-toolbar">
       <input type="search" aria-label="搜索列表" placeholder={`搜索 · ${rows.length} 条记录`} value={query}
         onChange={e => { setQuery(e.target.value); setLimit(50); }}/>

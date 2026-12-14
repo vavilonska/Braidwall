@@ -52,7 +52,7 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
   }
 
   function latestView() {
-    const first = stage.querySelector<HTMLElement>('[data-latest]');
+    const latest = stage.querySelectorAll<HTMLElement>('[data-latest]');
     const column = ruler.querySelector<HTMLElement>('time')?.offsetWidth ?? 0;
     const fit = fitZoom();
     if (viewport.closest('.cw-tv') && fit >= 0.78) {
@@ -62,8 +62,14 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     // underneath the pinned lane name. Long timelines still follow the end.
     const widthFit = (width - 16) / stageWidth;
     const z = Math.min(1, (width - 12) / Math.max(1, laneWidth + column), widthFit >= 0.9 ? widthFit : 1);
-    const bottom = first ? first.offsetTop + first.offsetHeight + (first.offsetParent as HTMLElement).offsetTop + rulerHeight : 0;
-    return bounded(width - stageWidth * z - 8, Math.min(0, height - bottom * z - 10), z);
+    // A sparse board may have many empty rows above the first recent card.
+    // Reveal the newest group together, keeping its first card below the ruler.
+    const first = latest[0], last = latest[latest.length - 1];
+    const offset = (el: HTMLElement) => el.offsetTop + (el.offsetParent as HTMLElement).offsetTop;
+    const top = first ? offset(first) : 0;
+    const bottom = last ? offset(last) + last.offsetHeight + rulerHeight : 0;
+    const y = Math.min(0, Math.max(8 - top * z, height - bottom * z - 10));
+    return bounded(width - stageWidth * z - 8, y, z);
   }
 
   function layout(reset = false) {

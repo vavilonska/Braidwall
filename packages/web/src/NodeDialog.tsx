@@ -67,7 +67,7 @@ export function NodeDialog({ board, item, onJump, onEdit, onClose }: Props) {
     previous.current = id;
     const body = top.current!.parentElement!;
     body.scrollTop = 0;
-    body.closest('dialog')?.querySelector('button')?.focus({ preventScroll: true });
+    body.closest('dialog')?.querySelector('h2')?.focus({ preventScroll: true });
   }, [id]);
 
   return <Modal title={item.title} onClose={onClose}>
@@ -77,16 +77,16 @@ export function NodeDialog({ board, item, onJump, onEdit, onClose }: Props) {
         <StatusBadge project={board.project} status={'status' in item ? item.status : 'active'} />
         {'date' in item && <time>{item.date}</time>}
         {'durationMs' in item && item.durationMs !== null && <Elapsed ms={item.durationMs} />}
-        {onEdit && <button className="bw-edit" onClick={() => onEdit(item)}><Pencil size={14} aria-hidden="true" />编辑 / 补录</button>}
+        {onEdit && <button className="primary bw-edit" onClick={() => onEdit(item)}><Pencil size={14} aria-hidden="true" />编辑 / 补录</button>}
       </div>
       <div className="bw-attribution">
-        <div>负责方（贡献署名）{item.actors.length ? <ActorChips board={board} ids={item.actors} /> : '未署名'}</div>
+        <div>负责方（贡献署名）{item.actors.length ? <ActorChips board={board} ids={item.actors} all /> : '未署名'}</div>
         <div>真实提交者 <span>{author?.origin === 'key' && '写钥 · '}{author?.name} · <code>{item.submittedBy}</code></span></div>
       </div>
       <section className="bw-detail-section"><h3>一句话摘要</h3><p>{item.summary || '未填写'}</p></section>
       {'runId' in item ? <RunTiming run={item} /> : <NodeContent board={board} node={item} onJump={onJump} />}
       <footer className="bw-between"><code>{'runId' in item ? '运行' : '节点'} {item.slug} · {id}</code>
-        <button onClick={onClose}>关闭</button>
+        <button className="subtle" onClick={onClose}>关闭</button>
       </footer>
     </div>
   </Modal>;

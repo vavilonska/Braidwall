@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { Plus, X } from 'lucide-react';
-import { localDate, statuses, statusLabels, type Board, type NowItem, type Project, type Status, type WallNode } from '@braidwall/shared';
+import { Check, Pipette, Plus, X } from 'lucide-react';
+import { localDate, statuses, type Board, type Lane, type NowItem, type Project, type Status, type WallNode } from '@braidwall/shared';
+import { Tool } from '../controls.tsx';
+import { laneIcons, StatusBadge } from '../ui.tsx';
 import { text } from './common.tsx';
 
 export function Slug({ value, fixed }: { value?: string; fixed?: boolean }) {
@@ -11,10 +13,85 @@ export function Slug({ value, fixed }: { value?: string; fixed?: boolean }) {
   </label>;
 }
 
-export function StatusField({ project, value }: { project: Project; value?: Status }) {
-  return <label>状态<select name="status" defaultValue={value ?? 'active'}>
-    {statuses.map(key => <option key={key} value={key}>{project.statusLabels[key] ?? statusLabels[key]} · {key}</option>)}
-  </select></label>;
+export function StatusField({ project, value, onChange }: {
+  project: Project; value?: Status; onChange?: (next: Status) => void;
+}) {
+  const [selected, set] = useState<Status>(value ?? 'active');
+  return <fieldset className="field"><legend>状态</legend>
+    <input type="hidden" name="status" value={selected}/>
+    <div className="status-options">{statuses.map(status =>
+      <button type="button" key={status} aria-pressed={status === selected} className={'opt-' + status}
+        onClick={() => { set(status); onChange?.(status); }}>
+        <StatusBadge project={project} status={status} plain/>
+        {status === selected && <Check size={14} aria-hidden/>}
+      </button>
+    )}</div>
+  </fieldset>;
+}
+
+export function Icons({ value, set }: { value: Lane['icon']; set: (icon: Lane['icon']) => void }) {
+  const keys = Object.keys(laneIcons) as Lane['icon'][];
+  const selected = keys.indexOf(value);
+  // Small phones use a centred five-plus-four layout. Move the same surface
+  // between both rows, including when the selection changes by keyboard.
+  const position = {
+    '--position':selected, '--compact-col':selected < 5 ? selected : selected - 4.5,
+    '--compact-row':selected < 5 ? 0 : 1,
+  } as React.CSSProperties;
+  return <fieldset className="field"><legend>泳道图标
+    <span className="icon-label" aria-live="polite">{laneIcons[value][1]}</span>
+  </legend>
+    <input type="hidden" name="icon" value={value}/>
+    <div className="icons" style={position}>{keys.map((key, i) => {
+      const [Icon, name] = laneIcons[key];
+      return <Tool key={key} icon={Icon} label={name} size={18} aria-pressed={value === key}
+        onClick={() => set(key)} onKeyDown={e => {
+          if (e.altKey || e.ctrlKey || e.metaKey) return;
+          const direction = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+          const next = e.key === 'Home' ? 0 : e.key === 'End' ? keys.length - 1 :
+            direction ? (i + direction + keys.length) % keys.length : -1;
+          if (next < 0) return;
+          e.preventDefault();
+          e.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+          set(keys[next]);
+        }}/>;
+    })}</div>
+  </fieldset>;
+}
+
+const glazes = ['#173e80','#28589c','#4687bd','#86b5cd','#39898a','#62826d','#8776a4','#ad5546','#c9964c'];
+export function Palette({ initial, onChange, name = '泳道颜色' }: {
+  initial: string; onChange?: (v: string) => void; name?: string;
+}) {
+  const [value, setValue] = useState(initial);
+  const set = (color: string) => { setValue(color); onChange?.(color); };
+  const [draft, setDraft] = useState<string | null>(null);
+  function update(color: string) {
+    setDraft(null);
+    set(color);
+  }
+  return <fieldset className="field"><legend>{name}</legend>
+    <div className="colors">
+      <div className="swatches">
+        {glazes.map(color => <button key={color} type="button" style={{ background: color, color }}
+          aria-pressed={value.toLowerCase() === color} onClick={() => update(color)}
+          aria-label={'使用颜色 ' + color} title={color.toUpperCase()}>
+          {value.toLowerCase() === color && <Check size={15} strokeWidth={3}/>}
+        </button>)}
+      </div>
+      <div className="custom-color" style={{'--color': value} as React.CSSProperties}>
+        <label title="自定义颜色"><Pipette size={15}/><input name="color" aria-label={name} type="color" value={value.toLowerCase()} onChange={e => update(e.target.value)}/></label>
+        <input aria-label="十六进制色值" maxLength={7} spellCheck={false} required pattern="#[a-fA-F0-9]{6}"
+          value={draft ?? value.toUpperCase()} onFocus={e => e.target.select()}
+          onChange={e => {
+            const v = e.target.value;
+            setDraft(v);
+            if (/^#[0-9a-f]{6}$/i.test(v)) set(v);
+          }}
+          onBlur={() => { if (draft && /^#[0-9a-f]{6}$/i.test(draft)) setDraft(null); }}/>
+      </div>
+    </div>
+  </fieldset>;
 }
 
 export function Note({ name, label, value }: { name: string; label: string; value?: string }) {
@@ -92,11 +169,11 @@ export function ContentFields({ board, node, item, mode }: {
     {now ? <label>无心跳多久后提示滞留（秒）
       <input type="number" name="staleAfterSec" min={1} max={31536000} required defaultValue={item?.staleAfterSec ?? 1800}/>
     </label> : <>
+      <StatusField project={board.project} value={node?.status ?? (mode === 'promote' ? 'done' : 'active')}/>
       <div className="adm-grid">
-        <StatusField project={board.project} value={node?.status ?? (mode === 'promote' ? 'done' : 'active')}/>
         <label>日期<input type="date" name="date" required defaultValue={node?.date ?? localDate(Date.now())}/></label>
+        {mode === 'node' && <label>耗时（毫秒，可留空）<input type="number" name="durationMs" min={0} max={8640000000000000} defaultValue={node?.durationMs ?? ''}/></label>}
       </div>
-      {mode === 'node' && <label>耗时（毫秒，可留空）<input type="number" name="durationMs" min={0} max={8640000000000000} defaultValue={node?.durationMs ?? ''}/></label>}
       <Note label="动因" name="why" value={node?.why}/>
       <Note label="结论" name="conclusion" value={node?.conclusion}/>
       <Note label="下一步" name="nextStep" value={node?.nextStep}/>

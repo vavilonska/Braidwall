@@ -1,13 +1,16 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
-import { duration, type Board, type Identity, type NowItem, type WallNode } from '@braidwall/shared';
-import { AdminDrawer } from './AdminDrawer.tsx';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { GitFork, Maximize, Plus, ScanSearch, X } from 'lucide-react';
+import { duration, type Board, type Identity, type NowItem, type Project, type WallNode } from '@braidwall/shared';
+import { AdminDrawer, type EditorTarget, type Manage } from './AdminDrawer.tsx';
+import type { Camera } from './canvas/camera.ts';
 import { ServerClock, useToday } from './clock.tsx';
-import { Header, initialFilters, LaneBar, type Filters, type View } from './Header.tsx';
+import { FilterTools, Header, initialFilters, ViewSwitch, type Filters, type View } from './Header.tsx';
 import { useLiveBoard } from './live.ts';
 import { MobileFeed } from './MobileFeed.tsx';
 import { NodeDialog } from './NodeDialog.tsx';
-import { OverviewNow } from './OverviewNow.tsx';
-import { SwimlaneCanvas } from './SwimlaneCanvas.tsx';
+import { OverviewNow, Summary } from './OverviewNow.tsx';
+import { SwimlaneCanvas, Zoom } from './SwimlaneCanvas.tsx';
+import { GateFrame } from './theme/Appearance.tsx';
 import { indexBoard, label } from './ui.tsx';
 
 const narrow = window.matchMedia('(max-width: 767.98px)');
@@ -26,7 +29,7 @@ interface DashboardProps {
 }
 
 type Detail = { nodeId: string } | { runId: string };
-type Editor = { identity: Identity; edit?: WallNode | NowItem };
+type Editor = { identity: Identity; target: EditorTarget };
 
 function filterBoard(board: Board, filters: Filters, today: string) {
   const { actors, lanes } = indexBoard(board);
@@ -53,18 +56,45 @@ function filterBoard(board: Board, filters: Filters, today: string) {
   return { nodes, runs, lanes: lane ? board.lanes.filter(row => row.id === lane) : board.lanes };
 }
 
+
 interface BoardProps {
   board: Board;
+  projects: Project[];
+  switchTo: (id: string) => void;
   view: View;
   chooseView: (view: View) => void;
   filters: Filters;
   filter: (changes: Partial<Filters>) => void;
   activeCount: number;
-  onEdit: ((edit: WallNode | NowItem) => void) | undefined;
+  manage?: Manage;
 }
 
-function ProjectBoard({ board, view, chooseView, filters, filter, activeCount, onEdit }: BoardProps) {
+function Empty({ board, manage, reset }: Pick<BoardProps, 'board' | 'manage'> & { reset: () => void }) {
+  const hasLane = board.lanes.length > 0;
+  return board.nodes.length ? <div className="empty" role="status">
+    <ScanSearch size={29} aria-hidden/><strong>没有匹配的节点</strong>
+    <button type="button" className="subtle" onClick={reset}><X size={14} aria-hidden/>清除筛选</button>
+  </div> : <div className="empty new-board" role="status">
+    <GitFork size={28} aria-hidden/><strong>{hasLane ? '这个项目还没有时间轴节点' : '这个项目还没有泳道'}</strong>
+    {manage && <button type="button" className="primary" onClick={() => manage(hasLane
+      ? { section:'节点', create:true } : { section:'泳道', create:true })}>
+      <Plus size={16} aria-hidden/>{hasLane ? '补录第一个节点' : '新建第一条泳道'}</button>}
+  </div>;
+}
+
+function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, filter, activeCount, manage }: BoardProps) {
   const today = useToday();
+  const tv = view === 'tv', feed = view === 'feed';
+  const camera = useRef<Camera | null>(null), readout = useRef<HTMLSpanElement>(null);
+  const enterDisplay = useRef<HTMLButtonElement>(null);
+  const returnPosition = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!tv && returnPosition.current !== null) {
+      window.scrollTo(0, returnPosition.current);
+      enterDisplay.current?.focus({ preventScroll:true });
+      returnPosition.current = null;
+    }
+  }, [tv]);
   const [detail, setDetail] = useState<Detail | null>(null);
   const { nodes, lanes, runs } = useMemo(() => filterBoard(board, filters, today), [board, filters, today]);
   const openNode = useCallback((node: WallNode) => setDetail({ nodeId: node.id }), []);
@@ -72,19 +102,44 @@ function ProjectBoard({ board, view, chooseView, filters, filter, activeCount, o
     : board.now.find(run => run.runId === detail.runId));
   if (detail && !item) setDetail(null);
   const filtered = !!(filters.actor || filters.status || filters.lane || filters.days || filters.search.trim());
-  return <>
-    <OverviewNow board={board} runs={runs} activeCount={activeCount} onOpen={run => setDetail({ runId: run.runId })} />
-    <LaneBar board={board} filters={filters} filter={filter}>
-      {filtered && <button className="bw-clear" onClick={() => filter(initialFilters)}>清除筛选</button>}
-    </LaneBar>
-    {view === 'feed'
-      ? <MobileFeed board={board} nodes={nodes} laneId={filters.lane} onLane={lane => filter({ lane })}
-        onOpen={openNode} onWall={() => chooseView('wall')} />
-      : <SwimlaneCanvas key={board.project.id} board={board} nodes={nodes} lanes={lanes} tv={view === 'tv'}
-        today={today} onOpen={openNode} />}
+  const reset = () => filter(initialFilters);
+  return <main className="workspace limit">
+    {!tv && <Summary board={board} projects={projects} switchTo={switchTo} activeCount={activeCount} manage={manage}/>}
+    <OverviewNow board={board} runs={runs} display={tv} manage={manage} onOpen={run => setDetail({runId:run.runId})}/>
+    <section className="timeline" aria-label="项目时间轴">
+      <div className="toolbar" hidden={tv && !filtered}>
+        <div className="timeline-lead">
+          <h2>{feed ? '项目动态' : tv ? '筛选结果' : '演进时间轴'}</h2>
+          <span className="totals" role="status">{lanes.length} 条泳道<i/>{nodes.length} 个节点</span>
+        </div>
+        {tv ? <button type="button" className="subtle" onClick={reset}>清除筛选</button>
+          : <FilterTools board={board} f={filters} set={filter}/>}
+        {!feed && !!nodes.length && <div className="wall-tools" hidden={tv}>
+          <Zoom camera={camera} readout={readout}/>
+          <button type="button" ref={enterDisplay} className="enter-display" aria-label="进入大屏模式"
+            title="大屏展示当前泳道（Esc 退出）" onClick={() => {
+              returnPosition.current = window.scrollY;
+              chooseView('tv');
+            }}>
+            <Maximize size={16} aria-hidden/><span>大屏</span>
+          </button>
+        </div>}
+      </div>
+      {!nodes.length ? <Empty board={board} manage={tv ? undefined : manage} reset={reset}/>
+        : feed ? <MobileFeed board={board} nodes={nodes} onOpen={openNode}/>
+        : <SwimlaneCanvas board={board} nodes={nodes} lanes={lanes} tv={tv} today={today}
+          camera={camera} readout={readout} onOpen={openNode}/>}
+    </section>
+    {!tv && <footer className="foot">
+      <span>{feed ? '按日期倒序排列 · 点击记录追溯上下游' : '拖动平移　·　Ctrl / ⌘ + 滚轮缩放　·　悬停查看上下游'}</span>
+      <span>按 / 搜索</span>
+    </footer>}
     {item && <NodeDialog board={board} item={item} onJump={openNode} onClose={() => setDetail(null)}
-      onEdit={onEdit && (edit => { setDetail(null); onEdit(edit); })} />}
-  </>;
+      onEdit={manage && !tv ? edit => {
+        setDetail(null);
+        manage('runId' in edit ? {section:'NOW', item:edit} : {section:'节点', item:edit});
+      } : undefined}/>}
+  </main>;
 }
 
 export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut, error }: DashboardProps) {
@@ -99,13 +154,22 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
   const activeCount = useMemo(() => board?.nodes.reduce((count, node) =>
     count + Number(node.status === 'active' || node.status === 'running'), 0) ?? 0, [board]);
 
+  useEffect(() => {
+    if (view !== 'tv') return;
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]')) chooseView('wall');
+    }
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [view]);
+
   if (editor && (typeof connection === 'string' || signingOut || editor.identity !== identity)) setEditor(null);
-  if (typeof connection === 'string') return <main className="bw-gate"><section className="bw-card">
+  if (typeof connection === 'string') return <GateFrame>
     {connection === 'connecting' ? <p role="status">正在连接项目态势墙…</p> : <>
       <p role="alert">实时连接中断，已隐藏看板。正在重新验证访问权限…</p>
       <button onClick={() => controls.current?.retry()}>立即重连</button>
     </>}
-  </section></main>;
+  </GateFrame>;
 
   const { selected, projects, clockOffset } = connection;
   const filters = selection && selection.projectId === selected ? selection.filters : initialFilters;
@@ -117,24 +181,23 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
     filter({ lane: '', actor: '' });
   }
   const admin = identity.role === 'admin';
-  const showAdmin = () => setEditor({ identity });
+  const manage: Manage | undefined = admin ? target => setEditor({ identity, target }) : undefined;
+  const settings = () => manage?.(board?.lanes.length
+    ? { section:'泳道', item:board.lanes[0] } : { section:'项目' });
   return <ServerClock offset={clockOffset}>
-    <div className={view === 'tv' ? 'bw-shell tv-mode' : 'bw-shell'}>
-      <Header board={board} projects={projects} selected={selected} identity={identity} view={view} chooseView={chooseView}
-        switchProject={refresh}
-        onAdmin={showAdmin} onLogin={onLogin} onLogout={onLogout} signingOut={signingOut}
-        filters={filters} filter={filter} activeCount={activeCount} />
-      <main className="bw-wrap bw-main">
-        {error && <p role="alert">{error}</p>}
-        {board ? <ProjectBoard key={board.project.id} board={board} view={view} chooseView={chooseView}
-          filters={filters} filter={filter} activeCount={activeCount} onEdit={admin ? edit => setEditor({ identity, edit }) : undefined} />
-          : <section className="bw-card bw-empty">
-            <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
-            {admin && !selected && <button className="primary" onClick={showAdmin}>管理项目</button>}
-          </section>}
-      </main>
+    <div className={'app view-' + view}>
+      <Header identity={identity} view={view} setView={chooseView} project={board?.project.name}
+        onAdmin={settings} onLogin={onLogin} onLogout={onLogout} signingOut={signingOut}/>
+      {error && <p className="global-error" role="alert">{error}</p>}
+      {board ? <ProjectBoard key={board.project.id} board={board} projects={projects} switchTo={refresh}
+        view={view} chooseView={chooseView} filters={filters} filter={filter} activeCount={activeCount} manage={manage}/>
+        : <main className="empty limit">
+          <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
+          {admin && !selected && <button type="button" className="primary" onClick={settings}>管理项目</button>}
+        </main>}
+      {view !== 'tv' && <div className="mobile-switch"><ViewSwitch view={view} setView={chooseView}/></div>}
       {admin && editor && <AdminDrawer board={board} projects={projects} refresh={refresh}
-        onClose={() => setEditor(null)} edit={editor.edit} />}
+        onClose={() => setEditor(null)} start={editor.target}/>}
     </div>
   </ServerClock>;
 }

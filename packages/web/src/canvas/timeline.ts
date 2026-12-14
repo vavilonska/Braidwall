@@ -69,6 +69,8 @@ type Box = {
   right: number;
   rowTop: number;
   rowBottom: number;
+  columnWidth: number;
+  occupiedIndex: number;
 };
 
 function curve(a: Box, b: Box) {
@@ -85,8 +87,18 @@ function curve(a: Box, b: Box) {
   const dir = b.left > a.left ? 1 : -1;
   const ax = dir > 0 ? a.right : a.left, bx = dir > 0 ? b.left : b.right;
   const r = 10 * dir, s = 10 * down;
-  if (Math.abs(bx - ax) < 48) {
+  // Empty dates in this lane are clear, even when other lanes have work there.
+  if (a.node.laneId === b.node.laneId && Math.abs(a.occupiedIndex - b.occupiedIndex) === 1) {
     return `M${ax},${ay} C${ax + r},${ay} ${bx - r},${by} ${bx},${by}`;
+  }
+  // Neighbouring dates share an empty gutter, even on wide displays.
+  if (Math.abs(a.left - b.left) <= a.columnWidth + 1) {
+    const span = Math.abs(by - ay);
+    if (span < 8) return `M${ax},${ay} C${ax + r},${ay} ${bx - r},${by} ${bx},${by}`;
+    const mid = (ax + bx) / 2;
+    const radius = Math.min(17, Math.abs(bx - ax) / 2 - 1, span / 2);
+    const dx = dir * radius, dy = down * radius;
+    return `M${ax},${ay} H${mid - dx} Q${mid},${ay} ${mid},${ay + dy} V${by - dy} Q${mid},${by} ${mid + dx},${by} H${bx}`;
   }
   // For a longer hop, turn twice into the space between rows. This also handles
   // a parent dated later than its child without drawing through either card.
@@ -103,12 +115,14 @@ export function measureEdges(body: HTMLElement, byId: Map<string, WallNode>) {
   // container. Layout offsets are independent of zoom, pan and entry animation.
   for (const row of body.querySelectorAll<HTMLElement>('[data-lane-row]')) {
     const rowTop = row.offsetTop, rowBottom = rowTop + row.offsetHeight;
-    const color = row.style.getPropertyValue('--lane-color');
+    const color = row.style.getPropertyValue('--raw');
+    let previousLeft = -1, occupiedIndex = -1;
     for (const el of row.querySelectorAll<HTMLElement>('[data-node-id]')) {
       const node = byId.get(el.dataset.nodeId!)!;
       const top = rowTop + el.offsetTop, left = el.offsetLeft;
+      if (left !== previousLeft) { occupiedIndex++; previousLeft = left; }
       boxes.set(node.id, {
-        node, rowTop, rowBottom, color, top, left,
+        node, rowTop, rowBottom, color, top, left, occupiedIndex, columnWidth: el.parentElement!.offsetWidth,
         bottom: top + el.offsetHeight, right: left + el.offsetWidth,
       });
     }
@@ -119,7 +133,7 @@ export function measureEdges(body: HTMLElement, byId: Map<string, WallNode>) {
       const source = boxes.get(from);
       if (!source) continue;
       const cross = source.node.laneId !== target.node.laneId;
-      edges.push({ from, to, cross, color: cross ? target.color : 'var(--muted)', d: curve(source, target) });
+      edges.push({ from, to, cross, color: target.color, d: curve(source, target) });
     }
   }
   return edges;

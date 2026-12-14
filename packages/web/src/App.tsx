@@ -1,15 +1,17 @@
 import './styles.css';
-import { useCallback, useEffect, useLayoutEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Layers, Monitor } from 'lucide-react';
+import { Monitor } from 'lucide-react';
 import type { Identity } from '@braidwall/shared';
 import { api, ApiError, bindSession } from './api.ts';
 import { Dashboard } from './Dashboard.tsx';
+import { PasswordField } from './controls.tsx';
+import { AppearanceProvider, GateFrame } from './theme/Appearance.tsx';
 
 const root = createRoot(document.getElementById('root')!);
 let page = 0;
 export function mount(tv: boolean, ticket: string) {
-  root.render(<App key={++page} tv={tv} initialTicket={ticket} />);
+  root.render(<AppearanceProvider key={++page}><App tv={tv} initialTicket={ticket}/></AppearanceProvider>);
 }
 
 type Credentials = { viewer: boolean; admin: boolean };
@@ -97,13 +99,6 @@ function App({ tv, initialTicket }: { tv: boolean; initialTicket: string }) {
   </GateFrame>;
 }
 
-function GateFrame({ children }: { children: ReactNode }) {
-  return <main className="bw-gate"><section className="bw-card">
-    <h1><Layers size={22} aria-hidden="true" /> Braidwall · 项目态势墙</h1>
-    {children}
-  </section></main>;
-}
-
 function useSignIn(accept: (identity: Identity) => void) {
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
@@ -169,14 +164,13 @@ function Login({ accept }: { accept: (user: Identity) => void }) {
   if (!options) return <p role="status">读取登录方式…</p>;
   if (!options.viewer && !options.admin) return <p>尚未配置登录口令，请联系管理员。</p>;
   return <form onSubmit={login}>
-    <div role="group" aria-label="登录身份" className="bw-switch">
+    <div role="group" aria-label="登录身份" className="segments">
       {(['viewer', 'admin'] as const).map(key => <button type="button" key={key} aria-pressed={role === key}
         disabled={pending || !options[key]} onClick={() => setRole(key)}>{key === 'viewer' ? '只读查看' : '管理员'}</button>)}
     </div>
     <input type="hidden" autoComplete="username" name="username" value={role} />
-    <label>{role === 'admin' ? '管理员' : '查看'}口令
-      <input key={role} name="password" type="password" autoComplete="current-password" required disabled={pending} />
-    </label>
+    <PasswordField key={role} name="password" label={role === 'admin' ? '管理员口令' : '查看口令'}
+      autoComplete="current-password" required disabled={pending}/>
     {message && <p role="alert">{message}</p>}
     <button className="primary" disabled={pending}>{pending ? '登录中…' : '登录'}</button>
   </form>;

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="308" height="264" viewBox="0 0 308 264">
+  <defs>
+    <filter id="pulp" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".68 .84" numOctaves="3" seed="12" result="flecks" stitchTiles="stitch"/>
+      <feTurbulence type="fractalNoise" baseFrequency=".048 .12" numOctaves="4" seed="39" result="mottle" stitchTiles="stitch"/>
+      <feComposite in="flecks" in2="mottle" operator="arithmetic" k1="0" k2=".75" k3=".25" k4="0"/>
+      <feColorMatrix values="0 0 0 0 .23 0 0 0 0 .31 0 0 0 0 .40 .41 .22 .09 0 -.31"/>
+    </filter>
+  </defs>
+  <rect width="308" height="264" filter="url(#pulp)" opacity=".77"/>
+  <g fill="none" stroke-linecap="round">
+    <path stroke="#344e66" stroke-opacity=".23" stroke-width=".68" d="M44 10l-5 5m1.2 -.5l-2 3.4M94 24q2 -3 6 -4M110 44l8.4 3.6M43 97l7 -3M155 19l5 2M209 31l2 7M243 8l-5 -1M282 49l-4 1M135 97l-6 7M33 71l1 4M30 172q-1.6 4 4 5M105 149l6.5 1M167 125q4 -2 6 0M245 115l.8 5M293 139l-4.4 3.5M212 158l-4.1 -1M141 168l-2 -4M92 196l2 7M185 205l-2 3M266 210l8 2M208 233l-1 6M25 256l7 -4M108 227q2 3 7 3M58 129l6.5 -4M299 243l2 1"/>
+    <path stroke="#ffffff" stroke-opacity=".105" stroke-width=".77" d="M46 66q11 2 19 -7M171 27l5 -3M3 85l1 10M134 24l5 7M178 78l5 -1M265 37q13 -3 14 -1M19 192l3 -2M213 172l9 3M189 119l-3 5M67 140l-4 1M91 248l-8 2M270 235l-6 -6M39 223l4 -3M42 16l3 -4M237 96l1 -7M140 192l5 3M105 150l9 2M168 231l-6 -5M285 168l3 -4M75 38l-8 -1M294 97l4 4M151 138l5 -3M73 195l-5 -7"/>
+    <path stroke="#355778" stroke-width="1.28" stroke-opacity=".24" d="M34 48h1M176 88l3 -1M54 212l-1 1M198 149h1M265 79l2 1M272 167l1 2M111 101l-1 2M238 223l-1 1M141 260l4 -1M97 163l1 1"/>
+  </g>
+</svg>

@@ -72,7 +72,7 @@ export function Snapshots({ board }: { board: Board }) {
     <label>选择 JSON 文件<input type="file" accept=".json,application/json" onChange={e => {
       reset(); setFile(e.target.files?.[0]);
     }}/></label>
-    <div className="adm-toolbar">
+    <div className="adm-toolbar adm-kind" role="group" aria-label="导入方式">
       <button type="button" aria-pressed={!replace} onClick={() => { reset(); setMode('merge'); }}>合并</button>
       <button type="button" aria-pressed={replace} onClick={() => { reset(); setMode('replace'); }}>替换</button>
     </div>

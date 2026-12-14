@@ -1,0 +1,113 @@
+/* The interaction always changes synchronously. Motion only reveals the result. */
+@media (prefers-reduced-motion:no-preference) {
+  :root {
+    --settle:cubic-bezier(.19,.83,.19,1);
+    --glide:cubic-bezier(.27,.82,.25,1);
+    --release:cubic-bezier(.2,.86,.27,1.11);
+  }
+  :root button {
+    transition:background-color .19s ease, border-color .2s ease, color .17s ease,
+      box-shadow .25s var(--settle), transform .3s var(--settle);
+  }
+  :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display) {
+    transition:background-color .22s ease, border-color .19s ease, color .17s ease,
+      box-shadow .32s var(--settle), transform .33s var(--release);
+  }
+  @media (hover:hover) and (pointer:fine) {
+    :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display) {
+      position:relative;
+    }
+    :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display):enabled:hover {
+      transform:translateY(-2px);
+    }
+    /* Keep the original bottom edge inside the hit area as the face lifts. */
+    :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display,.swatches button,.story):enabled:hover::before {
+      content:""; position:absolute; inset:-3px -2px -4px;
+    }
+  }
+  :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display):enabled:active {
+    transition-duration:80ms; transition-timing-function:ease-out; transform:translateY(1px) scale(.978);
+  }
+  :root .primary::after {
+    content:""; pointer-events:none; position:absolute; inset:0; z-index:-1;
+    border-radius:inherit; background:linear-gradient(112deg,#ffffff25,#ffffff08 30%,transparent 52%) 80% 0/160% 100%;
+    opacity:0; transition:opacity .24s ease, background-position .42s var(--glide);
+  }
+  :root .primary:enabled:hover::after {opacity:1; background-position:0 0;}
+  :root .primary:enabled:active::after {opacity:0;}
+  :root .mode-switch svg {transition:transform .42s var(--settle),opacity .2s ease;}
+  :root .icons::before {
+    transition:transform .34s cubic-bezier(.22,.78,.19,1.025), box-shadow .23s var(--settle), scale .24s var(--release);
+  }
+  :root .icons:has(.tool:active)::before {
+    box-shadow:var(--lift-low); scale:1 .94; transition-duration:85ms;
+  }
+  :root .icons .tool svg {transition:transform .3s var(--settle),stroke-width .23s ease;}
+  :root .icons .tool:enabled:hover svg {transform:translateY(-1px) scale(1.055)}
+  :root .icons .tool:enabled:active svg {transform:scale(.89);transition-duration:78ms;}
+  :root .lane-sample .emblem {transition:background-color .32s ease,color .32s ease;}
+  :root .lane-sample .emblem svg {animation:glyph-in .29s var(--settle);}
+  :root .swatches button {transition:transform .3s var(--settle),box-shadow .25s var(--settle);}
+  :root .swatches button:active {transform:scale(.93);transition-duration:85ms;}
+  :root .status-options button > svg {animation:glyph-in .22s var(--settle)}
+  :root .view-switch {position:relative;--between:6px;--wing:0px;gap:var(--between)}
+  :root .view-switch button[aria-pressed=true]::after {display:none}
+  :root .view-switch::after {
+    position:absolute; content:""; pointer-events:none; background:var(--accent);
+    left:calc(var(--wing) + 7px); bottom:1px; height:2px; border-radius:2px;
+    width:calc(50% - var(--wing) - var(--between) / 2 - 14px);
+    transform:translateX(0); transition:transform .34s var(--glide);
+  }
+  :root .view-switch:has(button:nth-child(2)[aria-pressed=true])::after {
+    transform:translateX(calc(100% + var(--between) + 14px));
+  }
+  :root .mobile-switch .view-switch {--wing:10px;--between:5px;}
+  :root .mobile-switch .view-switch::after {top:0;bottom:auto;}
+  :root .feed .story {animation:rise-in .33s var(--settle) backwards;}
+  :root .feed .day:first-child .story:nth-child(2) {animation-delay:35ms}
+  :root .feed .day:nth-child(2) .story {animation-delay:65ms}
+  :root .story .emblem {transition:transform .31s var(--settle),background-color .23s ease}
+  :root .story:enabled:hover {transform:translateY(-1px);}
+  :root .story:enabled:hover .emblem {
+    transform:translateY(-1px); background:color-mix(in srgb,var(--lane) 15%,transparent);
+  }
+  :root .story:enabled:active {transform:scale(.996);transition-duration:90ms;}
+  :root .timeline-node {
+    transition:opacity .18s ease,border-color .21s ease,box-shadow .24s ease;
+  }
+  :root .timeline-node:enabled:active {transform:none}
+  :root .drawer[open] { animation:drawer-in .32s var(--settle); }
+  :root .drawer::backdrop {
+    animation:dim .25s ease-out; transition:opacity .17s ease-in;
+  }
+  :root .drawer[inert]::backdrop { opacity:0; }
+  :root .adm-pane { animation:rise-in .24s var(--settle); }
+  :root .pop:popover-open { animation:menu-in .18s var(--settle); }
+  :root .detail[open] { animation:menu-in .24s var(--settle); }
+  :root .adm-notice { animation:rise-in .28s var(--settle); }
+  :root .route.lit { animation:none; stroke-dasharray:none; }
+  /* A soft change of light from the top right keeps most of the text legible
+     throughout the switch, even when the whole palette reverses. */
+  :root:active-view-transition button {transition-property:transform;}
+  :root::view-transition-old(root) {animation:none;mix-blend-mode:normal;}
+  :root::view-transition-new(root) {
+    mix-blend-mode:normal; animation:change-light .49s cubic-bezier(.36,.15,.29,1) both;
+    mask-image:linear-gradient(to bottom left,black 46%,transparent 54%);
+    mask-size:225% 225%; mask-repeat:no-repeat;
+  }
+  @keyframes dim {from {opacity:0}}
+  @keyframes drawer-in { from {transform:translateX(44px);opacity:.12} to {transform:none;opacity:1} }
+  @keyframes glyph-in { from {transform:scale(.81) translateY(2px);opacity:.45} }
+  @keyframes rise-in { from {translate:0 6px;opacity:.2} }
+  @keyframes menu-in { from {transform:translateY(3px) scale(.986);opacity:.1} }
+  @keyframes change-light {from {mask-position:0% 100%} to {mask-position:100% 0%}}
+}
+
+@media (prefers-reduced-motion:reduce) {
+  *, *::before, *::after, *::backdrop {
+    animation:none !important;
+    transition:none !important;
+    scroll-behavior:auto !important;
+  }
+  button:enabled:active {transform:none;}
+}
