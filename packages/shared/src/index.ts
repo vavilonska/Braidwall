@@ -1,5 +1,6 @@
 import type { NowItem, Snapshot } from './schema.ts';
 export * from './schema.ts';
+export * from './code.ts';
 
 export const maxJsonBytes = 8 * 1024 * 1024;
 

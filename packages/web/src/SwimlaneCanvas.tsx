@@ -8,7 +8,7 @@ import { measureEdges, timeline, type Edge } from './canvas/timeline.ts';
 
 type Controls = { camera: RefObject<Camera | null>; readout: RefObject<HTMLSpanElement | null> };
 
-export function Zoom({ camera, readout }: Controls) {
+export function Zoom({ camera, readout, graph }: Controls & { graph?: boolean }) {
   return <div role="group" className="zoom" aria-label="画布缩放">
     <Tool label="缩小画布" icon={Minus} size={15} onClick={() => camera.current?.zoomBy(-.12)}/>
     <button type="button" className="scale" title="重置缩放" aria-label="重置缩放" onClick={() => camera.current?.zoomBy(0)}>
@@ -16,8 +16,9 @@ export function Zoom({ camera, readout }: Controls) {
     </button>
     <Tool label="放大画布" icon={Plus} size={15} onClick={() => camera.current?.zoomBy(.12)}/>
     <span className="divider"/>
-    <Tool label="全览画布" icon={Focus} onClick={() => camera.current?.fit()}/>
-    <Tool label="定位最新" icon={ArrowRightToLine} onClick={() => camera.current?.latest()}/>
+    {graph ? <button type="button" className="quiet" onClick={() => camera.current?.fit()}>适配</button>
+      : <Tool label="全览画布" icon={Focus} onClick={() => camera.current?.fit()}/>}
+    <Tool label={graph ? '定位图谱中心' : '定位最新'} icon={graph ? Focus : ArrowRightToLine} onClick={() => camera.current?.latest()}/>
   </div>;
 }
 

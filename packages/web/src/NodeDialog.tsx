@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Pencil } from 'lucide-react';
 import { artifactUrl, isStale, type Board, type NowItem, type WallNode } from '@braidwall/shared';
 import { timestamp, useNow } from './clock.tsx';
@@ -11,6 +11,7 @@ interface Props {
   onJump: (node: WallNode) => void;
   onEdit?: (item: WallNode | NowItem) => void;
   onClose: () => void;
+  children?: ReactNode;
 }
 
 function RunTiming({ run }: { run: NowItem }) {
@@ -55,7 +56,7 @@ function NodeContent({ board, node, onJump }: { board: Board; node: WallNode; on
   </>;
 }
 
-export function NodeDialog({ board, item, onJump, onEdit, onClose }: Props) {
+export function NodeDialog({ board, item, onJump, onEdit, onClose, children }: Props) {
   const { lanes, actors } = indexBoard(board);
   const lane = item.laneId ? lanes.get(item.laneId) : undefined;
   const author = actors.get(item.submittedBy);
@@ -84,6 +85,7 @@ export function NodeDialog({ board, item, onJump, onEdit, onClose }: Props) {
         <div>真实提交者 <span>{author?.origin === 'key' && '写钥 · '}{author?.name} · <code>{item.submittedBy}</code></span></div>
       </div>
       <section className="bw-detail-section"><h3>一句话摘要</h3><p>{item.summary || '未填写'}</p></section>
+      {children}
       {'runId' in item ? <RunTiming run={item} /> : <NodeContent board={board} node={item} onJump={onJump} />}
       <footer className="bw-between"><code>{'runId' in item ? '运行' : '节点'} {item.slug} · {id}</code>
         <button className="subtle" onClick={onClose}>关闭</button>

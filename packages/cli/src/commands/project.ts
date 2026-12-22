@@ -1,9 +1,20 @@
-import { projectFields, version } from '@braidwall/shared';
+import { z } from 'zod';
+import { id, projectFields, slug, version } from '@braidwall/shared';
 import { project, type Client } from '../client.ts';
 import { mutation, idempotencyKey, type Operation } from '../operations.ts';
 
-export function board(client: Client) {
-  return client.request(`/projects/${project(client)}/board`);
+export const boardInput = z.strictObject({ full: z.boolean().optional(), slug: slug.optional(), target: id.optional() });
+export function board(client: Client, args: unknown) {
+  const options = boardInput.parse(args);
+  const url = `/projects/${project(client)}/board`;
+  if (options.full) {
+    if (options.slug || options.target) throw new Error('Board filters require summary mode.');
+    return client.request(url);
+  }
+  const params = new URLSearchParams({ summary: '1' });
+  if (options.slug) params.set('slug', options.slug);
+  if (options.target) params.set('target', options.target);
+  return client.request(`${url}?${params}`);
 }
 
 const input = projectFields.partial().required({ slug: true, name: true }).extend({ idempotencyKey });

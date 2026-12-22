@@ -40,11 +40,12 @@ export function minuteBuckets() {
   };
 }
 
-export type RateLimiter = (c: Context<Env>, kind: 'login' | 'tv' | 'join' | 'write_key' | 'project.create', credential: string) => void;
+export type RateLimiter = (c: Context<Env>, kind: 'login' | 'tv' | 'join' | 'write_key' | 'project.create' | 'code', credential: string) => void;
 export function rateLimiter(trustProxy: boolean): RateLimiter {
   const take = minuteBuckets();
   return (c, kind, credential) => {
     if (kind === 'write_key') return take(c, `key:${credential}`, 120);
+    if (kind === 'code') return take(c, `code:${credential}`, 300);
     const ip = sourceIp(c, trustProxy);
     take(c, `${kind}:ip:${ip}`, 30);
     take(c, `${kind}:credential:${digest(credential)}`, 12);

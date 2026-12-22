@@ -14,6 +14,19 @@ export function Stale() {
   return <span className="expired"><TriangleAlert size={13} aria-hidden/>疑似滞留 / 待确认</span>;
 }
 
+export function ProjectPicker({ project, projects, switchTo, manage }: {
+  project: Project; projects: Project[]; switchTo: (id: string) => void; manage?: Manage;
+}) {
+  return <h1 aria-label={project.name}><Pop label="切换项目" className="project-picker" title={project.name + ' · 切换项目'}
+    trigger={<><span className="cut">{project.name}</span><ChevronDown size={18} aria-hidden/></>}>
+    {close => <><div className="menu-title">切换项目</div>
+      {projects.filter(p => !p.archived).map(p => <Choice key={p.id} active={p.id === project.id} onClick={() => { close(); switchTo(p.id); }}>
+        <span className="cut" title={p.name}>{p.name}</span><code className="muted cut" title={p.slug}>{p.slug}</code></Choice>)}
+      {manage && <button type="button" className="choice add-project" onClick={() => { close(); manage({ section:'项目', create:true }); }}>
+        <Plus size={16} aria-hidden/>新建项目</button>}</>}
+  </Pop></h1>;
+}
+
 export function Summary({ board, projects, switchTo, activeCount, manage }: {
   board: Board; projects: Project[]; switchTo: (id: string) => void; activeCount: number; manage?: Manage;
 }) {
@@ -29,14 +42,8 @@ export function Summary({ board, projects, switchTo, activeCount, manage }: {
       title="项目设置 · 预览或更换题图" onClick={() => manage({section:'项目', item: project})}/>}
     <div className="identity">
       <div className="project-name">
-        <h1 aria-label={project.name}><Pop label="切换项目" className="project-picker" title={project.name + ' · 切换项目'}
-          trigger={<><span className="cut">{project.name}</span><ChevronDown size={18} aria-hidden/></>}>
-          {close => <><div className="menu-title">切换项目</div>
-            {projects.filter(p => !p.archived).map(p => <Choice key={p.id} active={p.id === project.id} onClick={() => { close(); switchTo(p.id); }}>
-              <span className="cut" title={p.name}>{p.name}</span><code className="muted cut" title={p.slug}>{p.slug}</code></Choice>)}
-            {manage && <button type="button" className="choice add-project" onClick={() => { close(); manage({ section:'项目', create:true }); }}>
-              <Plus size={16} aria-hidden/>新建项目</button>}</>}
-        </Pop></h1><code className="slug cut" title={project.slug}>{project.slug}</code>
+        <ProjectPicker project={project} projects={projects} switchTo={switchTo} manage={manage}/>
+        <code className="slug cut" title={project.slug}>{project.slug}</code>
       </div>
       {project.description && <p title={project.description}>{project.description}</p>}
     </div>

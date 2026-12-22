@@ -9,6 +9,7 @@ import { changePassword, consume, login, logout, pair, publicIdentity } from './
 import { bindProjects, grantFields, grantRecord, initialize, managedActor, profileChange, profiles } from './auth/store.ts';
 import { activeProjects, identityFields, issueActor, projectIds } from './auth/enrollment.ts';
 import { registerRequestAdmin } from './auth/requests.ts';
+import { removeLostGrants } from './domain/code.ts';
 import { nextVersion } from './domain/store.ts';
 import { registerStream } from './sse.ts';
 
@@ -130,6 +131,9 @@ function registerProfiles(app: Hono<Env>, services: Services) {
       const profileVersion = nextVersion(current.profileVersion);
       db.prepare(`UPDATE actors SET name=?,color=?,revoked=?,all_projects=?,can_create_projects=?,profile_version=? WHERE id=?`)
         .run(name, color, Number(revoked), Number(allProjects), Number(canCreateProjects), profileVersion, actorId);
+      if (current.origin === 'actor' && (revoked || membership || allProjects !== current.allProjects)) {
+        removeLostGrants(db, actorId);
+      }
       return { ...current, name, color, revoked, projects, allProjects, canCreateProjects, profileVersion };
     });
     return c.json(actor);

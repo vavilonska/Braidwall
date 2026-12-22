@@ -9,13 +9,15 @@ export interface Camera {
 }
 
 // The viewport, not a React render, owns the camera and the lifetime of a gesture.
-export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout: HTMLElement, live: HTMLElement) {
+export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout: HTMLElement, live: HTMLElement,
+  scene: 'timeline' | 'graph' = 'timeline') {
+  const graph = scene === 'graph';
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const events = new AbortController();
   const { signal } = events;
   const pointers = new Map<number, PointerEvent>();
   let headers: NodeListOf<HTMLElement>;
-  let ruler: HTMLElement;
+  let ruler: HTMLElement | null;
   let width = 0, height = 0, stageWidth = 0, stageHeight = 0;
   let laneWidth = 0, rulerHeight = 0;
   let view: View = { x: 0, y: 0, z: 1 };
@@ -25,6 +27,11 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
   function bounded(x: number, y: number, z: number): View {
     const dx = width - stageWidth * z;
     const dy = height - stageHeight * z;
+    if (graph) {
+      const bound = (value: number, space: number) =>
+        Math.min(Math.max(0, space) + 48, Math.max(Math.min(0, space) - 48, value));
+      return { x:bound(x, dx), y:bound(y, dy), z };
+    }
     return {
       x: dx >= 0 ? Math.min(dx / 2, Math.max(0, x)) : Math.min(16, Math.max(dx - 16, x)),
       y: dy >= 0 ? Math.min(dy / 4, Math.max(0, y)) : Math.min(12, Math.max(dy - 12, y)),
@@ -38,9 +45,11 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     const step = Math.max(12, 24 * z);
     viewport.style.backgroundSize = `${step}px ${step}px`;
     viewport.style.backgroundPosition = `${x}px ${y}px`;
-    const pin = `translateX(${Math.max(0, -x / z)}px)`;
-    headers.forEach(el => { el.style.transform = pin; });
-    ruler.style.transform = `translateY(${Math.max(0, -y / z)}px)`;
+    if (ruler) {
+      const pin = `translateX(${Math.max(0, -x / z)}px)`;
+      headers.forEach(el => { el.style.transform = pin; });
+      ruler.style.transform = `translateY(${Math.max(0, -y / z)}px)`;
+    }
     const value = z < 0.005 ? '<1%' : `${Math.round(z * 100)}%`;
     if (readout.textContent !== value) readout.textContent = value;
   }
@@ -52,9 +61,19 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
   }
 
   function latestView() {
-    const latest = stage.querySelectorAll<HTMLElement>('[data-latest]');
-    const column = ruler.querySelector<HTMLElement>('time')?.offsetWidth ?? 0;
     const fit = fitZoom();
+    if (graph) {
+      // A multi-hop graph can be far larger than the viewport. Start at the
+      // queried symbol at reading size; leave the full extent to explicit Fit.
+      const root = stage.querySelector<HTMLElement>('[data-map-root]');
+      const z = Math.max(.85, fit);
+      const dx = width - stageWidth * z, dy = height - stageHeight * z;
+      const x = dx >= 0 ? dx / 2 : root ? width / 2 - (root.offsetLeft + root.offsetWidth / 2) * z : 0;
+      const y = dy >= 0 ? dy / 2 : root ? height / 2 - (root.offsetTop + root.offsetHeight / 2) * z : 0;
+      return bounded(x, y, z);
+    }
+    const latest = stage.querySelectorAll<HTMLElement>('[data-latest]');
+    const column = ruler!.querySelector<HTMLElement>('time')?.offsetWidth ?? 0;
     if (viewport.closest('.cw-tv') && fit >= 0.78) {
       return bounded((width - stageWidth * fit) / 2, 0, fit);
     }
@@ -74,7 +93,7 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
 
   function layout(reset = false) {
     headers = stage.querySelectorAll<HTMLElement>('.canvas-sticky-x');
-    ruler = stage.querySelector<HTMLElement>('.canvas-sticky-y')!;
+    ruler = stage.querySelector<HTMLElement>('.canvas-sticky-y');
     // An SSE replacement may even shrink the stage or remove the captured card.
     // Keep the original bounds through the gesture, including wheel bursts and coast.
     pendingLayout = pointers.size > 0 || !!wheelTimer || !!frame;
@@ -88,8 +107,8 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     stageWidth = stage.offsetWidth;
     stageHeight = stage.offsetHeight;
     if (width <= 20 || height <= 20 || !stageWidth || !stageHeight) return;
-    laneWidth = headers[0].offsetWidth;
-    rulerHeight = ruler.offsetHeight;
+    laneWidth = headers[0]?.offsetWidth ?? 0;
+    rulerHeight = ruler?.offsetHeight ?? 0;
     paint(followLatest ? latestView() : bounded(view.x, view.y, view.z));
   }
 
@@ -132,13 +151,14 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     if (pointers.size) return;
     followLatest = false;
     const z = fitZoom();
-    move(bounded((width - stageWidth * z) / 2, 0, z), 360, '全览所有路线');
+    move(bounded((width - stageWidth * z) / 2, graph ? (height - stageHeight * z) / 2 : 0, z),
+      360, graph ? '全览代码地图' : '全览所有路线');
   }
 
   function latest() {
     if (pointers.size) return;
     followLatest = true;
-    move(latestView(), 380, '已定位最新日期');
+    move(latestView(), 330, graph ? '已定位图谱中心' : '已定位最新日期');
   }
 
   // Map the old anchor to the new one. For a pinch both the midpoint and distance move.
@@ -183,7 +203,7 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
       dragged = pinched = false;
       // Preserve native button activation on a tap. Transfer capture to the stable
       // viewport as soon as this becomes a drag, before any board swaps.
-      const card = (event.target as Element).closest('.timeline-node');
+      const card = (event.target as Element).closest('button');
       (card ?? viewport).setPointerCapture(event.pointerId);
     } else {
       dragged = pinched = true;
@@ -296,11 +316,12 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
 
   viewport.addEventListener('focusin', event => {
     const el = event.target as HTMLElement;
-    if (pointers.size || !el.matches('.timeline-node:focus-visible')) return;
+    if (pointers.size || !el.matches('button:focus-visible')) return;
     // overflow:clip prevents the browser scrolling the transformed stage behind
     // our back. Instead reveal a keyboard-focused card clear of both pinned axes.
     const z = Math.min(Math.max(view.z, 0.85), (width - 20) / (laneWidth + el.offsetWidth), (height - 20) / (rulerHeight + el.offsetHeight));
-    const left = el.offsetLeft * z, top = ((el.offsetParent as HTMLElement).offsetTop + rulerHeight + el.offsetTop) * z;
+    const left = el.offsetLeft * z;
+    const top = (el.offsetTop + (graph ? 0 : (el.offsetParent as HTMLElement).offsetTop + rulerHeight)) * z;
     const x = Math.max(laneWidth * z + 8 - left, Math.min(view.x, width - 8 - left - el.offsetWidth * z));
     const y = Math.max(rulerHeight * z + 8 - top, Math.min(view.y, height - 8 - top - el.offsetHeight * z));
     followLatest = false;

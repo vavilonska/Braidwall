@@ -5,8 +5,9 @@
   "type": "module",
   "dependencies": {
     "@braidwall/shared": "1.2.0",
-    "commander": "^14.0.0",
     "@modelcontextprotocol/sdk": "^1.27.0",
+    "commander": "^14.0.0",
+    "ignore": "^7.0.18",
     "zod": "^4.2.0"
   }
 }

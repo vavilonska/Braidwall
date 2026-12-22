@@ -11,6 +11,7 @@ import { getRequestListener } from '@hono/node-server';
 import { boardSchema, type Identity, type Lane, type ManagedActor, type WallNode } from '@braidwall/shared';
 import { consumer } from '../../cli/test/consumer.ts';
 import { createApp } from '../src/app.ts';
+import { initializeRequests } from '../src/auth/request-schema.ts';
 import type { Config } from '../src/core.ts';
 import { listenHttp } from './fixture.ts';
 
@@ -64,7 +65,7 @@ function expectRollback(config: Config, cause?: RegExp) {
 }
 
 function checkUpgrade(db: DatabaseSync) {
-  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 3);
   assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
   assert.equal(db.prepare('PRAGMA foreign_key_check').get(), undefined);
   assert.deepEqual(db.prepare('SELECT * FROM request_window').all().map(row => ({ ...row })), [
@@ -143,7 +144,7 @@ function populate(db: DatabaseSync, version: HistoricalVersion) {
 }
 
 for (const version of [0, 1] as const) {
-  test(`${version} → 2 preserves the packaged CLI profile, credentials, graph and receipts across restarts`, async t => {
+  test(`${version} → 3 preserves the packaged CLI profile, credentials, graph and receipts across restarts`, async t => {
     const cli = consumer(t);
     const server = createServer();
     const { host, port, origin } = await listenHttp(server);
@@ -271,7 +272,7 @@ for (const version of [0, 1] as const) {
     }
   });
 
-  test(`${version} → 2 rolls back a dangling foreign key and can be retried after repair`, t => {
+  test(`${version} → 3 rolls back a dangling foreign key and can be retried after repair`, t => {
     const config = configFor(t);
     onDisk(config, db => {
       populate(db, version);
@@ -287,7 +288,7 @@ for (const version of [0, 1] as const) {
     onDisk(config, checkUpgrade);
   });
 
-  test(`${version} → 2 refuses a conflicting active-code index without leaving schema changes`, t => {
+  test(`${version} → 3 refuses a conflicting active-code index without leaving schema changes`, t => {
     const config = configFor(t);
     onDisk(config, db => {
       populate(db, version);
@@ -296,7 +297,7 @@ for (const version of [0, 1] as const) {
     expectRollback(config);
   });
 
-  test(`${version} → 2 rolls back the new schema on a late password bootstrap failure`, t => {
+  test(`${version} → 3 rolls back the new schema on a late password bootstrap failure`, t => {
     const config = configFor(t);
     config.viewPassword = secret();
     onDisk(config, db => {
@@ -339,7 +340,7 @@ test('fresh and partially upgraded stores enforce binary permissions and positiv
 
 test('startup rejects incompatible versions, columns and integrity violations without stamping a migration', t => {
   for (const change of [
-    'PRAGMA user_version=3',
+    'PRAGMA user_version=4',
     'PRAGMA user_version=1',
     'ALTER TABLE tokens ADD COLUMN all_projects TEXT NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
     'ALTER TABLE tokens ADD COLUMN all_projects INTEGER DEFAULT 0 CHECK(all_projects IN (0,1))',
@@ -368,9 +369,29 @@ test('a v1.1 store cannot skip migration by claiming version 2', t => {
   expectRollback(config);
 });
 
-test('version 2 is revalidated instead of silently repaired or reset', t => {
+test('2 → 3 adds private code storage without resetting the enrollment window or historical rows', t => {
+  const config = configFor(t);
+  const before = onDisk(config, db => {
+    populate(db, 1);
+    initializeRequests(db, true);
+    db.exec(`UPDATE request_window SET mode='open',version=5; PRAGMA user_version=2`);
+    return snapshot(db).rows;
+  });
+  restart(config);
+  restart(config);
+  onDisk(config, db => {
+    const { version, rows } = snapshot(db);
+    assert.equal(version, 3);
+    assert.deepEqual(rows, { ...before, code_access: [], code_grants: [], code_links: [] });
+  });
+});
+
+test('version 3 is revalidated instead of silently repaired or reset', t => {
   for (const change of [
-    'PRAGMA user_version=3',
+    'PRAGMA user_version=4',
+    'DROP TRIGGER remove_run_links',
+    'DROP INDEX code_grants_actor',
+    'DROP TABLE code_links',
     'ALTER TABLE actors DROP COLUMN can_create_projects',
     'DROP INDEX enrollment_active_code; CREATE INDEX enrollment_active_code ON enrollment_requests(code)',
     'DROP INDEX enrollment_expiry',

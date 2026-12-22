@@ -4,6 +4,8 @@ import { duration, type Board, type Identity, type NowItem, type Project, type W
 import { AdminDrawer, type EditorTarget, type Manage } from './AdminDrawer.tsx';
 import type { Camera } from './canvas/camera.ts';
 import { ServerClock, useToday } from './clock.tsx';
+import { CodeMapView, type MapRoute } from './code/CodeMapView.tsx';
+import { LinkedCode, useCodeLinks } from './code/Links.tsx';
 import { FilterTools, Header, initialFilters, ViewSwitch, type Filters, type View } from './Header.tsx';
 import { useLiveBoard } from './live.ts';
 import { MobileFeed } from './MobileFeed.tsx';
@@ -84,7 +86,7 @@ function Empty({ board, manage, reset }: Pick<BoardProps, 'board' | 'manage'> & 
 
 function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, filter, activeCount, manage }: BoardProps) {
   const today = useToday();
-  const tv = view === 'tv', feed = view === 'feed';
+  const tv = view === 'tv', feed = view === 'feed', map = view === 'map' && !!manage;
   const camera = useRef<Camera | null>(null), readout = useRef<HTMLSpanElement>(null);
   const enterDisplay = useRef<HTMLButtonElement>(null);
   const returnPosition = useRef<number | null>(null);
@@ -96,14 +98,19 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
     }
   }, [tv]);
   const [detail, setDetail] = useState<Detail | null>(null);
-  const { nodes, lanes, runs } = useMemo(() => filterBoard(board, filters, today), [board, filters, today]);
+  const [route, navigate] = useState<MapRoute>();
+  if (!map && route) navigate(undefined);
+  const { nodes, lanes, runs } = useMemo(() => map ? { nodes: [], lanes: [], runs: [] }
+    : filterBoard(board, filters, today), [map, board, filters, today]);
   const openNode = useCallback((node: WallNode) => setDetail({ nodeId: node.id }), []);
   const item = detail && ('nodeId' in detail ? board.nodes.find(node => node.id === detail.nodeId)
     : board.now.find(run => run.runId === detail.runId));
   if (detail && !item) setDetail(null);
+  const links = useCodeLinks(board.project, !!manage && !tv && (map || !!item));
   const filtered = !!(filters.actor || filters.status || filters.lane || filters.days || filters.search.trim());
   const reset = () => filter(initialFilters);
-  return <main className="workspace limit">
+  return <>{map ? <CodeMapView board={board} projects={projects} switchTo={switchTo} manage={manage}
+    route={route} navigate={navigate} links={links} onOpen={setDetail}/> : <main className="workspace limit">
     {!tv && <Summary board={board} projects={projects} switchTo={switchTo} activeCount={activeCount} manage={manage}/>}
     <OverviewNow board={board} runs={runs} display={tv} manage={manage} onOpen={run => setDetail({runId:run.runId})}/>
     <section className="timeline" aria-label="项目时间轴">
@@ -134,12 +141,19 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
       <span>{feed ? '按日期倒序排列 · 点击记录追溯上下游' : '拖动平移　·　Ctrl / ⌘ + 滚轮缩放　·　悬停查看上下游'}</span>
       <span>按 / 搜索</span>
     </footer>}
+  </main>}
     {item && <NodeDialog board={board} item={item} onJump={openNode} onClose={() => setDetail(null)}
       onEdit={manage && !tv ? edit => {
         setDetail(null);
         manage('runId' in edit ? {section:'NOW', item:edit} : {section:'节点', item:edit});
-      } : undefined}/>}
-  </main>;
+      } : undefined}>
+      {manage && !tv && <LinkedCode links={links} item={item} onOpen={ref => {
+        setDetail(null);
+        navigate({ view:ref.symbol ? 'calls' : 'modules', revision:ref.revision, file:ref.path, symbol:ref.symbol });
+        chooseView('map');
+      }}/>}
+    </NodeDialog>}
+  </>;
 }
 
 export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut, error }: DashboardProps) {
@@ -189,13 +203,14 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
       <Header identity={identity} view={view} setView={chooseView} project={board?.project.name}
         onAdmin={settings} onLogin={onLogin} onLogout={onLogout} signingOut={signingOut}/>
       {error && <p className="global-error" role="alert">{error}</p>}
-      {board ? <ProjectBoard key={board.project.id} board={board} projects={projects} switchTo={refresh}
+      {signingOut ? <main className="empty limit" role="status">正在退出登录…</main>
+        : board ? <ProjectBoard key={board.project.id} board={board} projects={projects} switchTo={refresh}
         view={view} chooseView={chooseView} filters={filters} filter={filter} activeCount={activeCount} manage={manage}/>
         : <main className="empty limit">
           <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
           {admin && !selected && <button type="button" className="primary" onClick={settings}>管理项目</button>}
         </main>}
-      {view !== 'tv' && <div className="mobile-switch"><ViewSwitch view={view} setView={chooseView}/></div>}
+      {view !== 'tv' && <div className="mobile-switch"><ViewSwitch view={view} setView={chooseView} admin={admin}/></div>}
       {admin && editor && <AdminDrawer board={board} projects={projects} refresh={refresh}
         onClose={() => setEditor(null)} start={editor.target}/>}
     </div>

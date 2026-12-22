@@ -1,12 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from '../core.ts';
+import { initializeCode } from '../domain/code.ts';
 import { createTables } from '../domain/store.ts';
 import { ensureObjects } from '../schema.ts';
 import { bootstrapPasswords } from './crypto.ts';
 import { initializeRequests, validateRequests, validProjects } from './request-schema.ts';
 
 // v1 left SQLite's application-managed user_version at zero.
-const schemaVersion = 2;
+const schemaVersion = 3;
 const permissions = {
   all_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
   can_create_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0,1))',
@@ -56,7 +57,7 @@ function ensureTable(db: DatabaseSync, { name, columns, additions = {} }: Table,
   ensureObjects(db, fresh, [`CREATE TABLE ${name}(${[columns, ...extra].join(', ')}) STRICT`]);
   for (const column of planned) {
     if (present.includes(column)) continue;
-    // Only v1 (user_version=0) predates these columns. A 1 or 2 without
+    // Only v1 (user_version=0) predates these columns. A newer version without
     // every column is mislabeled, not a candidate for an automatic repair.
     if (version !== 0) throw new Error(`Missing column in current schema: ${name}.${column}`);
     db.exec(`ALTER TABLE ${name} ADD COLUMN ${column} ${additions[column]}`);
@@ -89,7 +90,7 @@ function validateAuth(db: DatabaseSync) {
 export function initializeSchema(db: DatabaseSync, config: Config): void {
   if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
   const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  if (version !== 0 && version !== 1 && version !== schemaVersion) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== schemaVersion) {
     throw new Error(`Unsupported database schema version: ${version}`);
   }
   const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
@@ -100,7 +101,9 @@ export function initializeSchema(db: DatabaseSync, config: Config): void {
     db.exec(`INSERT INTO actors(id,slug,name,color,icon,origin)
       VALUES ('admin','admin','管理员','#38bdf8','user','admin')`);
   }
-  initializeRequests(db, version < schemaVersion);
+  initializeRequests(db, version < 2);
+  initializeCode(db, version < 3);
+  ensureObjects(db, version < 3, [`CREATE INDEX nodes_recent ON nodes(project_id,json_extract(payload,'$.date'))`]);
   bootstrapPasswords(db, config);
   if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
   if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Database foreign key check failed');

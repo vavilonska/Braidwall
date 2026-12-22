@@ -1,5 +1,8 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { connect, containsCredential, message, publicJson, type Access, type Options } from './client.ts';
+import { workspaceId } from '@braidwall/shared';
+import { codeOperations } from './commands/code.ts';
+import { syncCode } from './code-sync.ts';
 import { enroll } from './commands/enroll.ts';
 import { lane } from './commands/lane.ts';
 import { link } from './commands/link.ts';
@@ -36,6 +39,20 @@ for (const [command, description, run] of [
   ['enroll', 'Create a profile from BRAIDWALL_JOIN_TOKEN or hidden stdin.', enroll],
 ] as const) {
   cli.command(command).description(`${description} Requires --profile and --url.`)
+    .addHelpText('after', command === 'request'
+      ? `\nUse one new profile and an operator-confirmed HTTPS site (HTTP only on loopback).
+Reuse existing profiles; never replace one to change its project permissions.
+Ask the administrator to open a short request window and verify the site,
+full request ID and BW- code from this terminal, not just a display name.
+Leave this process running. It polls every five seconds and claims once;
+the ten-minute expiry starts at submission. Do not combine with Join or admin.
+On interrupted claim or write failure, inspect the saved profile with whoami.
+Do not retry the claim or remove locks by age. An administrator can check
+the full request ID receipt within 24 hours. Compare claimedActorId and
+profile version before any separately authorized orphan recovery.`
+      : `\nUse only instead of request. Never post the Join Token or put it in arguments.
+Enter it via hidden input, protected stdin, or temporary BRAIDWALL_JOIN_TOKEN.
+Clear the temporary variable immediately. Never reuse or overwrite a profile.`)
     .requiredOption('--slug <slug>', 'new actor slug', once).requiredOption('--name <name>', 'actor name', once)
     .option('--color <hex>', 'actor color', once).option('--icon <icon>', 'actor icon', once)
     .action(async fields => { console.log(await run(options(), fields)); });
@@ -50,7 +67,10 @@ cli.command('link').description('Save project hints only in .braidwall.json. Req
     const opts = options();
     if (!opts.project) throw new Error('Specify --project ID.');
     const repo = repository();
-    print(await link(repo, await connect(repo, opts, { target: 'read' }), file));
+    const linked = await link(repo, await connect(repo, opts, { target: 'read' }), file);
+    print({ ...linked, agentHint: `Braidwall ${linked.serverUrl} project ${linked.projectId}: load the braidwall skill. `
+      + 'Check code_status once after binding; follow the skill for missing-map setup and maintenance. Linking does not authorize uploads. '
+      + 'Use code_explore before broad reads; verify precise changes with local LSP. Track substantive work, not read-only questions.' });
   });
 
 function addField(command: Command, field: string) {
@@ -58,11 +78,13 @@ function addField(command: Command, field: string) {
   switch (field) {
     case 'id': case 'runId': case 'idempotencyKey': return;
     case 'unlinkChildren': command.option(flag, 'explicitly detach downstream references'); return;
+    case 'source': command.option(flag, 'include authorized excerpts'); return;
+    case 'budget': case 'depth':
     case 'expectedVersion': case 'nodeVersion': case 'staleAfterSec':
       command.option(`${flag} <integer>`, field, Number); return;
     case 'actors': case 'parents':
       command.option(`${flag} <ids>`, 'comma-separated IDs; empty string clears', s => s ? s.split(',') : []); return;
-    case 'archived': case 'artifacts': case 'statusLabels': case 'durationMs':
+    case 'archived': case 'artifacts': case 'statusLabels': case 'durationMs': case 'codeRefs':
       command.option(`${flag} <json>`, `${field} as JSON`, s => JSON.parse(s)); return;
     case 'laneId':
       command.option(`${flag} <id>`, 'lane ID (null to unassign a NOW run)', s => s === 'null' ? null : s); return;
@@ -86,12 +108,13 @@ function register(group: Command, name: string, op: Operation, access: Access) {
     const opts = options();
     let fields = command.opts();
     if ('promote' in op.input.shape) {
-      const { expectedVersion, promote, nodeVersion, ...details } = fields;
+      const { expectedVersion, promote, nodeVersion, codeRefs, ...details } = fields;
       if (!promote && (nodeVersion !== undefined || Object.keys(details).length)) throw new Error('Specify --promote SLUG for node fields.');
-      fields = { expectedVersion };
+      fields = { expectedVersion, codeRefs };
       if (promote) fields.promote = { ...details, slug: promote, expectedVersion: nodeVersion };
     }
-    const args = { ...fields, ...(target && { [target]: argv[0] }), idempotencyKey: opts.idempotencyKey };
+    const args = { ...fields, ...(target && { [target]: argv[0] }),
+      ...('idempotencyKey' in op.input.shape && { idempotencyKey: opts.idempotencyKey }) };
     const client = await connect(repository(), opts, access);
     try { print(await op.execute(client, args)); }
     finally { await client.logout?.(); }
@@ -101,14 +124,35 @@ function register(group: Command, name: string, op: Operation, access: Access) {
 const projects = cli.command('project');
 register(projects, 'create', projectWrites.create, { target: 'site', admin: 'allowed' });
 register(projects, 'update', projectWrites.update, { target: 'write', admin: 'required' });
-for (const name of ['list', 'board']) {
-  projects.command(name).description(name === 'list' ? 'List authorized projects.' : 'Read a project board.')
-    .action(async () => {
-      const client = await connect(repository(), options(), { target: name === 'list' ? 'site' : 'read', admin: 'allowed' });
-      try { print(await (name === 'list' ? client.request('/projects') : board(client))); }
-      finally { await client.logout?.(); }
-    });
-}
+projects.command('list').description('List authorized projects.').action(async () => {
+  const client = await connect(repository(), options(), { target: 'site', admin: 'allowed' });
+  try { print(await client.request('/projects')); }
+  finally { await client.logout?.(); }
+});
+projects.command('board').description('Read a project board.')
+  .option('--summary', 'only lane IDs, active runs and recent milestones')
+  .option('--slug <slug>', 'look up a specific run or milestone in a summary')
+  .option('--target <id>', 'look up a specific run or milestone ID in a summary')
+  .action(async ({ summary, slug, target }) => {
+    const client = await connect(repository(), options(), { target: 'read', admin: 'allowed' });
+    try { print(await board(client, { full: !summary && !slug && !target, slug, target })); }
+    finally { await client.logout?.(); }
+  });
+
+const code = cli.command('code').description('Explore the project index. Reads never upload files.');
+for (const [name, op] of Object.entries(codeOperations())) register(code, name, op, { target: 'read' });
+code.command('sync').description('Preview a local source upload; never runs from MCP.')
+  .option('--workspace <name>', 'update a private overlay instead of the shared local base', once)
+  .option('--dry-run', 'preview eligible files without uploading')
+  .option('--allow-upload', 'authorize this upload of eligible source files to the bound project')
+  .action(async fields => {
+    const opts = options();
+    if (!opts.project) throw new Error('Code sync requires an explicit --project ID.');
+    if (fields.dryRun && fields.allowUpload) throw new Error('Choose preview or upload, not both.');
+    const repo = repository();
+    const client = await connect(repo, opts, { target: 'write' });
+    print(await syncCode(client, repo, { ...fields, workspace: workspaceId.optional().parse(fields.workspace) }));
+  });
 for (const [resource, actions] of Object.entries({ lane, node, now })) {
   const group = cli.command(resource);
   for (const [name, op] of Object.entries(actions)) register(group, name, op, { target: 'write' });
@@ -124,11 +168,12 @@ for (const name of ['export', 'preview', 'import'] as const) {
 }
 
 cli.command('mcp').description('Serve MCP over stdio, bound to one identity and explicit --project ID.')
-  .action(async () => {
+  .option('--workspace <name>', 'pin code queries to an already published private overlay', once)
+  .action(async ({ workspace }) => {
     const opts = options();
     if (!opts.project || opts.idempotencyKey !== undefined) throw new Error('MCP requires --project ID. Set idempotencyKey per tool call.');
     const client = await connect(repository(), opts, { target: 'write' });
-    await serve(client);
+    await serve(client, workspaceId.optional().parse(workspace));
   });
 
 try {

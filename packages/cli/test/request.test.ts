@@ -178,7 +178,7 @@ test('HTTP Agent Kit: both release digests, standalone approval, old profile reu
   await app.reject([...profile, '--project', other.id, 'mcp']);
   await app.mcp<ToolReply>([...profile, '--project', project.id], async rpc => {
     const names = (await rpc('tools/list', {})).tools.map(tool => tool.name);
-    assert.ok(names.every(name => /^(whoami|board|lane_.+|node_.+|now_.+)$/.test(name)));
+    assert.ok(names.every(name => /^(whoami|board|code_explore|code_status|lane_.+|node_.+|now_.+)$/.test(name)));
     const call = (name: string, fields = {}) => rpc('tools/call', { name, arguments: fields });
     for (const name of ['request', 'enroll', 'approve', 'claim', 'project_create']) {
       assert.equal((await call(name)).isError, true);

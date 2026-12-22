@@ -31,7 +31,9 @@ export async function listenHttp(server: Server) {
   throw new Error('No Fetch-compatible loopback port allocated');
 }
 
-export async function fixture(options: { open?: boolean; seed?: boolean; trustProxy?: boolean } = {}) {
+export async function fixture(options: {
+  open?: boolean; seed?: boolean; trustProxy?: boolean; indexerUrl?: string; indexerKey?: string;
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bw-server-'));
   const adminPassword = randomBytes(24).toString('hex');
   const viewPassword = randomBytes(24).toString('hex');
@@ -40,7 +42,7 @@ export async function fixture(options: { open?: boolean; seed?: boolean; trustPr
   const base = origin + '/api/v1';
   const { app, db, hub } = createApp({
     host, port, publicUrl: origin, dataDir: dir, open: options.open ?? false, trustProxy: options.trustProxy ?? false,
-    adminPassword, viewPassword,
+    adminPassword, viewPassword, indexerUrl: options.indexerUrl, indexerKey: options.indexerKey,
   }, options.seed);
   server.on('request', getRequestListener(app.fetch));
 

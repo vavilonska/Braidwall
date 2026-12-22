@@ -11,6 +11,8 @@ const bundle = 'packages/cli/dist/braidwall.mjs';
 await Promise.all([
   build({ ...options, entryPoints: ['packages/shared/src/index.ts'], outfile: 'packages/shared/dist/index.mjs' }),
   build({ ...options, entryPoints: ['packages/server/src/index.ts'], outfile: 'packages/server/dist/index.mjs' }),
+  build({ ...options, entryPoints: ['packages/indexer/src/index.ts'], outfile: 'packages/indexer/dist/index.mjs',
+    external: ['@google-cloud/spannercg', 'gpt-tokenizer'] }),
   build({ ...options, entryPoints: ['packages/cli/src/bin.ts'], outfile: bundle, minify: true }),
 ]);
 await chmod(bundle, 0o755);

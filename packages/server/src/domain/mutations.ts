@@ -6,6 +6,7 @@ import {
   type Lane, type NowItem, type Project, type WallNode,
 } from '@braidwall/shared';
 import { fail } from '../core.ts';
+import { promoteLinks, replaceLinks, type LinkUpdate } from './code.ts';
 import {
   activeRun, attribute, childrenOf, closeRun, conflict, ensureLane, ensureSlug, findEntity,
   getEntity, nextVersion, saveEntities, saveProject, saveRuns,
@@ -18,6 +19,7 @@ export interface Write {
   admin: boolean;
   time: number;
   body: Record<string, unknown>;
+  code?: LinkUpdate;
 }
 
 const expected = z.strictObject({ expectedVersion: version });
@@ -110,6 +112,7 @@ function checkAndSaveNode(w: Write, node: WallNode) {
   ) SELECT 1 FROM ancestors WHERE id=? LIMIT 1`).get(pid, node.id, pid, node.id)) {
     conflict(`Node cycle: ${node.slug}`);
   }
+  if (w.code) replaceLinks(db, pid, 'node', node.id, w.code);
   return node;
 }
 
@@ -164,6 +167,7 @@ export function writeRun(w: Write, runId?: string): NowItem {
   ensureLane(db, pid, run.laneId);
   attribute(db, pid, run.submittedBy, run.actors);
   saveRuns(db, pid, [run]);
+  if (w.code) replaceLinks(db, pid, 'run', run.runId, w.code);
   return run;
 }
 
@@ -188,8 +192,10 @@ export function advanceRun(w: Write, runId: string, action: 'heartbeat' | 'finis
   const request = finish.parse(w.body);
   checkVersion(run, request.expectedVersion);
   const durationMs = Math.max(0, w.time - run.startedAt);
-  closeRun(db, pid, run, 'finished');
-  if (!request.promote) return { runId, durationMs };
+  if (!request.promote) {
+    closeRun(db, pid, run, 'finished');
+    return { runId, durationMs };
+  }
   const { expectedVersion, ...fields } = request.promote;
   const target = findEntity(db, pid, 'nodes', 'slug', fields.slug);
   if (target && expectedVersion === undefined) conflict(`Target node exists: ${fields.slug}; supply its expectedVersion`);
@@ -197,6 +203,9 @@ export function advanceRun(w: Write, runId: string, action: 'heartbeat' | 'finis
   const body = target
     ? { ...fields, expectedVersion, durationMs }
     : { title: run.title, summary: run.summary, actors: run.actors, ...fields, durationMs };
-  const node = writeNode({ ...w, body }, target?.id);
+  const node = writeNode({ ...w, body, code: undefined }, target?.id);
+  promoteLinks(db, pid, runId, node.id, w.code?.repositoryId);
+  closeRun(db, pid, run, 'finished');
+  if (w.code) replaceLinks(db, pid, 'node', node.id, w.code);
   return { runId, durationMs, node };
 }

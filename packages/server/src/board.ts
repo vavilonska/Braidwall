@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
-import { id, idemKey, type Project } from '@braidwall/shared';
+import { codeRefs, id, idemKey, slug, type Project } from '@braidwall/shared';
 import { materializeAlias } from './auth.ts';
 import { currentPrincipal } from './auth/middleware.ts';
+import { resolveRepository } from './code.ts';
+import { codePermissions, type LinkUpdate } from './domain/code.ts';
 import { fail, transaction, type Env, type Principal, type Services } from './core.ts';
 import {
   advanceRun, createProject, deleteLane, deleteNode, patchProject, writeLane, writeNode, writeRun, type Write,
 } from './domain/mutations.ts';
 import {
-  board, checkCapacity, conflict, consistentRead, getProject, nextVersion, projects, snapshot,
+  accessible, board, boardSummary, checkCapacity, conflict, consistentRead, nextVersion, projects, snapshot,
 } from './domain/store.ts';
 import { importSnapshot, preview } from './domain/snapshots.ts';
 export { seedProject } from './domain/snapshots.ts';
@@ -26,13 +28,6 @@ function authorize(p: Principal, access: Access) {
   fail(403, 'Forbidden');
 }
 
-function accessible(services: Services, p: Principal, pid: string, allowArchived = false): Project {
-  if (p.projects !== null && !p.projects.includes(pid)) fail(403, 'Project outside authorized scope');
-  const project = getProject(services.db, pid);
-  if (project.archived && !allowArchived) fail(404, 'Project not found');
-  return project;
-}
-
 // Hash the request as received, before defaults like today's date, fresh IDs or
 // inferred contributors. Object key order is immaterial; array order is not.
 function canonical(value: unknown, depth = 0): string {
@@ -44,7 +39,7 @@ function canonical(value: unknown, depth = 0): string {
 }
 
 type Mutator = (w: Write) => object;
-function mutate(c: Context<Env>, services: Services, operation: string, perform?: Mutator) {
+async function mutate(c: Context<Env>, services: Services, operation: string, perform?: Mutator) {
   const { db, hub } = services;
   const body = c.get('body');
   const metadata = operation === 'project.patch' || operation === 'project.archive';
@@ -53,13 +48,24 @@ function mutate(c: Context<Env>, services: Services, operation: string, perform?
   const access = creating ? 'create' : metadata || importing ? 'admin' : 'write';
   authorize(c.get('principal'), access);
   const pid = perform ? id.parse(c.req.param('pid')) : '';
+  let code: LinkUpdate | undefined;
+  if (Object.hasOwn(body, 'codeRefs') && ['now.start', 'now.patch', 'now.finish', 'node.create', 'node.patch'].includes(operation)) {
+    const refs = codeRefs.parse(body.codeRefs);
+    const { repositoryId } = await resolveRepository(c, services, pid);
+    code = { repositoryId, refs };
+  }
   const header = c.req.header('Idempotency-Key');
   let fingerprint: string | undefined;
   if (header !== undefined) {
     idemKey.parse(header);
     const { displayName } = c.get('principal');
-    fingerprint = createHash('sha256').update(canonical({ params: c.req.param(), body, displayName: displayName ?? null })).digest('hex');
+    fingerprint = createHash('sha256').update(canonical({
+      params: c.req.param(), body, displayName: displayName ?? null, ...(code && { repositoryId: code.repositoryId }),
+    })).digest('hex');
   }
+  // Only the opaque fingerprint covers refs. Public payload schemas, receipts,
+  // errors, streams and snapshots never receive the private field.
+  if (code) delete body.codeRefs;
   const result = transaction(db, () => {
     const principal = currentPrincipal(c, services);
     authorize(principal, access);
@@ -67,6 +73,7 @@ function mutate(c: Context<Env>, services: Services, operation: string, perform?
     const actorId = admin ? 'admin' : principal.actor!.id;
     if (creating && !admin && header === undefined) fail(400, 'Idempotency-Key required');
     const project = perform ? accessible(services, principal, pid, metadata) : undefined;
+    if (code) codePermissions(db, principal, pid, code.repositoryId);
     if (header !== undefined) {
       const replay = db.prepare(`SELECT request_hash,response FROM board_requests
         WHERE principal_key=? AND project_id=? AND operation=? AND idem_key=?`).get(principal.key, pid, operation, header);
@@ -83,7 +90,7 @@ function mutate(c: Context<Env>, services: Services, operation: string, perform?
     if (perform && project) {
       materializeAlias(db, principal);
       const boardVersion = nextVersion(project.boardVersion);
-      output = perform({ db, project, actorId, admin, time, body });
+      output = perform({ db, project, actorId, admin, time, body, code });
       if (!metadata && !importing) {
         db.prepare('UPDATE projects SET board_version=?,updated_at=? WHERE id=?').run(boardVersion, time, pid);
       }
@@ -134,7 +141,9 @@ export function registerBoard(app: Hono<Env>, services: Services): void {
   app.post('/projects', c => mutate(c, services, 'project.create'));
   app.patch(root, c => mutate(c, services, 'project.patch', patchProject));
   app.delete(root, c => mutate(c, services, 'project.archive', w => patchProject(w, true)));
-  app.get(`${root}/board`, c => read(c, 'read', p => board(db, p)));
+  app.get(`${root}/board`, c => read(c, 'read', p => c.req.query('summary') === '1'
+    ? boardSummary(db, p, slug.optional().parse(c.req.query('slug')), id.optional().parse(c.req.query('target')))
+    : board(db, p)));
 
   app.post(`${root}/lanes`, c => mutate(c, services, 'lane.create', writeLane));
   app.patch(`${root}/lanes/:id`, c => mutate(c, services, 'lane.patch', w => writeLane(w, id.parse(c.req.param('id')))));

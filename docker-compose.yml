@@ -12,5 +12,18 @@ services:
       - "127.0.0.1:${PORT:-8787}:8787"
     volumes:
       - braidwall-data:/data
+  indexer:
+    profiles: [code]
+    build:
+      context: .
+      target: indexer
+    restart: unless-stopped
+    init: true
+    environment:
+      BRAIDWALL_INDEXER_KEY: ${BRAIDWALL_INDEXER_KEY:-}
+    volumes:
+      - braidwall-index:/index
+      - ./code-config:/config:ro
 volumes:
   braidwall-data:
+  braidwall-index:

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Actor, Board, Lane, NowItem, Project, Snapshot, WallNode } from '@braidwall/shared';
 import { maxJsonBytes } from '@braidwall/shared';
-import { fail } from '../core.ts';
+import { fail, type Principal, type Services } from '../core.ts';
 import { ensureObjects } from '../schema.ts';
 
 // Payloads are the validated public records. Generated columns and the edge index
@@ -137,6 +137,13 @@ export function getProject(db: DatabaseSync, pid: string): Project {
   return toProject(row);
 }
 
+export function accessible(services: Services, p: Principal, pid: string, allowArchived = false): Project {
+  if (p.projects !== null && !p.projects.includes(pid)) fail(403, 'Project outside authorized scope');
+  const project = getProject(services.db, pid);
+  if (project.archived && !allowArchived) fail(404, 'Project not found');
+  return project;
+}
+
 export function saveProject(db: DatabaseSync, p: Project) {
   if (db.prepare('SELECT 1 FROM projects WHERE slug=? AND id<>?').get(p.slug, p.id)) {
     conflict(`Project slug already exists: ${p.slug}`);
@@ -213,6 +220,23 @@ export function boardActors(db: DatabaseSync, pid: string, observe?: string) {
 
 export function board(db: DatabaseSync, project: Project): Board {
   return { project, actors: boardActors(db, project.id), ...records(db, project.id), serverTime: Date.now() };
+}
+
+export function boardSummary(db: DatabaseSync, { id, slug, name, boardVersion }: Project, match?: string, target?: string) {
+  const args = [id];
+  if (match !== undefined) args.push(match);
+  if (target !== undefined) args.push(target);
+  const filters = (key: 'id' | 'run_id') =>
+    (match === undefined ? '' : ' AND slug=?') + (target === undefined ? '' : ` AND ${key}=?`);
+  const fields = `slug,json_extract(payload,'$.title') AS title,version,lane_id AS laneId,submitted_by_actor_id AS submittedBy`;
+  return {
+    project: { id, slug, name, boardVersion },
+    lanes: db.prepare(`SELECT id,json_extract(payload,'$.name') AS name FROM lanes WHERE project_id=? ORDER BY slug`).all(id),
+    now: db.prepare(`SELECT run_id AS runId,${fields} FROM now_items
+      WHERE project_id=? AND state='active'${filters('run_id')} ORDER BY slug`).all(...args),
+    nodes: db.prepare(`SELECT id,${fields} FROM nodes WHERE project_id=?${filters('id')}
+      ORDER BY json_extract(payload,'$.date') DESC,rowid DESC LIMIT 10`).all(...args),
+  };
 }
 
 function decode<T>(row: Row): T {

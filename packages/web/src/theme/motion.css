@@ -50,16 +50,20 @@
   :root .swatches button {transition:transform .3s var(--settle),box-shadow .25s var(--settle);}
   :root .swatches button:active {transform:scale(.93);transition-duration:85ms;}
   :root .status-options button > svg {animation:glyph-in .22s var(--settle)}
-  :root .view-switch {position:relative;--between:6px;--wing:0px;gap:var(--between)}
+  :root .view-switch {position:relative;--between:6px;--wing:0px;--views:2;gap:var(--between)}
+  :root .view-switch:has(button:nth-child(3)) {--views:3;}
   :root .view-switch button[aria-pressed=true]::after {display:none}
   :root .view-switch::after {
     position:absolute; content:""; pointer-events:none; background:var(--accent);
     left:calc(var(--wing) + 7px); bottom:1px; height:2px; border-radius:2px;
-    width:calc(50% - var(--wing) - var(--between) / 2 - 14px);
+    width:calc((100% - 2 * var(--wing) + var(--between)) / var(--views) - var(--between) - 14px);
     transform:translateX(0); transition:transform .34s var(--glide);
   }
   :root .view-switch:has(button:nth-child(2)[aria-pressed=true])::after {
     transform:translateX(calc(100% + var(--between) + 14px));
+  }
+  :root .view-switch:has(button:nth-child(3)[aria-pressed=true])::after {
+    transform:translateX(calc(200% + var(--between) * 2 + 28px));
   }
   :root .mobile-switch .view-switch {--wing:10px;--between:5px;}
   :root .mobile-switch .view-switch::after {top:0;bottom:auto;}

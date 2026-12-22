@@ -1,47 +1,20 @@
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
-import { maxJsonBytes } from '@braidwall/shared';
 import { createHub, registerAuth } from './auth.ts';
 import { rateLimiter } from './auth/rate-limit.ts';
 import { cleanupRequests, registerMachineRequests } from './auth/requests.ts';
 import { registerBoard } from './board.ts';
+import { jsonBody } from './body.ts';
+import { registerCode, registerCodeIngress } from './code.ts';
+import { indexerConfig } from './config.ts';
 import { connect } from './connection.ts';
 import { fail, RequestError, transaction, type Config, type Env } from './core.ts';
 import { seed } from './seed.ts';
 
-async function jsonBody(request: Request, limit = maxJsonBytes): Promise<Record<string, unknown>> {
-  if (Number(request.headers.get('content-length')) > limit) fail(413, 'Body too large');
-  if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-    fail(415, 'JSON body required');
-  }
-  const reader = request.body?.getReader();
-  if (!reader) fail(400, 'JSON object required');
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let text = '';
-  let size = 0;
-  let body: unknown;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limit) {
-        void reader.cancel();
-        fail(413, 'Body too large');
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    body = JSON.parse(text + decoder.decode());
-  } catch (e) {
-    if (e instanceof RequestError) throw e;
-    fail(400, 'Invalid UTF-8 JSON');
-  }
-  if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'JSON object required');
-  return body as Record<string, unknown>;
-}
-
 export function createApp(config: Config, withSeed = false) {
+  const endpoint = indexerConfig(config.indexerUrl, config.indexerKey);
+  if (endpoint) config = { ...config, ...endpoint };
   const db = connect(config.dataDir);
   let cleanup: NodeJS.Timeout | undefined;
   const hub = createHub(() => clearInterval(cleanup));
@@ -78,8 +51,9 @@ export function createApp(config: Config, withSeed = false) {
 
   const api = new Hono<Env>();
   registerMachineRequests(api, services, jsonBody);
+  registerCodeIngress(api, services);
   api.use('*', async (c, next) => {
-    const body = ['GET', 'HEAD'].includes(c.req.method) ? {} : await jsonBody(c.req.raw);
+    const body = ['GET', 'HEAD'].includes(c.req.method) ? {} : await jsonBody(c.req.raw, c.get('bodyLimit'));
     const match = c.req.header('If-Match');
     if (match !== undefined) {
       if (!/^(?:[1-9]\d*|"[1-9]\d*")$/.test(match)) fail(400, 'Invalid If-Match');
@@ -92,6 +66,7 @@ export function createApp(config: Config, withSeed = false) {
   });
   try {
     registerAuth(api, services);
+    registerCode(api, services);
     registerBoard(api, services);
     cleanupRequests(db, Date.now());
     cleanup = setInterval(() => {

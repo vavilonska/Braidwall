@@ -47,7 +47,8 @@ export function publicJson(value: unknown) {
 export async function http<T>(url: string, path: string, method: Method, headers: Record<string, string>, body?: object) {
   const response = await fetch(`${url}/api/v1${path}`, {
     method, headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
-    body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(20_000),
+    body: body && JSON.stringify(body), redirect: 'error',
+    signal: AbortSignal.timeout(path.endsWith('/code/sync') && body && 'action' in body && body.action === 'finish' ? 155_000 : 20_000),
   });
   if (!response.ok) {
     const reason = await response.json().catch(() => null) as { error?: string; conflicts?: string[] } | null;

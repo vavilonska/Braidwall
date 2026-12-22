@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import {
-  Filter, GitBranch, List, LogIn, LogOut, Minimize, RotateCcw, Search, Settings2, SlidersHorizontal, X, type LucideIcon,
+  Filter, GitBranch, List, LogIn, LogOut, Minimize, Network, RotateCcw, Search, Settings2, SlidersHorizontal, X, type LucideIcon,
 } from 'lucide-react';
 import { statuses, type Board, type Identity, type Status } from '@braidwall/shared';
 import { useNow } from './clock.tsx';
@@ -16,18 +16,18 @@ export interface Filters {
   search: string;
 }
 export const initialFilters: Filters = { actor: '', status: '', lane: '', days: 0, search: '' };
-export type View = 'wall' | 'feed' | 'tv';
+export type View = 'wall' | 'feed' | 'map' | 'tv';
 
-const views: [View, LucideIcon, string][] = [['wall', GitBranch, '泳道墙'], ['feed', List, '动态流']];
+const views: [View, LucideIcon, string][] = [['wall', GitBranch, '泳道墙'], ['feed', List, '动态流'], ['map', Network, '代码地图']];
 
 function Clock() {
   return <span className="clock" title="当前时间"><i className="signal"/><time>{timeOf(useNow())}</time></span>;
 }
-export function ViewSwitch({ view, setView }: {view: View; setView: (view: View) => void}) {
+export function ViewSwitch({ view, setView, admin }: {view: View; setView: (view: View) => void; admin: boolean}) {
   return <nav className="view-switch" aria-label="视图切换">
-    {views.map(([id, Icon, title]) => <button type="button" key={id} aria-pressed={view === id}
+    {views.map(([id, Icon, title]) => (id !== 'map' || admin) && <button type="button" key={id} aria-pressed={view === id}
       onClick={() => setView(id)}>
-      <Icon size={16}/>{title}
+      <Icon size={16} aria-hidden/>{title}
     </button>)}
   </nav>;
 }
@@ -57,7 +57,7 @@ export function Header({ identity, view, setView, project, onAdmin, onLogin, onL
   </header>;
   return <header className="top">
     <div className="limit">
-      <Brand/><ViewSwitch view={view} setView={setView}/>
+      <Brand/><ViewSwitch view={view} setView={setView} admin={identity.role === 'admin'}/>
       <Clock/>
       <div className="top-actions">
         <PaperSettings/>

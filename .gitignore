@@ -3,7 +3,12 @@ dist/
 .env
 .env.*
 !.env.example
+.backups/
 data/
+code-config/
+.spannercg/
+.codegraph/
+*.scip
 *.sqlite*
 *.db*
 *.log

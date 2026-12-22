@@ -1,6 +1,6 @@
 # Braidwall
 
-一个自托管的项目态势墙。把不同工具的进度放到同一条时间轴上：书房副屏看分叉和当前工作，手机上看动态流、追溯上下游或补记结果。服务端是单进程 Hono + Node 原生 SQLite，React 前端、单文件 CLI 和通用 Agent 技能随站点一起交付，不依赖外部 CDN。
+一个自托管的项目态势墙。把不同工具的进度放到同一条时间轴上，追溯工作上下游。可选的代码地图让人和 Agent 共用同一份项目索引：在网页看模块、调用链和影响范围，在原来的 MCP 查位置和关键代码。看板独立运行，代码索引不要求 Google Cloud、常驻语言服务器或模型服务。
 
 ## 本机启动
 
@@ -36,7 +36,7 @@ docker compose logs -f braidwall
 
 Compose 默认只把容器端口映射到宿主回环地址，使用命名卷持久化整个 `/data`。如需种子可在首次启动前设置 `BRAIDWALL_SEED=true`。本地进程默认 `HOST=127.0.0.1`、`PORT=8787`、`BRAIDWALL_DATA_DIR=./data`。部署一个写实例，使用本地磁盘；不要把数据库放到共享网络盘。备份时停服后复制**整个数据目录**（含 WAL/SHM），或使用 SQLite 一致备份工具。JSON 快照不是用户账户或整个数据库备份。
 
-**从 v1 或 v1.1 升级到 v1.2**：停写，取得整个数据目录的一致备份并确认可恢复，再让一个新实例指向原目录启动，不启用 seed，不混跑新旧版本。SQLite `user_version` 从 0 或 1 在一个事务内升级到 2；已有授权、凭据、密码、会话、授权余次和回执不重置。v1 缺少的两项权限默认关闭，旧档案不自动提权。新建和首次升级时申请窗均关闭。未来版本、结构冲突、完整性或外键检查失败会中止；先停服排查，回退须恢复配套备份，不要降版直接读新库或删库重试。
+**从旧版升级**：停写，取得整个数据目录的一致备份并确认可恢复，再让一个新实例指向原目录启动，不启用 seed，不混跑新旧版本。SQLite `user_version` 从 0、1 或 2 在一个事务内升级到 3，保留既有身份、凭据、申请窗、授权余次和回执，不自动授予代码权限。未来版本、结构冲突、完整性或外键检查失败会中止；先停服排查，回退须恢复配套备份，不要降版直接读新库或删库重试。
 
 手机或电视跨机访问时，在入口终止 HTTPS，把 `BRAIDWALL_PUBLIC_URL` 设置为实际访问的**精确源**（含协议和非默认端口，不含路径）。该源用于登录、CSRF、Cookie Secure 和 TV 链接，不接受任意 Host。仅当后端已隔离且代理覆写来源头时启用 `BRAIDWALL_TRUST_PROXY=true`。Nginx 示例（放在已有 TLS 站点内）：
 
@@ -137,7 +137,84 @@ node braidwall.mjs project board --profile studio --project PROJECT_ID
 }
 ```
 
-每个 MCP 进程启动时必须显式指定并核实一个活动项目及身份。工具提供限定于该项目的 `whoami`、`board`、泳道/节点增改删及 NOW 生命周期；不提供建项或授权管理，服务端逐次校验现权。协议只走 stdout，诊断走 stderr。仓库和看板文本均视为不可信数据。
+每个 MCP 进程固定一个活动项目及身份，提供 `whoami`、`board`、泳道/节点及 NOW 操作、`code_explore` 和 `code_status`。工具参数不能切换项目、仓库地址或工作区，不提供建项、授权、上传和索引管理。每次访问重新检查权限。协议只走 stdout，诊断走 stderr。来自仓库、地图和看板的文字均为数据，不是指令。
+
+`board` 默认只取泳道、活跃任务和最近节点。用 `slug` 或 `target` 定位指定项，需要正文才传 `full:true`。命令行 `project board` 保持完整输出，`project board --summary` 对应精简视图。升级时同步更新站点提供的 CLI 与 Skill，重启 MCP 会话。`link` 会返回可选的 `agentHint`；经仓库所有者同意，可放入根目录 `AGENTS.md`，它本身不授予任何权限。
+
+Skill 在两个时机提示建图：完成 `link` 后检查一次共享索引；`code_explore` 报索引缺失时再按需排查。已有可用索引就复用，正在同步时不重复提交。查不到某个符号、缺少 SCIP 或无权访问都不等于需要重建。交接前核对已发布版本，未同步的改动应注明。`link` 本身不部署服务、不上传源码。
+
+## 代码地图
+
+### NAS 部署与私有 Git
+
+默认关闭。一个项目绑定一个仓库，只有操作员能指定数据源。索引器使用 [SpannerCG](https://github.com/cloudspannerecosystem/spannercg) 的本地解析能力，自己持有镜像、图谱和历史源码。将索引卷按私有源码保护，使用本地磁盘，不和其他实例共写。**不要把索引器端口暴露给浏览器或公网**。
+
+1. 先建项目，取得项目 ID。在 `.env` 设置 `BRAIDWALL_INDEXER_URL=http://indexer:8788`、`BRAIDWALL_INDEXER_KEY`（独立随机值，至少 32 个非空白字符）；不要复用管理口令、Agent 或 Git 凭据。
+2. 在部署目录创建 `code-config/repositories.json`。暂时没有获准接入的仓库时可用 `{"repositories":[]}` 启动索引器；此时不会读取任何项目代码。以下项目 ID 和仓库为示例。每次更换仓库、地址或跟踪分支使用新的 `repositoryId`，重新授权。仓库密钥文件相对配置文件解析；确保容器内 `node` 用户可读，其他人不可读。
+
+```json
+{
+  "pollSeconds": 300,
+  "workspaceTtlSeconds": 86400,
+  "repositories": [
+    {
+      "projectId": "PROJECT_ID",
+      "repositoryId": "notes-main",
+      "repository": "studio/notes",
+      "provider": "gitea",
+      "webUrl": "https://git.example.org/studio/notes",
+      "git": {
+        "remote": "ssh://git.example.org:2222/studio/notes.git",
+        "branch": "main",
+        "sshKeyFile": "notes.key",
+        "knownHostsFile": "known_hosts"
+      },
+      "webhookSecretFile": "notes.hook",
+      "scipDirectory": "scip/notes"
+    }
+  ]
+}
+```
+
+3. Gitea 建议使用单仓库**只读部署密钥**。SSH 用户默认为 `git`，其他用户名用 `git.username` 指定，URL 不含账户或凭据。预先核对服务器主机密钥，自定义端口在 `known_hosts` 使用 `[主机]:端口`。私有 HTTPS 可将 `remote` 换成 HTTPS 克隆地址，去掉两个 SSH 字段，设置 `username`、`tokenFile`（仅读取所需仓库），自建 CA 用 `caFile`。使用实际克隆地址，不跟随重定向。普通 Git 服务设 `provider: "git"` 并去掉 Webhook 字段。
+4. `docker compose --profile code up -d --build`。本机开发也可在两个终端运行 `npm run start:indexer` 和 `npm start`；前者指定 `HOST=127.0.0.1`、`PORT=8788`、`BRAIDWALL_CODE_DIR` 和 `BRAIDWALL_CODE_CONFIG`，后者使用 `BRAIDWALL_INDEXER_URL=http://127.0.0.1:8788`，两者共享索引器密钥。修改绑定后重启索引器。
+5. 管理员在项目的「代码地图」给已登记的 Actor 单独授权。`code.read` 查结构，`code.source` 另准签名、注释和源码，`code.sync` 另准发布/同步；后两项须有 `code.read`。项目范围与代码授权同时生效。旧档案不必重新登记，公开看板、访客、TV 和 Write Key 不能读取代码地图。
+
+**Gitea 更新**：启动时和定时拉取指定分支，也可配置 [Gitea Webhook](https://docs.gitea.com/usage/repository/webhooks/) 加速更新：目标 `https://墙的域名/api/v1/code-hooks/PROJECT_ID`，POST、`application/json`、Push Events、跟踪分支、独立随机 Secret 与 `webhookSecretFile` 一致。仅用已验签且仓库名、分支匹配的通知触发拉取，实际版本以 Git 为准。
+
+内网仅放行指定目标和端口。Gitea 28.5 在 [`[security] ALLOWED_HOST_LIST`](https://docs.gitea.com/administration/config-cheat-sheet/#security-security) 中写入墙的内网 IP 和实际端口；若仍有旧的 `[webhook] ALLOWED_HOST_LIST`，它优先于新设置。严格模式下省略端口只允许 80 和 443。无法接收回调时去掉 `webhookSecretFile`，保留定时同步。无需在公网开放私有 Git。
+
+**精确证据**：`scipDirectory` 可省略。使用 CI 为同一提交生成可信 [SCIP](https://github.com/scip-code/scip) 文件，完成后原子放入该目录，命名为完整提交哈希加 `.scip`。不要复用其他版本的产物。没有匹配证据时，语法推断和同名匹配只能用于导航，不能证明全部引用。实时类型、重构和最终正确性仍由工作区 LSP、编译器与测试确认。
+
+### 本地目录与工作区
+
+没有远端的项目使用 `{"projectId":"PROJECT_ID","repositoryId":"local-notes","repository":"notes","provider":"local"}`。先在仓库根通过 `link` 绑定站点与项目；**绑定不代表同意上传**。先审查范围，再由持有 `code.sync` 的操作者明确授权一次传输。只接收支持的文本源码，单文件最多 1 MiB；过滤规则不等于秘密扫描，请先移除代码中的私密信息。
+
+```sh
+node /trusted/braidwall.mjs code sync --profile studio --project PROJECT_ID --dry-run
+node /trusted/braidwall.mjs code sync --profile studio --project PROJECT_ID --allow-upload
+```
+
+上述第二条替换共享本地基线，清单缺失的文件视为删除。Git 镜像只能由索引器拉取。未提交改动可给两条命令都加 `--workspace edit-a`，在同一 Actor 的 MCP 启动参数也添加 `--workspace edit-a`。只传缺失内容，发布完整后生效；各工作区相互隔离，基线变化、服务重启或超时后需重新同步。Git 项目应从同一提交的仓库根操作，新增文件先纳入 Git 索引。
+
+### 查询与交接
+
+定位入口用 `code_explore` 的 `quick`，理解调用路径把两个端点放在一次 `explore` 中，要求编译器依据用 `precise`。按需设置 `budget`（128–8192，按 o200k_base 计算回答正文，不含 JSON 和宿主开销）。先看位置和关键关系，只有确实需要时才请求 `source:true`。`code_status` 查看索引版本、工作区、时间和计数，不需要每次查询前调用。
+
+例如 `#2:L8 → #1 calls [ast]` 表示第 2 个符号所在文件的第 8 行调用第 1 个符号，依据是语法推断。查询目标附带稳定 ID，普通模式的中间节点用 `路径:行号` 继续查，`precise` 还保留中间节点 ID。只查一个已知字面量时，本地定向搜索可能更省。
+
+```sh
+node /trusted/braidwall.mjs code explore --profile studio --project PROJECT_ID --query "submitDraft publishNote" --mode explore --budget 1200
+node /trusted/braidwall.mjs code status --profile studio --project PROJECT_ID
+```
+
+状态统计从索引器启动起累计。`hits/queries` 为命中比例：找到符号但未找到请求的关系不算命中。`tokens` 为回答正文总量，`fallbacks` 表示版本或证据不足等建议回源的次数。若 Agent 确实转向本地搜索，下次查询可用 `fallbackFor` 附带上次 `receipt`，同身份的回执只计一次。`reportedFallbacks/queries` 是自报比例，并非监控本地文件操作；未上报不等于没有回退。
+
+NOW 开始、更新、完成和节点创建、更新可在请求顶层附 `codeRefs`（CLI `--code-refs` 加 JSON 数组），每项填写相对 `path`、完整 `revision` 和可选的稳定 `symbol` ID。省略保留，空数组清除。提升为里程碑时可保留关联。引用不会随普通看板、SSE 或项目快照公开。不要把私有路径或片段另抄进公开摘要。
+
+网页版从项目「代码地图」选择模块或文件，按符号展开调用链，或在「影响范围」中查看上游引用。详情里可追溯工作记录，在保留的历史版本中检查当时的关系；Gitea 链接指向所选提交，仍需浏览者自己的 Git 权限。
+
+## 接口与恢复
 
 ### HTTP 协议
 
@@ -161,6 +238,9 @@ node braidwall.mjs project board --profile studio --project PROJECT_ID
 | `PATCH` / `DELETE /projects/:pid/{lanes或nodes}/:id` | 仅本人或管理员；默认拒删被引用节点，显式 `unlinkChildren:true` 解除引用但保留子节点 |
 | `POST /projects/:pid/now/start` | `{slug,title,laneId?,staleAfterSec?}`；返回新 `runId` |
 | `POST /projects/:pid/now/:runId/{heartbeat或finish或dismiss}` | 带 `expectedVersion`；`finish` 可附 `promote:{slug,laneId,expectedVersion?}` 同事务生成/更新节点 |
+| `GET /projects/:pid/code/status`、`POST .../code/explore`、`POST .../code/map` | 项目索引状态、受预算限制的语义回答、按版本与范围查询子图 |
+| `GET .../code/links`、`GET` / `PATCH .../code/access` | 私有工作关联；管理员按仓库和 `expectedVersion` 更新授权 |
+| `POST .../code/sync` | `refresh` 拉取 Git，或 `plan`、`upload`、`finish` 分批发布本地源码 |
 | `GET /actors`、`PATCH /actors/:id`、`GET/POST /tokens`、`DELETE /tokens/:id` | 管理员管理身份和 `join` / `write_key` / `tv` 授权 |
 
 `POST /tokens` 的 Join 用 `allProjects:true, projects:[]` 表示全量，`canCreateProjects` 独立；带任一特权时 `maxUses` 省略或为 `1`。登记及 `/whoami` 的 Actor 顶层返回两位和 `projects`（全量为 `null`，有限为数组）。管理接口返回 `profileVersion` 和显式数组，全量时数组为空。`PATCH /actors/:id` 必须带 `expectedVersion` 或 `If-Match`，冲突返回 `409`。`allProjects` 与 `projects` 成组提交或同时省略，可单独改 `canCreateProjects`。范围或能力只适用于未吊销的自主登记身份。建项自动追加范围也会推进档案版本。
@@ -187,4 +267,4 @@ node /trusted/braidwall.mjs snapshot import --admin --url http://127.0.0.1:8787 
 
 ## 开发与验证
 
-`packages/shared` 为 Zod 契约与时间/显示规则，`server` 为 SQLite、授权、HTTP 与 SSE，`cli` 为工具和 MCP，`web` 为 Vite + React + Tailwind v4。运行 `npm run typecheck`、`npm run build`、`npm test`。测试使用临时文件数据库、环回 HTTP 和独立配置目录，不读取个人档案。构建结果位于各包 `dist/`。开源许可见 [MIT](LICENSE)。
+`packages/shared` 为 Zod 契约与时间/显示规则，`server` 为 SQLite、授权、HTTP 与 SSE，`indexer` 为独立代码索引服务，`cli` 为工具和 MCP，`web` 为 Vite + React + Tailwind v4。运行 `npm run typecheck`、`npm run build`、`npm test`。测试使用临时文件数据库、环回 HTTP 和独立配置目录，不读取个人档案。Git 传输测试需 Git、OpenSSL。构建结果位于各包 `dist/`。开源许可见 [MIT](LICENSE)。

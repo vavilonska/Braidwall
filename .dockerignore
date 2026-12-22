@@ -2,7 +2,13 @@
 **/dist
 .git
 .env*
+.backups
+docker-compose.override.yml
 data
+code-config
+**/.spannercg
+**/.codegraph
+**/*.scip
 .tmp
 **/*.sqlite*
 **/*.db*

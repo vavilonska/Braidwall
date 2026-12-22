@@ -46,11 +46,11 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
 }
 
 // An HttpOnly cookie can change in another tab, even from admin to admin.
-// Recheck after a possibly delayed read, before exposing it to this drawer.
-export async function readAdmin<T>(path: string, signal: AbortSignal) {
+// Recheck before exposing a delayed read, including structured map queries.
+export async function readAdmin<T>(path: string, signal: AbortSignal, query?: object) {
   const current = session;
   if (current?.identity.role !== 'admin') throw new ApiError(403, '需要管理员会话。');
-  const value = await api<T>(path, 'GET', undefined, signal);
+  const value = await api<T>(path, query ? 'POST' : 'GET', query, signal);
   const user = await api<Identity | null>('/whoami?optional=1', 'GET', undefined, signal);
   signal.throwIfAborted();
   if (session !== current || user?.role !== 'admin' || user.csrf !== current.identity.csrf) {
