@@ -1,7 +1,7 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { connect, containsCredential, message, publicJson, type Access, type Options } from './client.ts';
 import { workspaceId } from '@braidwall/shared';
-import { codeOperations } from './commands/code.ts';
+import { bindCode, codeOperations } from './commands/code.ts';
 import { syncCode } from './code-sync.ts';
 import { enroll } from './commands/enroll.ts';
 import { lane } from './commands/lane.ts';
@@ -61,7 +61,7 @@ Clear the temporary variable immediately. Never reuse or overwrite a profile.`)
 cli.command('whoami').description('Verify credentials and print the current actor and project scope.')
   .action(async () => { print(whoami(await connect(repository(), options(), { target: 'site' }))); });
 
-cli.command('link').description('Save project hints only in .braidwall.json. Requires --project.')
+cli.command('link').description('Save project hints only in .braidwall.json. Requires --project. Does not bind or upload code.')
   .option('--file <relative.json>', 'snapshot path relative to the project root')
   .action(async ({ file }) => {
     const opts = options();
@@ -69,7 +69,7 @@ cli.command('link').description('Save project hints only in .braidwall.json. Req
     const repo = repository();
     const linked = await link(repo, await connect(repo, opts, { target: 'read' }), file);
     print({ ...linked, agentHint: `Braidwall ${linked.serverUrl} project ${linked.projectId}: load the braidwall skill. `
-      + 'Check code_status once after binding; follow the skill for missing-map setup and maintenance. Linking does not authorize uploads. '
+      + 'Check base code_status once after linking; follow the skill for missing-map setup and maintenance. Linking neither binds code nor authorizes uploads. '
       + 'Use code_explore before broad reads; verify precise changes with local LSP. Track substantive work, not read-only questions.' });
   });
 
@@ -139,8 +139,24 @@ projects.command('board').description('Read a project board.')
     finally { await client.logout?.(); }
   });
 
-const code = cli.command('code').description('Explore the project index. Reads never upload files.');
+const code = cli.command('code').description('Bind or explore the project index. Only sync --allow-upload uploads source.');
 for (const [name, op] of Object.entries(codeOperations())) register(code, name, op, { target: 'read' });
+code.command('bind').description('Bind an approved source to an unbound base. Requires explicit --project ID; never uploads files.')
+  .requiredOption('--provider <local|git|gitea>', 'explicit source type; never inferred from the checkout', once)
+  .option('--repository <name>', 'local only: display label, not a path (default: local)', once)
+  .option('--remote <https-url>', 'git/gitea only: approved HTTPS repository URL without credentials (required)', once)
+  .option('--branch <name>', 'git/gitea only: branch to index (default: main)', once)
+  .allowExcessArguments(false)
+  .addHelpText('after', `\nRequires an enrolled Actor with both allProjects and canCreateProjects, or --admin --url.
+Git sources trigger a server pull. Local uploads require separate review and code sync approval.
+Only an administrator can replace or remove an existing binding in the web interface.`)
+  .action(async fields => {
+    const opts = options();
+    if (!opts.project) throw new Error('Code binding requires an explicit --project ID.');
+    const client = await connect(repository(), opts, { target: 'write', admin: 'allowed' });
+    try { print(await bindCode.execute(client, fields)); }
+    finally { await client.logout?.(); }
+  });
 code.command('sync').description('Preview a local source upload; never runs from MCP.')
   .option('--workspace <name>', 'update a private overlay instead of the shared local base', once)
   .option('--dry-run', 'preview eligible files without uploading')
@@ -168,7 +184,7 @@ for (const name of ['export', 'preview', 'import'] as const) {
 }
 
 cli.command('mcp').description('Serve MCP over stdio, bound to one identity and explicit --project ID.')
-  .option('--workspace <name>', 'pin code queries to an already published private overlay', once)
+  .option('--workspace <name>', 'pin code queries to an existing private overlay; binding always targets the base', once)
   .action(async ({ workspace }) => {
     const opts = options();
     if (!opts.project || opts.idempotencyKey !== undefined) throw new Error('MCP requires --project ID. Set idempotencyKey per tool call.');

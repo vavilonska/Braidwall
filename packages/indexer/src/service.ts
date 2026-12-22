@@ -1,12 +1,13 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import {
-  codeExplore, codeScope, codeSync, id, mapInput, maxJsonBytes, type CodeStatus, type CodeSync,
+  codeBind, codeExplore, codeRebind, codeScope, codeSync, id, mapInput, maxJsonBytes, type CodeStatus, type CodeSync,
 } from '@braidwall/shared';
+import { BindingStore, describe, digest, fingerprint, sameSource, type Binding } from './bindings.ts';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
 import { GitMirror, verifyGitea } from './git.ts';
 import { GraphStore } from './store.ts';
@@ -15,12 +16,14 @@ import { Uploads } from './sync.ts';
 import { IndexError, type GraphView } from './model.ts';
 
 const envelope = z.strictObject({ actorId: id, repositoryId: id.optional(), source: z.boolean(), input: z.object({}).passthrough() });
-const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+const management = envelope.omit({ repositoryId: true }).extend({ source: z.literal(true) });
+const empty = z.strictObject({});
 
 // One active writer across the NAS. Queries only see the last immutable
 // publication; a failed refresh does not make a partial tree visible.
 class Writer {
   idle = Promise.resolve();
+  stopping = false;
   run<T>(job: () => Promise<T>): Promise<T> {
     const result = this.idle.then(job);
     this.idle = result.then(() => {}, () => {});
@@ -36,7 +39,8 @@ function scipArtifacts(dir: string | undefined, revision: string) {
   }
 }
 
-class Repository {
+class Repository implements Binding {
+  readonly input: Binding['input'];
   readonly config: RepositoryConfig;
   readonly uploads: Uploads;
   private readonly store: GraphStore;
@@ -51,23 +55,43 @@ class Repository {
   private scipFingerprint?: string;
   private queued = false;
   private syncing = false;
+  private writing = false;
+  private retired = false;
 
-  constructor(config: RepositoryConfig, root: string, writer: Writer, ttl: number) {
+  constructor({ config, input }: Binding, root: string, writer: Writer, ttl: number) {
+    this.input = input;
     this.config = config;
     this.writer = writer;
     const dir = join(root, digest(`${config.projectId}\0${config.repositoryId}`));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const binding = join(dir, 'binding');
-    const fingerprint = digest(JSON.stringify([config.provider, config.repository, config.git?.remote, config.git?.branch]));
-    if (!existsSync(binding)) writeFileSync(binding, fingerprint, { flag: 'wx', mode: 0o600 });
-    else if (readFileSync(binding, 'utf8') !== fingerprint) throw new Error('Use a new repositoryId for a different repository');
+    const identity = fingerprint(config);
+    if (!existsSync(binding)) writeFileSync(binding, identity, { flag: 'wx', mode: 0o600 });
+    else if (readFileSync(binding, 'utf8') !== identity) throw new Error('Use a new repositoryId for a different repository');
+    if (config.git) this.mirror = new GitMirror(join(dir, 'mirror'), config.git);
     this.store = new GraphStore(join(dir, 'graph'));
     this.uploads = new Uploads(this.store, ttl);
-    if (config.git) this.mirror = new GitMirror(join(dir, 'mirror'), config.git);
     this.head = this.store.current()?.revision;
   }
 
-  close() { this.store.close(); }
+  // A slow pull must not block an administrative correction. Queued jobs lose
+  // their lease immediately; only the active writer can still own this store.
+  close() {
+    this.retired = true;
+    if (!this.writing) this.store.close();
+  }
+
+  private write<T>(job: () => Promise<T>) {
+    return this.writer.run(async () => {
+      if (this.retired) throw new IndexError(409, 'Repository changed');
+      this.writing = true;
+      try { return await job(); }
+      finally {
+        this.writing = false;
+        if (this.retired) this.store.close();
+      }
+    });
+  }
 
   private async pull(mirror: GitMirror) {
     const previous = this.store.current();
@@ -86,6 +110,7 @@ class Repository {
     const previous = this.store.current();
     if (!mirror && !previous) return;
     const next = mirror ? await this.pull(mirror) : { revision: previous!.revision, changes: new Map<string, string>() };
+    if (this.retired) return;
     this.head = next.revision;
     const artifact = scipArtifacts(this.config.scipDirectory, next.revision);
     if (previous?.revision !== next.revision || (artifact && this.scipFingerprint !== artifact.fingerprint)) {
@@ -98,17 +123,17 @@ class Repository {
   refresh() {
     const mirror = this.mirror;
     if (!mirror && !this.config.scipDirectory) throw new IndexError(409, 'Publish this local repository with code sync');
-    if (this.queued) return;
+    if (this.queued || this.retired || this.writer.stopping) return;
     this.queued = true;
-    void this.writer.run(async () => {
+    void this.write(async () => {
       this.queued = false;
       this.syncing = true;
       try {
         await this.update(mirror);
         this.error = undefined;
-      } catch (error) {
-        this.error = error instanceof IndexError ? error.message : 'Index refresh failed. Check the repository and SCIP configuration.';
       } finally { this.syncing = false; }
+    }).catch(error => {
+      this.error = error instanceof IndexError ? error.message : 'Index refresh failed. Check the repository and SCIP configuration.';
     });
   }
 
@@ -162,7 +187,7 @@ class Repository {
         if (Boolean(this.mirror) !== (input.deleted !== undefined)) throw new IndexError(400, 'Invalid repository deletion policy');
         return this.uploads.plan(actor, input);
       case 'upload': return this.uploads.upload(actor, input);
-      case 'finish': return this.writer.run(async () => {
+      case 'finish': return this.write(async () => {
         const result = await this.uploads.finish(actor, input.ticket);
         if (!result.workspace) {
           this.head = result.revision;
@@ -212,8 +237,63 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
   const expected = Buffer.from(`Bearer ${key}`);
   const writer = new Writer();
   const projects = new Map<string, Repository>();
-  for (const repo of config.repositories) {
-    projects.set(repo.projectId, new Repository(repo, root, writer, config.workspaceTtlSeconds * 1000));
+  const bindings = new BindingStore(root, config);
+  const open = (binding: Binding) => new Repository(binding, root, writer, bindings.settings.workspaceTtlSeconds * 1000);
+  const dispose = () => {
+    for (const repo of projects.values()) repo.close();
+    bindings.close();
+  };
+  try {
+    bindings.restore(binding => projects.set(binding.config.projectId, open(binding)));
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  function repository(pid: string) {
+    const repo = projects.get(pid);
+    if (!repo) throw new IndexError(404, 'No code index configured for this project');
+    return repo;
+  }
+  function manage(pid: string, action: 'bind' | 'binding' | 'rebind', input: unknown) {
+    const current = projects.get(pid);
+    if (action === 'binding') {
+      empty.parse(input);
+      return describe(current);
+    }
+    let next: Binding | undefined;
+    if (action === 'bind') {
+      const source = codeBind.parse(input);
+      if (current) {
+        if (current.input && sameSource(current.input, source)) return describe(current);
+        throw new IndexError(409, 'Project already bound');
+      }
+      next = bindings.prepare(pid, source);
+    } else {
+      const { expectedRepositoryId, binding } = codeRebind.parse(input);
+      if (current?.config.repositoryId !== expectedRepositoryId) throw new IndexError(409, 'Repository changed');
+      if (binding) next = bindings.prepare(pid, binding);
+    }
+    const result = describe(next);
+    const replacement = next && open(next);
+    try { bindings.save(pid, next); }
+    catch (error) {
+      replacement?.close();
+      throw error;
+    }
+    if (replacement) projects.set(pid, replacement);
+    else projects.delete(pid);
+    current?.close();
+    if (replacement?.config.git) replacement.refresh();
+    return result;
+  }
+  const pull = () => {
+    for (const repo of projects.values()) if (repo.config.git || repo.config.scipDirectory) repo.refresh();
+  };
+  const schedule = () => setInterval(pull, bindings.settings.pollSeconds * 1000).unref();
+  let timer = schedule();
+  const gc = setInterval(() => { for (const repo of projects.values()) repo.uploads.expire(); }, 60_000).unref();
+  function running() {
+    if (writer.stopping) throw new IndexError(503, 'Indexer shutting down');
   }
   const app = new Hono();
   app.onError((error, c) => {
@@ -224,25 +304,51 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
   app.use('*', async (c, next) => {
     const token = Buffer.from(c.req.header('authorization') ?? '');
     if (token.length !== expected.length || !timingSafeEqual(token, expected)) return c.json({ error: 'Unauthorized' }, 401);
+    running();
     await next();
   });
-  app.post('/projects/:pid/:action', bodyLimit({ maxSize: maxJsonBytes + 1024 }), async c => {
-    const { pid, action } = c.req.param();
-    const repo = projects.get(pid);
-    if (!repo) return c.json({ error: 'No code index configured for this project' }, 404);
-    if (action === 'hook') return c.json(repo.hook(new Uint8Array(await c.req.arrayBuffer()), c.req.raw.headers));
-    return c.json(await repo.request(action, envelope.parse(await c.req.json())));
+  app.post('/settings', bodyLimit({ maxSize: 64 * 1024 }), async c => {
+    const { input } = management.parse(await c.req.json());
+    running();
+    const previous = bindings.settings;
+    if (!Object.keys(input).length) return c.json(previous);
+    const settings = bindings.update(input, projects.values());
+    if (previous.pollSeconds !== settings.pollSeconds) {
+      clearInterval(timer);
+      timer = schedule();
+    }
+    if (previous.workspaceTtlSeconds !== settings.workspaceTtlSeconds) {
+      for (const repo of projects.values()) repo.uploads.setTtl(settings.workspaceTtlSeconds * 1000);
+    }
+    return c.json(settings);
   });
-  const pull = () => {
-    for (const repo of projects.values()) if (repo.config.git || repo.config.scipDirectory) repo.refresh();
-  };
+  app.post('/projects/:pid/:action', bodyLimit({ maxSize: maxJsonBytes + 1024 }), async c => {
+    const { action } = c.req.param();
+    const pid = id.parse(c.req.param('pid'));
+    // Reading the request body yields to rebind, unbind and shutdown.
+    if (action === 'hook') {
+      const body = await c.req.arrayBuffer();
+      running();
+      return c.json(repository(pid).hook(new Uint8Array(body), c.req.raw.headers));
+    }
+    const payload = await c.req.json();
+    running();
+    if (action === 'bind' || action === 'binding' || action === 'rebind') {
+      return c.json(manage(pid, action, management.parse(payload).input));
+    }
+    const repo = repository(pid);
+    const result = await repo.request(action, envelope.parse(payload));
+    if (projects.get(pid) !== repo) throw new IndexError(409, 'Repository changed');
+    return c.json(result);
+  });
   pull();
-  const timer = setInterval(pull, config.pollSeconds * 1000).unref();
-  const gc = setInterval(() => { for (const repo of projects.values()) repo.uploads.expire(); }, 60_000).unref();
-  return { app, async close() {
+  let closing: Promise<void> | undefined;
+  async function shutdown() {
+    writer.stopping = true;
     clearInterval(timer);
     clearInterval(gc);
     await writer.idle;
-    for (const repo of projects.values()) repo.close();
-  } };
+    dispose();
+  }
+  return { app, whenIdle: () => writer.idle, close: () => closing ??= shutdown() };
 }

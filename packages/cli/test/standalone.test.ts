@@ -67,6 +67,7 @@ test('standalone consumers outside the workspace', async t => {
     await app.mcp<ToolResponse>([...b, ...scope], async rpc => {
       const names = (await rpc('tools/list', {})).tools.map(tool => tool.name);
       assert.ok(names.includes('board') && names.includes('node_create') && names.includes('now_finish'));
+      assert.ok(!names.includes('code_bind'));
       const blocked = await rpc('tools/call', { name: 'board', arguments: { projectId: 'another' } });
       assert.equal(blocked.isError, true);
       const result = await rpc('tools/call', { name: 'node_create', arguments: {
@@ -102,6 +103,8 @@ test('standalone consumers outside the workspace', async t => {
       '--display-name', '自动发布'], { env: { ...env, BRAIDWALL_ACTOR: 'first' } });
     assert.notEqual(keyed.submittedBy, alice.actor.id);
     assert.match(keyed.submittedBy, /^key:/);
+    assert.doesNotMatch(await app.reject([...scope, 'code', 'bind', '--provider', 'local'],
+      { env: { ...env, BRAIDWALL_ACTOR: 'first' } }), /HTTP 404/);
   });
 
   await t.test('optimistic run updates, explicit promotion and idempotency', async () => {
@@ -355,7 +358,8 @@ test('v1 credentials follow live grants, independent creation rights and tighten
 
   await app.mcp<ToolResponse>([...profile, '--project', unlimited.id], async rpc => {
     const tools = (await rpc('tools/list', {})).tools.map(tool => tool.name);
-    assert.ok(tools.every(tool => /^(whoami|board|code_explore|code_status|lane_.+|node_.+|now_.+)$/.test(tool)));
+    assert.ok(tools.includes('code_bind'));
+    assert.ok(tools.every(tool => /^(whoami|board|code_explore|code_status|code_bind|lane_.+|node_.+|now_.+)$/.test(tool)));
     const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: args });
     const own = await call('whoami');
     assert.deepEqual(JSON.parse(own.content[0].text), { role: 'actor', actor, projectId: unlimited.id });
@@ -367,6 +371,8 @@ test('v1 credentials follow live grants, independent creation rights and tighten
     assert.equal((await call('project_create', {})).isError, true);
     assert.equal(JSON.parse((await call('lane_create', fields)).content[0].text).submittedBy, actor.id);
     await patch({ allProjects: false, projects: [] });
+    assert.ok(!(await rpc('tools/list', {})).tools.some(tool => tool.name === 'code_bind'));
+    assert.ok((await call('code_bind', { provider: 'local' })).isError);
     for (const tool of ['whoami', 'board', 'lane_create']) {
       assert.equal((await call(tool, tool === 'lane_create' ? fields : {})).isError, true);
     }

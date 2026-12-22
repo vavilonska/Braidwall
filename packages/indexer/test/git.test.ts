@@ -8,9 +8,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import test from 'node:test';
-import { maxCodeFileBytes } from '@braidwall/shared';
+import { maxCodeFileBytes, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeStatus } from '@braidwall/shared';
+import { loadConfig } from '../src/config.ts';
 import { GitMirror, validateGitSource, verifyGitea } from '../src/git.ts';
 import { IndexError, type GitSource } from '../src/model.ts';
+import { startIndexer } from './binding-client.ts';
 
 const branch = 'release/next';
 const repository = 'team/project';
@@ -175,6 +177,73 @@ basicConstraints = critical,CA:TRUE
     !error.message.includes(token) && !error.message.includes(authorization) && !error.message.includes(root));
   assert.equal(followed, false);
   redirect = false;
+
+  await t.test('managed Gitea uses the exact TLS mapping, indexes on bind, polls and reopens without persisting credentials', async t => {
+    const index = join(root, 'index');
+    const config = join(root, 'repositories.json');
+    const origin = new URL(source.remote).origin;
+    const mapping = { projectId: 'demo', remote: source.remote, username: 'reader', tokenFile: 'token', caFile: 'ca.pem' };
+    for (const entries of [[mapping, mapping], [{ ...mapping, remote: 'ssh://forge/team/repo' }], [{ ...mapping, tokenFile: undefined }]]) {
+      writeFileSync(config, JSON.stringify({ repositories: [], bindingCredentials: entries }));
+      assert.throws(() => loadConfig(config));
+    }
+    writeFileSync(config, JSON.stringify({ repositories: [], bindingCredentials: [
+      mapping, { ...mapping, projectId: 'other', remote: `${origin}/different/project.git` },
+    ] }));
+    const current = push({ 'src/app.ts': 'export function fromTlsFixture() { return 1; }' });
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let site = startIndexer(loadConfig(config), index);
+    t.after(() => site.close());
+    async function settled(projectId = 'demo') {
+      await site.whenIdle();
+      return site.post<CodeStatus>('status', {}, { projectId });
+    }
+    const input = { provider: 'gitea', remote: source.remote, branch };
+    await site.post('bind', input, { expected: 422 });
+    const { version, workspaceTtlSeconds } = await site.post<CodeIndexSettings>('settings');
+    const settings = { expectedVersion: version, gitOrigins: [origin], pollSeconds: 30, workspaceTtlSeconds };
+    const updated = await site.post<CodeIndexSettings>('settings', settings);
+    const { binding } = await site.post<CodeBindingResult>('bind', input);
+    assert.ok(binding);
+    const { repositoryId } = binding;
+    assert.deepEqual(binding, { ...input, repositoryId, repository, managed: true });
+    const state = await settled();
+    assert.equal(state.state, 'ready');
+    assert.equal(state.revision, current);
+    assert.equal(state.webUrl, source.remote.slice(0, -4));
+    const answer = await site.post<CodeAnswer>('explore', { query: 'fromTlsFixture' }, { repositoryId });
+    assert.equal(answer.outcome, 'hit');
+    assert.ok(answer.text.includes('src/app.ts'));
+    // Matching just the project or just the remote would disclose this private tree.
+    await site.post('bind', input, { projectId: 'other' });
+    const denied = await settled('other');
+    assert.equal(denied.state, 'error');
+    assert.equal(denied.files, 0);
+    const failure = JSON.stringify(denied);
+    assert.ok(!failure.includes(token) && !failure.includes(root));
+    await site.post('rebind', { expectedRepositoryId: denied.repositoryId, binding: { provider: 'local' } }, { projectId: 'other' });
+    assert.equal((await settled('other')).state, 'empty');
+    const remove = { ...settings, expectedVersion: updated.version, gitOrigins: [] };
+    await site.post('settings', remove, { expected: 409 });
+    const next = push({ 'src/app.ts': 'export const arrivedViaPoll = true;' }, current);
+    t.mock.timers.tick(30_000);
+    assert.equal((await settled()).revision, next);
+    await site.close();
+    const stored = readFileSync(join(index, 'bindings.sqlite'));
+    for (const privateValue of [token, 'reader', 'ca.pem', 'tokenFile', 'caFile']) assert.ok(!stored.includes(privateValue));
+    const latest = push({ 'src/app.ts': 'export const pulledOnRestart = true;' }, next);
+    site = startIndexer(loadConfig(config), index);
+    assert.deepEqual(await site.post('binding'), { binding });
+    assert.equal((await settled()).revision, latest);
+    // Retiring a busy mirror must not leave work targeting the new repository.
+    await site.post('sync', { action: 'refresh' }, { repositoryId });
+    assert.equal((await site.post<CodeStatus>('status')).state, 'syncing');
+    await site.post('rebind', { expectedRepositoryId: repositoryId, binding: { provider: 'local' } });
+    await site.post('settings', remove);
+    await site.close();
+    site = startIndexer(loadConfig(config), index);
+    assert.equal((await site.post<CodeStatus>('status')).state, 'empty');
+  });
   git(['-C', author, 'push', '--quiet', upstream, `:${ref}`]);
   await assert.rejects(mirror.fetch(forced), { status: 503 });
 });

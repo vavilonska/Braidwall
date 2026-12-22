@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actorColor, artifactUrl, color, duration, icon, isStale, localDate, nowSchema, profileName, status } from '../src/index.ts';
+import { actorColor, artifactUrl, codeBind, color, duration, icon, isStale, localDate, nowSchema, profileName, status } from '../src/index.ts';
 import { randomUUID } from 'node:crypto';
 
 test('only web links become anchors; untrusted styles, icon names and reserved profiles fail closed', () => {
@@ -14,6 +14,22 @@ test('only web links become anchors; untrusted styles, icon names and reserved p
   for (const key of ['A', 'B', '维护组']) assert.ok(color.safeParse(actorColor(key)).success);
   for (const value of ['CON', 'Prn', 'COM1', 'aux', 'LPT9', 'NUL', '..', 'a/b', 'A\\B', 'q:', 'key.']) assert.ok(!profileName.safeParse(value).success);
   assert.equal(status.parse('forward'), 'running');
+});
+
+test('binding accepts named branches but never caller paths, embedded credentials or cross-provider fields', () => {
+  const remote = { provider: 'git', remote: 'https://github.com/studio/notes.git', branch: 'feature/ui' };
+  assert.deepEqual(codeBind.parse(remote), remote);
+  assert.equal(codeBind.parse({ provider: 'local', repository: '设计项目' }).repository, '设计项目');
+  for (const branch of ['/etc/project', '../other', 'HEAD', 'feat/.hidden', '\\\\server\\folder', 'https://user:pass@host/x']) {
+    assert.equal(codeBind.safeParse({ ...remote, branch }).success, false);
+  }
+  for (const value of [
+    { provider: 'local', repository: '../root' }, { provider: 'local', remote: remote.remote },
+    { ...remote, repository: 'arbitrary' }, { ...remote, tokenFile: 'token' }, { ...remote, projectId: 'other' },
+    { ...remote, remote: 'https://user@example.org/studio/notes.git' },
+    { ...remote, remote: 'https://git.example/studio/notes.git?token=abc' },
+    { ...remote, remote: 'https://git.example/studio/bw_act_example' },
+  ]) assert.equal(codeBind.safeParse(value).success, false);
 });
 
 test('elapsed and stale transitions use server instants; date changes at local midnight', () => {

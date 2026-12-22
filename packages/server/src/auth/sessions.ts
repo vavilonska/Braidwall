@@ -79,13 +79,16 @@ function issue(c: Context<Env>, services: Services, role: SessionRole, authorize
 
 export async function login(c: Context<Env>, services: Services, role: PasswordRole, password: string) {
   const { db } = services;
-  const record = db.prepare('SELECT salt,hash FROM passwords WHERE role=?').get(role);
+  const record = db.prepare(`SELECT p.salt,p.hash,a.version FROM passwords p JOIN site_access a ON a.id=1
+    WHERE p.role=? AND (p.role='admin' OR a.viewer_enabled=1)`).get(role);
   const salt = record ? String(record.salt) : randomSecret();
   const hash = await derive(password, salt);
   if (!record || !matches(hash, record.hash as Uint8Array)) fail(401, 'Authentication failed');
   return issue(c, services, role, () => {
-    // A concurrent password reset during scrypt must not mint a stale session.
-    if (!db.prepare('SELECT 1 FROM passwords WHERE role=? AND salt=?').get(role, salt)) fail(401, 'Authentication failed');
+    // A reset or a disable/re-enable during scrypt must not mint a stale session.
+    if (!db.prepare(`SELECT 1 FROM passwords p JOIN site_access a ON a.id=1
+      WHERE p.role=? AND p.salt=? AND (p.role='admin' OR (a.viewer_enabled=1 AND a.version=?))`)
+      .get(role, salt, record.version)) fail(401, 'Authentication failed');
     return null;
   });
 }
@@ -106,7 +109,7 @@ export async function changePassword(c: Context<Env>, services: Services, role: 
   const { db, hub } = services;
   const salt = randomSecret();
   const hash = await derive(password, salt);
-  const revoked = transaction(db, () => {
+  transaction(db, () => {
     // Revalidate the authorizing admin after yielding to the worker pool.
     const current = c.get('principal').sessionId!;
     if (!db.prepare("SELECT 1 FROM sessions WHERE id=? AND role='admin' AND expires_at>?").get(current, Date.now())) {
@@ -114,8 +117,11 @@ export async function changePassword(c: Context<Env>, services: Services, role: 
     }
     db.prepare(`INSERT INTO passwords(role,salt,hash) VALUES (?,?,?)
       ON CONFLICT(role) DO UPDATE SET salt=excluded.salt, hash=excluded.hash`).run(role, salt, hash);
-    return db.prepare('DELETE FROM sessions WHERE role=? RETURNING id').all(role).map(row => String(row.id));
+    // A first password enables legacy installations, never a disabled managed login.
+    if (role === 'viewer') db.exec(`UPDATE site_access SET
+      viewer_enabled=CASE WHEN managed THEN viewer_enabled ELSE 1 END, version=version+1 WHERE id=1`);
+    db.prepare('DELETE FROM sessions WHERE role=?').run(role);
   });
-  hub.revoke(revoked);
+  hub.revokeRole(role);
   if (role === 'admin') setCookie(c, services, '', 0);
 }

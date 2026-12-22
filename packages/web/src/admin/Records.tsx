@@ -7,6 +7,8 @@ import { CoverField, ProjectArt, saveCover } from '../theme/ProjectArt.tsx';
 import { api } from '../api.ts';
 import { Collection, Confirm, text, useAdmin } from './common.tsx';
 import { content, ContentFields, Icons, Note, Palette, Slug, StatusField } from './Fields.tsx';
+import { CodeRefs } from './CodeRefs.tsx';
+import { codeFields } from './codeLinks.ts';
 
 function IdentityFields({ record }: { record?: Project }) {
   return <>
@@ -42,10 +44,11 @@ export function Projects({ projects, current, initial, startNew }: {
         run(async () => {
           const result = unchanged ? p : await api<Project>(path, p ? 'PATCH' : 'POST', {
             expectedVersion: p?.version, slug, name, description, statusLabels: labels,
+            ...(!p && data.has('archived') && { archived: true }),
           });
           saveCover(result.id, text(data, 'cover'));
           back();
-          if (!unchanged) refresh(p ? undefined : result.id);
+          if (!unchanged) refresh(p || result.archived ? undefined : result.id);
         }, unchanged ? '已应用本机题图设置' : p ? '项目已保存' : '项目已创建');
       }
       return <form className="adm-stack" onSubmit={save}>
@@ -59,7 +62,8 @@ export function Projects({ projects, current, initial, startNew }: {
             </label>)}
           </div>
         </fieldset>
-        {p && <p className="adm-info">项目 ID：<code>{p.id}</code></p>}
+        {p ? <p className="adm-info">项目 ID：<code>{p.id}</code></p>
+          : <label className="adm-check"><input type="checkbox" name="archived"/>创建为已归档项目，恢复前不在看板显示</label>}
         <div className="adm-actions">
           {p && <Confirm label={p.archived ? '恢复项目' : '归档项目'} title={p.name} danger={!p.archived}
             onConfirm={() => run(async () => {
@@ -77,7 +81,10 @@ export function Projects({ projects, current, initial, startNew }: {
 
 function Author({ board, entry }: { board: Board; entry: Lane | WallNode | NowItem }) {
   const actor = board.actors.find(a => a.id === entry.submittedBy);
-  return <p className="adm-info">提交者：{actor?.name ?? entry.submittedBy} · v{entry.version}。{('actors' in entry) && '调整贡献署名不改变原提交者。'}</p>;
+  return <p className="adm-info">
+    {'runId' in entry ? '运行' : 'title' in entry ? '节点' : '泳道'} ID：<code>{'runId' in entry ? entry.runId : entry.id}</code><br/>
+    提交者：{actor?.name ?? entry.submittedBy} · v{entry.version}。{'actors' in entry && '调整贡献署名不改变原提交者。'}
+  </p>;
 }
 
 function LaneEditor({ board, lane, back }: { board: Board; lane?: Lane; back: () => void }) {
@@ -139,7 +146,7 @@ function LaneEditor({ board, lane, back }: { board: Board; lane?: Lane; back: ()
 export function Lanes({ board, initial, startNew }: { board: Board; initial?: Lane; startNew?: boolean }) {
   return <Collection rows={board.lanes} id={l => l.id} name={l => l.name} color={l => l.color} create="新建泳道"
     noun="泳道" initial={initial} startNew={startNew}
-    search={l => `${l.name} ${l.slug}`} version={l => l.version}
+    search={l => `${l.name} ${l.slug} ${l.id}`} version={l => l.version}
     info={l => <>{l.slug} · <StatusBadge project={board.project} status={l.status}/></>}
     editor={(lane, back) => <LaneEditor lane={lane} board={board} back={back}/>}/>;
 }
@@ -148,7 +155,7 @@ export function Nodes({ board, initial, startNew }: { board: Board; initial?: Wa
   const { run, refresh } = useAdmin();
   const path = `/projects/${board.project.id}/nodes`;
   return <Collection rows={board.nodes} noun="节点" startNew={startNew} id={n => n.id} name={n => n.title} initial={initial} create="补录节点"
-    search={n => `${n.title} ${n.slug} ${n.date}`} version={n => n.version}
+    search={n => `${n.title} ${n.slug} ${n.date} ${n.id}`} version={n => n.version}
     info={n => <>{n.slug} · {n.date} · <StatusBadge project={board.project} status={n.status}/></>}
     editor={(node, back) => {
       if (!board.lanes.length) return <p className="adm-empty">请先新建泳道，再补录节点。</p>;
@@ -158,13 +165,14 @@ export function Nodes({ board, initial, startNew }: { board: Board; initial?: Wa
         const data = new FormData(e.currentTarget);
         run(async () => {
           await api(node ? `${path}/${node.id}` : path, node ? 'PATCH' : 'POST', {
-            expectedVersion: node?.version, ...content(data, 'node'),
+            expectedVersion: node?.version, ...content(data, 'node'), ...codeFields(data),
           });
           back(); refresh();
         }, '节点已保存');
       }}>
         {node && <Author board={board} entry={node}/>}
         <ContentFields board={board} node={node} mode="node"/>
+        <CodeRefs projectId={board.project.id} nodeId={node?.id}/>
         <div className="adm-actions">
           {node && <Confirm title={node.title} label={children.length ? '解绑并删除节点' : '删除节点'} onConfirm={() => run(async () => {
             await api(`${path}/${node.id}`, 'DELETE', { expectedVersion: node.version, unlinkChildren: !!children.length });
@@ -199,7 +207,7 @@ function RunEditor({ board, item, back }: RunEditorProps) {
   return <div className="adm-stack">
     {item && <>
       <Author board={board} entry={item}/>
-      <p className="adm-info">开始：{new Date(item.startedAt).toLocaleString()}<br/>最近心跳：{new Date(item.lastHeartbeatAt).toLocaleString()}<br/>运行 ID：<code>{item.runId}</code></p>
+      <p className="adm-info">开始：{new Date(item.startedAt).toLocaleString()}<br/>最近心跳：{new Date(item.lastHeartbeatAt).toLocaleString()}</p>
       <div className="adm-toolbar adm-kind" role="group" aria-label="运行操作">
         <button type="button" aria-pressed={!promote} onClick={() => setPromote(false)}>编辑 NOW</button>
         <button type="button" aria-pressed={promote} onClick={() => setPromote(true)}>结束并沉淀为节点</button>
@@ -207,7 +215,8 @@ function RunEditor({ board, item, back }: RunEditorProps) {
     </>}
     {promote ? <form className="adm-stack" onSubmit={e => {
       e.preventDefault();
-      change('finish', { promote: { ...content(new FormData(e.currentTarget), 'promote'), expectedVersion: target?.version } });
+      const data = new FormData(e.currentTarget);
+      change('finish', { promote: { ...content(data, 'promote'), expectedVersion: target?.version }, ...codeFields(data) });
     }}>
       <label>目标节点<select value={target?.id ?? ''} onChange={e => setTarget(board.nodes.find(n => n.id === e.target.value))}>
         <option value="">创建新节点</option>
@@ -216,15 +225,24 @@ function RunEditor({ board, item, back }: RunEditorProps) {
       <p className="adm-info">{target ? `基于节点 v${target.version} 编辑。` : '使用 NOW 中已保存的内容。'}将按本次运行的实际耗时写入节点。若保存失败，运行不会结束。</p>
       {board.lanes.length ? <>
         <ContentFields key={target?.id ?? 'new'} board={board} node={target} item={item} mode="promote"/>
+        <CodeRefs projectId={board.project.id} runId={item?.runId} nodeId={target?.id} promote/>
         <button className="primary" type="submit">{target ? '结束并更新节点' : '结束并创建节点'}</button>
       </> : <p role="alert">请先新建泳道，再沉淀为节点。</p>}
     </form> : <>
       <form className="adm-stack" onSubmit={e => {
         e.preventDefault();
-        change('save', content(new FormData(e.currentTarget), 'now'));
+        const data = new FormData(e.currentTarget);
+        change('save', { ...content(data, 'now'), ...codeFields(data) });
       }}>
         <ContentFields board={board} item={item} mode="now"/>
-        <button className="primary" type="submit">{item ? '保存 NOW' : '开始运行'}</button>
+        <CodeRefs projectId={board.project.id} runId={item?.runId}/>
+        <div className="adm-actions">
+          {item && <button type="button" onClick={e => {
+            const summary = e.currentTarget.form!.elements.namedItem('summary') as HTMLTextAreaElement;
+            change('heartbeat', { summary: summary.value });
+          }}>仅保存摘要并发送心跳</button>}
+          <button className="primary" type="submit">{item ? '保存 NOW' : '开始运行'}</button>
+        </div>
       </form>
       {item && <fieldset className="adm-stack">
         <legend>运行操作 · 不保存上方修改</legend>

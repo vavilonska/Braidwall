@@ -180,6 +180,9 @@ test('HTTP Agent Kit: both release digests, standalone approval, old profile reu
     const names = (await rpc('tools/list', {})).tools.map(tool => tool.name);
     assert.ok(names.every(name => /^(whoami|board|code_explore|code_status|lane_.+|node_.+|now_.+)$/.test(name)));
     const call = (name: string, fields = {}) => rpc('tools/call', { name, arguments: fields });
+    const denied = await call('code_bind', { provider: 'local' });
+    assert.ok(denied.isError);
+    assert.doesNotMatch(denied.content[0].text, /HTTP 404/);
     for (const name of ['request', 'enroll', 'approve', 'claim', 'project_create']) {
       assert.equal((await call(name)).isError, true);
     }

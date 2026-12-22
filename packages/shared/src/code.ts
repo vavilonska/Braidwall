@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { id } from './schema.ts';
+import { id, type Identity } from './schema.ts';
 
-// All code operations are scoped by the authenticated project. Neither a clone
-// URL, a host path nor an identity is ever supplied by a query.
+// Code requests always use the authenticated project. Only an explicit binding
+// operation accepts a remote; credentials and host paths never come from clients.
 export const revisionId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const workspaceId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 export const symbolId = z.string().min(1).max(256);
@@ -18,6 +18,51 @@ export function isCodeFile(path: string): boolean {
   return sourceExtension.test(path) && !ignored.test(path) && !/\.(?:min|bundle|generated)\.[^.]+$/i.test(path)
     && codePath.safeParse(path).success;
 }
+
+export function canBindCode(identity: Identity): boolean {
+  return identity.role === 'admin' || (identity.role === 'actor' && identity.actor?.origin === 'actor'
+    && !identity.actor.revoked && identity.allProjects === true && identity.canCreateProjects === true);
+}
+
+export function isGitBranch(branch: string): boolean {
+  return !!branch && branch !== '@' && branch !== 'HEAD' && !branch.startsWith('-') && !branch.endsWith('.')
+    && !/[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{/.test(branch)
+    && branch.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+const credential = /bw_(?:act|join|key|tv|poll|claim)_|(?:gh[pousr]_|github_pat_|glpat-)[a-z0-9_-]{12,}/i;
+const provider = z.enum(['local', 'git', 'gitea']);
+const gitOrigin = z.string().max(260).regex(/^https:\/\/[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[1-9]\d{0,4})?$/)
+  .refine(value => URL.parse(value)?.origin === value);
+const remote = z.string().trim().max(512)
+  .regex(/^https:\/\/[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[1-9]\d{0,4})?\/(?:[\p{L}\p{M}\p{N}._-]+\/)+[\p{L}\p{M}\p{N}._-]+$/u)
+  .refine(value => URL.canParse(value) && !credential.test(value) && !value.split('/').some(part => part === '.' || part === '..'));
+const branch = z.string().min(1).max(255).refine(value => isGitBranch(value) && !credential.test(value));
+const repository = z.string().trim().min(1).max(180);
+
+// Keep a flat object so CLI options and MCP input use the same strict schema.
+export const codeBind = z.strictObject({
+  provider, remote: remote.optional(), branch: branch.optional(),
+  repository: repository.regex(/^[\p{L}\p{N}][\p{L}\p{M}\p{N}._ -]*$/u).refine(value => !credential.test(value)).optional(),
+}).refine(input => input.provider === 'local'
+  ? input.remote === undefined && input.branch === undefined
+  : input.remote !== undefined && input.repository === undefined);
+export type CodeBind = z.infer<typeof codeBind>;
+export const codeRebind = z.strictObject({ expectedRepositoryId: id, binding: codeBind.nullable() });
+export const codeBindingResult = z.strictObject({
+  binding: z.strictObject({ repositoryId: id, provider, repository, branch: z.string(), managed: z.boolean(),
+    remote: remote.optional() }).nullable(),
+});
+export type CodeBindingResult = z.infer<typeof codeBindingResult>;
+export type CodeBindingInfo = NonNullable<CodeBindingResult['binding']>;
+
+export const codeIndexSettings = z.strictObject({
+  version: z.int().positive(), pollSeconds: z.int().min(30).max(86400),
+  workspaceTtlSeconds: z.int().min(60).max(604800),
+  gitOrigins: z.array(gitOrigin).max(64).refine(values => new Set(values).size === values.length),
+});
+export const codeSettingsUpdate = codeIndexSettings.omit({ version: true }).extend({ expectedVersion: z.int().positive() });
+export type CodeIndexSettings = z.infer<typeof codeIndexSettings>;
 
 export type CodePermission = z.infer<typeof codePermission>;
 export const codeRef = z.strictObject({ path: codePath, revision: revisionId, symbol: symbolId.optional() });

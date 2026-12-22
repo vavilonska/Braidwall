@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import {
-  codeExplore, codePermission, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes,
-  workspaceId, type CodeSync,
+  canBindCode, codeBind, codeBindingResult, codeExplore, codeIndexSettings, codePermission, codeRebind,
+  codeSettingsUpdate, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes, workspaceId, type CodeSync,
 } from '@braidwall/shared';
 import { currentPrincipal } from './auth/middleware.ts';
 import { minuteBuckets, sourceIp } from './auth/rate-limit.ts';
@@ -11,7 +11,8 @@ import { codeActor, codeLinks } from './domain/code.ts';
 import { accessible, consistentRead } from './domain/store.ts';
 
 const root = '/projects/:pid/code';
-type Operation = 'status' | 'map' | 'explore' | 'sync' | 'hook';
+type Management = 'bind' | 'binding' | 'rebind' | 'settings';
+type Operation = 'status' | 'map' | 'explore' | 'sync' | 'hook' | Management;
 const failures: Record<number, string> = {
   400: 'Invalid code request', 401: 'Authentication failed', 403: 'Code access denied', 404: 'Code resource not found',
   409: 'Code state changed; refresh status', 413: 'Code size limit exceeded', 422: 'Code request rejected', 429: 'Too many requests',
@@ -25,7 +26,8 @@ async function post(services: Services, pid: string, operation: Operation, body:
   if (!indexerUrl || !indexerKey) fail(404, 'Code resource not found');
   let response: Response;
   try {
-    response = await fetch(`${indexerUrl}/projects/${encodeURIComponent(pid)}/${operation}`, {
+    const path = operation === 'settings' ? '/settings' : `/projects/${encodeURIComponent(pid)}/${operation}`;
+    response = await fetch(indexerUrl + path, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout), body,
       headers: { ...headers, 'Content-Type': 'application/json', Authorization: `Bearer ${indexerKey}` },
     });
@@ -79,13 +81,14 @@ export function registerCodeIngress(app: Hono<Env>, services: Services) {
     if (typeof queued !== 'boolean') fail(503, 'Invalid indexer response');
     return c.json({ queued });
   });
-  app.use(`${root}/:operation`, async (c, next) => {
-    if (!config.indexerUrl) fail(404, 'Code resource not found');
-    sources(c, sourceIp(c, config.trustProxy), 600);
-    const op = c.req.param('operation');
-    c.set('bodyLimit', op === 'sync' ? maxJsonBytes - 1 : 64 * 1024);
-    await next();
-  });
+  for (const path of [`${root}/:operation`, '/admin/code/settings']) {
+    app.use(path, async (c, next) => {
+      if (!config.indexerUrl) fail(404, 'Code resource not found');
+      sources(c, sourceIp(c, config.trustProxy), 600);
+      c.set('bodyLimit', c.req.param('operation') === 'sync' ? maxJsonBytes - 1 : 64 * 1024);
+      await next();
+    });
+  }
 }
 
 function subject(c: Context<Env>, services: Services, pid: string) {
@@ -104,6 +107,8 @@ export async function resolveRepository(c: Context<Env>, services: Services, pid
   const report = await post(services, pid, 'status', JSON.stringify({ actorId, source: true, input: { workspace } }));
   const repositoryId = id.safeParse(report.repositoryId);
   if (!repositoryId.success) fail(503, 'Invalid indexer response');
+  const expected = c.req.query('repositoryId');
+  if (expected !== undefined && id.parse(expected) !== repositoryId.data) fail(409, 'Code repository changed');
   return { actorId, repositoryId: repositoryId.data, report };
 }
 
@@ -124,8 +129,35 @@ function checkSync(input: CodeSync, repositoryId: string) {
   }
 }
 
+// Binding cannot require an existing repository. Only the initial bind is
+// delegated to fully authorized actors; changing a source is an admin action.
+async function manage(c: Context<Env>, services: Services, operation: Management) {
+  const pid = operation === 'settings' ? '' : id.parse(c.req.param('pid'));
+  const authorize = () => consistentRead(services.db, () => {
+    const p = currentPrincipal(c, services);
+    if (operation === 'bind' ? !canBindCode(p) : p.role !== 'admin') fail(403, 'Repository management denied');
+    if (pid) accessible(services, p, pid);
+    return codeActor(p);
+  });
+  const actorId = authorize();
+  services.limit(c, 'code', actorId);
+  const body = c.get('body');
+  const input = operation === 'bind' ? codeBind.parse(body)
+    : operation === 'rebind' ? codeRebind.parse(body)
+    : operation === 'settings' && c.req.method === 'PATCH' ? codeSettingsUpdate.parse(body) : {};
+  const data = await post(services, pid, operation, JSON.stringify({ actorId, source: true, input }));
+  authorize();
+  const result = (operation === 'settings' ? codeIndexSettings : codeBindingResult).safeParse(data);
+  if (!result.success) fail(503, 'Invalid indexer response');
+  return c.json(result.data);
+}
+
 export function registerCode(app: Hono<Env>, services: Services) {
   const { db } = services;
+  app.post(`${root}/bind`, c => manage(c, services, 'bind'));
+  app.get(`${root}/binding`, c => manage(c, services, 'binding'));
+  app.patch(`${root}/binding`, c => manage(c, services, 'rebind'));
+  app.on(['GET', 'PATCH'], '/admin/code/settings', c => manage(c, services, 'settings'));
   for (const operation of ['status', 'links'] as const) {
     app.get(`${root}/${operation}`, async c => {
       const pid = id.parse(c.req.param('pid'));

@@ -9,7 +9,7 @@ import { changePassword, consume, login, logout, pair, publicIdentity } from './
 import { bindProjects, grantFields, grantRecord, initialize, managedActor, profileChange, profiles } from './auth/store.ts';
 import { activeProjects, identityFields, issueActor, projectIds } from './auth/enrollment.ts';
 import { registerRequestAdmin } from './auth/requests.ts';
-import { nextVersion } from './domain/store.ts';
+import { consistentRead, nextVersion } from './domain/store.ts';
 import { registerStream } from './sse.ts';
 
 export { materializeAlias } from './auth/store.ts';
@@ -23,10 +23,10 @@ const enroll = z.strictObject({
 });
 const permissions = { allProjects: z.boolean().optional(), canCreateProjects: z.boolean().optional() };
 const profile = z.strictObject({
-  name: name.optional(), color: color.optional(), revoked: z.literal(true).optional(),
+  name: name.optional(), color: color.optional(), icon: actorSchema.shape.icon.optional(), revoked: z.literal(true).optional(),
   expectedVersion: version, projects: projectIds.optional(), ...permissions,
 }).refine(p => (p.projects === undefined) === (p.allProjects === undefined) && !(p.allProjects && p.projects?.length))
-  .refine(p => p.name !== undefined || p.color !== undefined || p.revoked || p.projects || p.canCreateProjects !== undefined);
+  .refine(p => p.name !== undefined || p.color !== undefined || p.icon !== undefined || p.revoked || p.projects || p.canCreateProjects !== undefined);
 const day = 86_400;
 const grant = z.strictObject({
   kind: z.enum(['join', 'tv', 'write_key']),
@@ -36,6 +36,50 @@ const grant = z.strictObject({
 }).refine(g => g.kind === 'join' || (g.allProjects === undefined && g.canCreateProjects === undefined))
   .refine(g => g.allProjects ? !g.projects.length : g.projects.length > 0)
   .refine(g => !(g.allProjects || g.canCreateProjects) || g.maxUses === undefined || g.maxUses === 1);
+
+const accessUpdate = z.strictObject({
+  expectedVersion: version, mode: z.enum(['protected', 'open']), viewerEnabled: z.boolean(),
+  confirmPublic: z.literal(true).optional(),
+}).refine(p => (p.mode === 'open') === Boolean(p.confirmPublic));
+
+function registerSiteAccess(app: Hono<Env>, services: Services) {
+  const { db, hub } = services;
+  const path = '/admin/site-access';
+  const read = () => {
+    const row = db.prepare(`SELECT mode,viewer_enabled,managed,version,
+      EXISTS(SELECT 1 FROM passwords WHERE role='viewer') AS configured FROM site_access WHERE id=1`).get()!;
+    return {
+      mode: row.mode as 'protected' | 'open', viewerEnabled: Boolean(row.viewer_enabled),
+      viewerConfigured: Boolean(row.configured), managed: Boolean(row.managed), version: Number(row.version),
+    };
+  };
+  app.get(path, adminOnly, c => c.json(consistentRead(db, () => {
+    currentPrincipal(c, services);
+    return read();
+  })));
+  app.patch(path, adminOnly, c => {
+    const { mode, viewerEnabled, expectedVersion } = accessUpdate.parse(c.get('body'));
+    const result = transaction(db, () => {
+      currentPrincipal(c, services);
+      const current = read();
+      if (current.version !== expectedVersion) fail(409, 'Site access changed');
+      if (viewerEnabled && !current.viewerConfigured) fail(400, 'Set a viewer password first');
+      if (current.managed && current.mode === mode && current.viewerEnabled === viewerEnabled) {
+        return { policy: current };
+      }
+      const version = nextVersion(expectedVersion);
+      db.prepare('UPDATE site_access SET mode=?,viewer_enabled=?,managed=1,version=? WHERE id=1')
+        .run(mode, Number(viewerEnabled), version);
+      const disableViewer = current.viewerEnabled && !viewerEnabled;
+      if (disableViewer) db.exec("DELETE FROM sessions WHERE role='viewer'");
+      return { policy: { ...current, mode, viewerEnabled, managed: true, version },
+        disableViewer, closePublic: current.mode === 'open' && mode === 'protected' };
+    });
+    if (result.disableViewer) hub.revokeRole('viewer');
+    if (result.closePublic) hub.revokeRole('open');
+    return c.json(result.policy);
+  });
+}
 
 function checkProjects({ db }: Services, ids: string[], existing: string[] = []) {
   if (!ids.length) return;
@@ -112,12 +156,13 @@ function registerProfiles(app: Hono<Env>, services: Services) {
       }
       const name = patch.name ?? current.name;
       const color = patch.color ?? current.color;
+      const icon = patch.icon ?? current.icon;
       const revoked = patch.revoked ?? current.revoked;
       const allProjects = patch.allProjects ?? current.allProjects;
       const canCreateProjects = patch.canCreateProjects ?? current.canCreateProjects;
       const projects = patch.projects?.sort() ?? current.projects;
       const membership = projects.length !== current.projects.length || projects.some((id, i) => id !== current.projects[i]);
-      const visible = name !== current.name || color !== current.color || revoked !== current.revoked;
+      const visible = name !== current.name || color !== current.color || icon !== current.icon || revoked !== current.revoked;
       if (!visible && !membership && allProjects === current.allProjects && canCreateProjects === current.canCreateProjects) {
         return current;
       }
@@ -128,9 +173,9 @@ function registerProfiles(app: Hono<Env>, services: Services) {
         bindProjects(db, actorId, projects);
       }
       const profileVersion = nextVersion(current.profileVersion);
-      db.prepare(`UPDATE actors SET name=?,color=?,revoked=?,all_projects=?,can_create_projects=?,profile_version=? WHERE id=?`)
-        .run(name, color, Number(revoked), Number(allProjects), Number(canCreateProjects), profileVersion, actorId);
-      return { ...current, name, color, revoked, projects, allProjects, canCreateProjects, profileVersion };
+      db.prepare(`UPDATE actors SET name=?,color=?,icon=?,revoked=?,all_projects=?,can_create_projects=?,profile_version=? WHERE id=?`)
+        .run(name, color, icon, Number(revoked), Number(allProjects), Number(canCreateProjects), profileVersion, actorId);
+      return { ...current, name, color, icon, revoked, projects, allProjects, canCreateProjects, profileVersion };
     });
     return c.json(actor);
   });
@@ -143,8 +188,9 @@ export function registerAuth(app: Hono<Env>, services: Services) {
   app.use('*', auth.origin);
   app.get('/auth/options', c => {
     auth.identity(c);
-    const enabled = db.prepare('SELECT 1 FROM passwords WHERE role=?');
-    return c.json({ admin: Boolean(enabled.get('admin')), viewer: Boolean(enabled.get('viewer')) });
+    const row = db.prepare(`SELECT EXISTS(SELECT 1 FROM passwords WHERE role='admin') AS admin,
+      viewer_enabled FROM site_access WHERE id=1`).get()!;
+    return c.json({ admin: Boolean(row.admin), viewer: Boolean(row.viewer_enabled) });
   });
   app.get('/whoami', c => {
     const p = auth.identity(c);
@@ -183,6 +229,7 @@ export function registerAuth(app: Hono<Env>, services: Services) {
     await changePassword(c, services, input.role, input.password);
     return c.json({ ok: true });
   });
+  registerSiteAccess(app, services);
   registerGrants(app, services);
   registerProfiles(app, services);
   registerRequestAdmin(app, services);

@@ -1,14 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowUp, ChevronDown, Download, FolderTree, Network, PanelRightOpen, RefreshCw } from 'lucide-react';
-import type { Board, CodeStatus, CodeSymbol, MapInput, Project } from '@braidwall/shared';
+import type { Board, CodeBindingResult, CodeStatus, CodeSymbol, MapInput, Project } from '@braidwall/shared';
 import type { Manage } from '../AdminDrawer.tsx';
 import { ProjectPicker } from '../OverviewNow.tsx';
 import { Choice, Pop, Tool } from '../controls.tsx';
 import { timestamp } from '../clock.tsx';
+import { BindingDialog, providerNames, RepositorySource, useRepositoryChanges } from './Binding.tsx';
 import { Explorer, MapSearch, PageActions } from './Explorer.tsx';
 import { GraphCanvas, GraphList } from './GraphCanvas.tsx';
 import { Inspector } from './Inspector.tsx';
 import type { Links, OpenItem } from './Links.tsx';
+import { LocalUpload } from './LocalUpload.tsx';
 import { failureText, useAdminRead, useCodeSync, useMap } from './data.ts';
 import { activeAreas, indexedAtFor, viewNames, type GraphView, type Scope } from './model.ts';
 
@@ -20,7 +22,6 @@ interface MapProps {
 }
 
 const stateNames = { empty:'等待索引', syncing:'同步中', ready:'已同步', stale:'索引落后', error:'同步失败' };
-const providerNames = { local:'本地', git:'Git', gitea:'Gitea' };
 const home: MapRoute = { view:'modules' };
 
 function Versions({ status, pinned, select }: { status: CodeStatus; pinned?: string; select: (revision?: string) => void }) {
@@ -46,43 +47,90 @@ function Versions({ status, pinned, select }: { status: CodeStatus; pinned?: str
 }
 
 function MapUnavailable({ project, failure, reload }: { project: Project; failure?: number; reload: () => void }) {
+  const { value, error } = useAdminRead<CodeBindingResult>(failure === undefined ? undefined : `/projects/${project.id}/code/binding`);
+  const [editing, edit] = useState(false);
   return <div className="map-sheet map-message"><Network size={30} aria-hidden/>
-    {failure === undefined ? <p role="status">正在读取仓库状态…</p> : <>
-      {failure === 404 ? <><h2>此项目尚未启用代码地图</h2>
-        <p>在独立索引器中为项目 <code>{project.id}</code> 绑定 Gitea、Git 或本地仓库。</p>
-        <p>在 Braidwall 服务端配置索引器地址和双方共用的密钥，启动索引服务。仓库凭据只在索引器上配置。</p>
-      </> : <><h2>无法读取代码地图</h2><p role="alert">{failureText(failure)}</p></>}
-      <button className="subtle" type="button" onClick={reload}><RefreshCw size={15} aria-hidden/>重新读取</button>
+    {!value && error === undefined ? <p role="status">正在读取仓库状态…</p> : <>
+      {value?.binding === null ? <>
+        <h2>此项目尚未绑定仓库</h2><p>绑定 Git、Gitea 或本地仓库，建立项目的代码地图。</p>
+      </> : error === 404 ? <>
+        <h2>尚未配置索引服务</h2>
+        <p>请先启用独立索引器，并在服务端配置索引器地址和双方共用的密钥。</p>
+      </> : <>
+        <h2>无法读取代码地图</h2>
+        {value?.binding && <RepositorySource binding={value.binding}/>}
+        <p role="alert">{value && failure === 404 ? '仓库已绑定，暂时无法读取索引状态。' : failureText(error ?? failure!)}</p>
+      </>}
+      <div className="map-recover">
+        {value && <button className="primary" type="button" onClick={() => edit(true)}>{value.binding ? '管理仓库' : '绑定仓库'}</button>}
+        <button className="subtle" type="button" onClick={reload}><RefreshCw size={15} aria-hidden/>重新读取</button>
+      </div>
+      {editing && value && <BindingDialog project={project} target={value.binding} close={() => edit(false)}/>}
     </>}
   </div>;
 }
 
 export function CodeMapView(props: MapProps) {
-  const { board, projects, switchTo, manage, links } = props;
+  const { board, projects, switchTo, manage, links, navigate } = props;
   const base = `/projects/${board.project.id}/code`;
-  const { value:status, pending, error, reload } = useAdminRead<CodeStatus>(base + '/status');
-  const [queued, setQueued] = useState(false);
-  const sync = useCodeSync(base, setQueued);
-  const refresh = () => { reload(); links.reload(); };
-  useEffect(() => {
-    if (pending || !status || (!queued && status.state !== 'syncing')) return;
-    const timer = setTimeout(() => { setQueued(false); reload(); }, 2200);
-    return () => clearTimeout(timer);
-  }, [queued, pending, status, reload]);
+  const { value:status, pending, error, reload, invalidate } = useAdminRead<CodeStatus>(base + '/status');
+  const [last, remember] = useState<string | null>();
+  const refreshLinks = useRef(false);
+  const repository = status?.repositoryId ?? (error === 404 ? null : undefined);
+  const switched = repository !== undefined && last !== undefined && repository !== last;
+  useRepositoryChanges(board.project.id, () => {
+    refreshLinks.current = false;
+    remember(undefined);
+    invalidate();
+    links.invalidate();
+    navigate(home);
+  });
+  // Manual refresh can discover a rebind made by another administrator.
+  // Never issue a map query for the new repository with the old route.
+  useLayoutEffect(() => {
+    if (pending) return;
+    // Wait for status before requesting links: a faster links response must
+    // not paint the new repository's work on top of the previous graph.
+    if (refreshLinks.current || switched) {
+      refreshLinks.current = false;
+      links.invalidate();
+    }
+    if (repository !== undefined && repository !== last) remember(repository);
+    if (switched) navigate(home);
+  }, [pending, repository, last, switched, links.invalidate, navigate]);
   const project = <div className="project-name">
     <ProjectPicker project={board.project} projects={projects} switchTo={switchTo} manage={manage}/>
   </div>;
-  if (!status) return <main className="code-view limit">
-    <div className="map-top">{project}</div>
-    <MapUnavailable project={board.project} failure={error} reload={refresh}/>
+  const refresh = () => { refreshLinks.current = true; reload(); };
+  return <main className="code-view limit">
+    {status && !switched ? <BoundMap key={status.repositoryId} {...props} base={base} status={status}
+      project={project} pending={pending} reload={reload} refresh={refresh}/> : <>
+      <div className="map-top">{project}</div>
+      <MapUnavailable project={board.project} failure={error} reload={refresh}/>
+    </>}
   </main>;
+}
+
+function BoundMap({ base, status, project, pending, reload, refresh, ...props }: MapProps & {
+  base: string; status: CodeStatus; project: React.ReactNode; pending: boolean; reload: () => void; refresh: () => void;
+}) {
+  const { board } = props;
+  const [editing, edit] = useState(false);
+  const [queued, setQueued] = useState(false);
+  const sync = useCodeSync(base, setQueued);
+  useEffect(() => {
+    if (pending || (!queued && status.state !== 'syncing')) return;
+    const timer = setTimeout(() => { setQueued(false); reload(); }, 2200);
+    return () => clearTimeout(timer);
+  }, [queued, pending, status, reload]);
   const revision = props.route?.revision ?? status.revision;
   const remote = status.provider !== 'local';
   const pulling = sync.pending || queued || status.state === 'syncing';
   const bar = <>
     {project}
     <div className="map-repository"><code className="cut" title={status.repository}>{status.repository}</code>
-      <span>{providerNames[status.provider]}</span></div>
+      <span>{providerNames[status.provider]}</span>
+      {remote && !revision && <code className="cut" title={status.branch}>{status.branch}</code>}</div>
     {revision && <Versions status={status} pinned={props.route?.revision}
       select={revision => props.navigate({ ...props.route ?? home, revision })}/>}
     <div className="map-sync">
@@ -90,12 +138,17 @@ export function CodeMapView(props: MapProps) {
       <Tool label="刷新索引状态" icon={RefreshCw} size={15} disabled={pending} onClick={refresh}/>
       {remote && <Tool icon={Download} size={16} label="手动拉取" onClick={sync.send} disabled={pulling || pending}/>}
     </div>
+    <div className="map-binding-actions">
+      <button type="button" className="subtle" onClick={() => edit(true)}>管理仓库</button>
+      {!remote && revision && <LocalUpload project={board.project} status={status} onPublished={refresh}/>}
+    </div>
   </>;
   const notice = sync.error !== undefined ? <p className="map-note" role="alert">拉取请求失败。{failureText(sync.error)}</p>
     : status.state === 'error' ? <p className="map-note" role="alert">同步失败，请检查索引服务及其仓库连接配置。{revision && '当前显示已保存的索引。'}</p>
     : status.state === 'stale' ? <p className="map-note" role="status">索引尚未跟上最新提交，当前显示已保存的版本。</p> : null;
-  return <main className="code-view limit">
-    {revision ? <Repository key={status.repositoryId} {...props} base={base} status={status} revision={revision}
+  return <>
+    {editing && <BindingDialog project={board.project} target={status.repositoryId} close={() => edit(false)}/>}
+    {revision ? <Repository {...props} base={base} status={status} revision={revision}
       bar={bar} notice={notice}/> : <>
       <div className="map-top">{bar}</div>
       <div className="map-sheet map-message"><Network size={30} aria-hidden/>
@@ -103,10 +156,10 @@ export function CodeMapView(props: MapProps) {
         {notice}
         {!pulling && (remote ? <button type="button" className="primary" disabled={pending} onClick={sync.send}>
           <Download size={16} aria-hidden/>拉取并建立索引</button>
-          : <p>请使用已获本项目授权的登记署名，通过 CLI 发布本地索引后刷新状态。</p>)}
+          : <LocalUpload project={board.project} status={status} onPublished={refresh}/>)}
       </div>
     </>}
-  </main>;
+  </>;
 }
 
 type Pane = 'files' | 'graph' | 'detail';

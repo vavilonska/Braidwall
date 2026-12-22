@@ -27,11 +27,22 @@ function treeDigest(files: ReadonlyMap<string, string>) {
 export class Uploads {
   private readonly tickets = new Map<string, Ticket>();
   private readonly workspaces = new Map<string, Workspace>();
-  private readonly ttl: number;
+  private ttl: number;
   private readonly store: GraphStore;
   constructor(store: GraphStore, ttl: number) {
     this.ttl = ttl;
     this.store = store;
+  }
+
+  setTtl(ttl: number) {
+    const now = Date.now();
+    const delta = ttl - this.ttl;
+    for (const [key, ws] of this.workspaces) {
+      // Apply the new lifetime from publication, never revive an expired overlay.
+      if (ws.expires <= now || ws.expires + delta <= now) this.workspaces.delete(key);
+      else ws.expires += delta;
+    }
+    this.ttl = ttl;
   }
 
   expire(now = Date.now()) {

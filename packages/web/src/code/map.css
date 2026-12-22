@@ -32,6 +32,24 @@
 .map-top .map-search:focus-within {box-shadow:var(--focus);border-color:var(--accent);}
 .map-search input {font-size:14px;}
 .map-search kbd {width:22px;height:22px;border-color:var(--line);}
+.map-binding-actions {display:flex;flex:none;align-items:center;gap:8px;}
+.map-binding-actions > button {white-space:nowrap;}
+.binding-source {overflow-wrap:anywhere;color:var(--secondary);}
+.binding-source code {color:var(--text);}
+.bw-dialog.detail:has(> .bw-dialog-body > .binding-body) {width:min(656px,100vw - 30px);}
+.bw-dialog:has(> .bw-dialog-body > .binding-body) > .sheet-header .mode-switch {display:none;}
+.bw-dialog-body:has(> .binding-body) {padding-block:clamp(16px,2.2dvh,24px) clamp(18px,2.5dvh,26px);}
+.binding-body,.binding-fields,.binding-field {display:grid;grid-template-columns:minmax(0,1fr);gap:17px;}
+.binding-project {font:600 18px/1.5 var(--font);}
+.binding-fields {gap:clamp(14px,2dvh,20px);}
+.binding-fields .segments button {min-height:42px;font-size:17px;}
+.binding-field {gap:6px;}
+.binding-field label {color:var(--text);font:600 17px/1.5 var(--font);}
+.binding-field input {min-height:44px;font:400 16px/1.45 var(--font);padding-inline:13px;border-radius:var(--control);}
+.binding-fields .adm-info {font-size:14px;}
+.binding-fields > .adm-actions {gap:12px;padding-top:12px;}
+.binding-fields > .adm-actions > button {font-size:16px;min-height:43px;padding-inline:22px;min-width:86px;}
+.binding-fields > .adm-actions > .subtle {border-color:var(--line);}
 
 .map-sheet {
   --tree:clamp(188px,15.65%,294px);--detail:clamp(258px,22.9%,396px);
@@ -201,6 +219,12 @@
   .map-tree .map-tree {margin-left:9px;}
   .map-tree button {gap:7px;padding-inline:6px;font-size:13px;}
 }
+@media (min-width:768px) and (max-width:1080px) {
+  .map-top:has(> .map-search) {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto auto;gap:8px 12px;padding-block:10px;}
+  .map-top:has(> .map-search) :is(.project-name,.map-repository) {max-width:100%;}
+  .map-top:has(> .map-search) .map-binding-actions {grid-column:1/3;}
+  .map-top .map-search {grid-column:3/-1;width:100%;}
+}
 @media (max-width:980px) {
   .map-sheet {grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);}
   .map-panes {grid-column:1;grid-row:1;display:flex;border-bottom:1px solid var(--map-hair);background:var(--panel);}
@@ -238,7 +262,6 @@
   .map-tree button {height:41px;font-size:14px;}
   .map-top .map-search {min-width:153px;}
   .map-version > button {max-width:92px;}
-  .map-repository > span {display:none;}
 }
 @media (max-width:767px) {
   .code-view {height:calc(100dvh - 60px);min-height:calc(580px + env(safe-area-inset-bottom));padding-bottom:calc(68px + env(safe-area-inset-bottom));}
@@ -253,6 +276,14 @@
   .map-sync {justify-self:end;grid-column:2;}
   .map-top .map-search {grid-column:1/-1;height:39px;width:100%;}
   .map-top .map-search input {font-size:16px;}
+  .map-binding-actions {grid-column:1/-1;justify-self:end;}
+  .map-top:not(:has(.map-version)) .map-binding-actions {grid-column:1;grid-row:2;justify-self:start;}
+  .map-top:has(> .map-search) .map-binding-actions:has(> button:only-child) {grid-column:2;grid-row:3;}
+  .map-binding-actions:has(> button:only-child) + .map-search {grid-column:1;grid-row:3;min-width:0;gap:6px;padding-inline:8px;}
+  .binding-body,.binding-fields {gap:14px;}
+  .binding-project,.binding-field label,.binding-fields .segments button {font-size:16px;}
+  .binding-fields > .adm-actions {gap:8px;padding-top:4px;}
+  .binding-fields > .adm-actions > button {font-size:15px;padding-inline:12px;min-width:60px;}
   .map-sheet {min-height:325px;}
   .map-mode {gap:5px;min-height:56px;padding:8px 10px;}
   .map-mode .segments {width:min(72%,268px);}

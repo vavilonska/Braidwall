@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { revisionId } from '@braidwall/shared';
+import { isGitBranch, revisionId } from '@braidwall/shared';
 import { IndexError, type GitSource } from '../model.ts';
 
 const execute = promisify(execFile);
@@ -17,8 +17,7 @@ export function validateGitSource(source: GitSource): void {
   // and SSH must not see userinfo, escapes, options or a different path/host.
   const parsed = remotePattern.exec(remote);
   if (!parsed || !URL.parse(remote) || parsed[3].split('/').some(p => !p || p === '.' || p === '..')) throw invalid();
-  if (!branch || branch === '@' || branch === 'HEAD' || branch.startsWith('-') || branch.endsWith('.') ||
-      /[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{/.test(branch) || branch.split('/').some(p => !p || p.startsWith('.') || p.endsWith('.lock'))) throw invalid();
+  if (!isGitBranch(branch)) throw invalid();
   for (const file of [tokenFile, caFile, sshKeyFile, knownHostsFile]) {
     if (file !== undefined && (!isAbsolute(file) || /[\x00-\x1f\x7f]/.test(file))) throw invalid();
   }

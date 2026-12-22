@@ -14,6 +14,9 @@ import { fixture } from './fixture.ts';
 type Headers = Record<string, string>;
 type Issued = Grant & { token: string; url?: string };
 type Enrolled = Pick<Grant, 'allProjects' | 'canCreateProjects'> & { actor: Actor; token: string; projects: string[] | null };
+type SiteAccess = {
+  mode: 'open' | 'protected'; viewerEnabled: boolean; viewerConfigured: boolean; managed: boolean; version: number;
+};
 const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
 const asKey = (token: string, alias: string) => ({ ...bearer(token), 'X-Braidwall-Actor': alias });
 
@@ -176,6 +179,98 @@ test('open is read-only; malformed, mixed, expired and logged-out credentials ne
   f.db.prepare("UPDATE sessions SET expires_at=0 WHERE role='admin'").run();
   await denied(f.get('/whoami', f.admin), 401);
   await denied(f.get(f.streamPath, f.admin), 401);
+});
+
+test('site access requires an administrator, CSRF, a fresh version and explicit confirmation to publish', async t => {
+  const f = await setup(t);
+  const path = '/admin/site-access';
+  const viewer = await f.login('viewer');
+  const second = await f.login();
+  const actor = await json<Enrolled>(f.enroll((await f.grant('join', {
+    allProjects: true, projects: [], canCreateProjects: true,
+  })).token, 'global', { supportsAllProjects: true }));
+  const read = () => json<SiteAccess>(f.get(path, f.admin));
+  const patch = (body: unknown, headers = f.admin) => f.write(path, body, headers, 'PATCH');
+  const initial = await read();
+  assert.deepEqual(initial, { mode: 'protected', viewerEnabled: true, viewerConfigured: true, managed: false, version: 1 });
+  const publish = { mode: 'open', viewerEnabled: true, expectedVersion: initial.version };
+  const open = { ...publish, confirmPublic: true };
+  await denied(f.get(path), 401);
+  for (const headers of [viewer, bearer(actor.token)]) {
+    await denied(f.get(path, headers), 403);
+    await denied(patch(open, headers), 403);
+  }
+  await denied(patch(open, { Cookie: f.admin.Cookie, Origin: f.origin }), 403);
+  await denied(patch(open, { ...f.admin, Origin: 'https://other.invalid' }), 403);
+  for (const invalid of [publish, { ...publish, confirmPublic: false }, { ...open, expectedVersion: undefined },
+    { ...open, adminEnabled: false }, { ...open, viewerEnabled: 1 }, { ...open, mode: 'protected' }]) {
+    await denied(patch(invalid), 400);
+  }
+  assert.deepEqual(await read(), initial);
+  const results = await Promise.all([patch(open), patch({ mode: 'protected', viewerEnabled: false },
+    { ...second, 'If-Match': `\"${initial.version}\"` })]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const saved = await read();
+  assert.deepEqual(await results.find(r => r.ok)!.json(), saved);
+  assert.deepEqual(saved, { ...initial, mode: results[0].ok ? 'open' : 'protected',
+    viewerEnabled: results[0].ok, managed: true, version: initial.version + 1 });
+  await denied(patch(open), 409);
+  assert.deepEqual(await read(), saved);
+});
+
+test('site access disconnects precisely the disabled audiences; rotation cannot restore a disabled login', async t => {
+  const f = await setup(t, true);
+  const path = '/admin/site-access';
+  const read = () => json<SiteAccess>(f.get(path, f.admin));
+  const patch = (body: object) => f.write(path, body, f.admin, 'PATCH');
+  const signin = (password: string) => f.write('/auth/login', { role: 'viewer', password }, { Origin: f.origin });
+  const viewer = await f.login('viewer');
+  const second = await f.login('viewer');
+  const ticket = await f.grant('tv');
+  const paired = await f.write('/auth/tv/redeem', { ticket: ticket.token }, { Origin: f.origin });
+  assert.equal(paired.status, 200);
+  const tv = { Cookie: paired.headers.get('set-cookie')!.split(';')[0] };
+  const anonymous = await f.stream({});
+  const a = await f.stream(viewer);
+  const b = await f.stream(second);
+  const admin = await f.stream(f.admin);
+  const screen = await f.stream(tv);
+  await Promise.all([anonymous.version(), a.version(), b.version(), admin.version(), screen.version()]);
+  const initial = await read();
+  await denied(f.get(path), 403);
+  const disable = { expectedVersion: initial.version, mode: 'open', confirmPublic: true, viewerEnabled: false };
+  const disabled = await json<SiteAccess>(patch(disable));
+  assert.deepEqual(disabled, { ...initial, managed: true, viewerEnabled: false, version: initial.version + 1 });
+  await Promise.all([a.disconnected(), b.disconnected()]);
+  for (const headers of [viewer, second]) await denied(f.get('/whoami?optional=1', headers), 401);
+  assert.deepEqual(await json(f.get('/auth/options')), { admin: true, viewer: false });
+  await denied(signin(f.viewPassword), 401);
+  const password = randomUUID();
+  await json(f.write('/auth/password', { role: 'viewer', password }));
+  await denied(signin(password), 401);
+  await denied(patch({ ...disable, viewerEnabled: true, expectedVersion: disabled.version }), 409);
+  const rotated = await read();
+  assert.equal(rotated.viewerEnabled, false);
+  await json(f.write(f.p + '/lanes', { slug: 'shared', name: 'Shared' }));
+  assert.equal((await anonymous.version()).boardVersion, f.first.boardVersion + 1);
+  const closed = await json<SiteAccess>(patch({ expectedVersion: rotated.version, mode: 'protected', viewerEnabled: false }));
+  await anonymous.disconnected();
+  await denied(f.get(f.streamPath), 401);
+  await denied(f.get(f.p + '/board'), 401);
+  assert.equal(await json(f.get('/whoami?optional=1')), null);
+  await json(f.write(f.p + '/lanes', { slug: 'private', name: 'Private' }));
+  for (const feed of [admin, screen]) {
+    assert.equal((await feed.version()).boardVersion, f.first.boardVersion + 1);
+    assert.equal((await feed.version()).boardVersion, f.first.boardVersion + 2);
+    await feed.cancel();
+  }
+  const enable = { expectedVersion: closed.version, mode: 'protected', viewerEnabled: true };
+  const enabled = await json<SiteAccess>(patch(enable));
+  assert.deepEqual(await json(patch({ ...enable, expectedVersion: enabled.version })), enabled);
+  await denied(f.get('/whoami', viewer), 401);
+  await denied(signin(f.viewPassword), 401);
+  assert.equal((await json<Identity>(signin(password))).role, 'viewer');
+  assert.deepEqual(await json(f.get('/auth/options')), { admin: true, viewer: true });
 });
 
 test('password changes terminate all affected streams and sessions, not the other role', async t => {
@@ -491,6 +586,33 @@ test('concurrent administrators cannot merge stale edits, bypass version checks 
   await updates(1);
 });
 
+test('an icon-only change follows actual attribution, including snapshots, without stale or duplicate notifications', async t => {
+  const f = await setup(t);
+  const { actor, token } = await json<Enrolled>(f.enroll((await f.grant('join')).token, 'author'));
+  const auth = bearer(token);
+  await json(f.write(f.p + '/lanes', { slug: 'work', name: 'Work' }, auth));
+  await json(f.patch(actor.id, { expectedVersion: 1, allProjects: true, projects: [] }));
+  const first = await f.watch((await f.board()).project);
+  const other = await f.watch(f.other);
+  const edit = { icon: 'rocket', expectedVersion: 2 };
+  await denied(f.patch(actor.id, { ...edit, icon: '<svg>' }), 400);
+  await denied(f.patch('admin', { ...edit, expectedVersion: 1 }), 403);
+  await denied(f.patch(actor.id, edit, auth), 403);
+  const result = await json<ManagedActor>(f.patch(actor.id, edit));
+  assert.equal(result.profileVersion, 3);
+  assert.equal(result.icon, edit.icon);
+  await denied(f.patch(actor.id, { ...edit, icon: 'user' }), 409);
+  assert.deepEqual(await json(f.patch(actor.id, { ...edit, expectedVersion: 3 })), result);
+  assert.deepEqual(await f.profile(actor.id), result);
+  const visible = { ...actor, icon: edit.icon };
+  assert.deepEqual((await json<Identity>(f.get('/whoami', auth))).actor, visible);
+  assert.deepEqual((await f.board()).actors.find(a => a.id === actor.id), visible);
+  assert.deepEqual((await json<Snapshot>(f.get(f.p + '/snapshot', f.admin))).actors, [visible]);
+  assert.ok(!(await f.board(f.q)).actors.some(a => a.id === actor.id));
+  await json(f.write('/auth/logout', {}));
+  await Promise.all([first(1), other(0)]);
+});
+
 test('existing archived assignments can be retained or removed but never added; restore shows the latest profile', async t => {
   const f = await setup(t);
   const { actor } = await json<Enrolled>(f.enroll((await f.grant('join')).token, 'assigned'));
@@ -621,7 +743,7 @@ test('write-key profile changes follow attribution, not grant scope, once per pr
   ]) {
     await denied(f.patch(lane.submittedBy, { expectedVersion: 1, ...fields }), 403);
   }
-  const edit = { name: 'New name', color: '#654321' };
+  const edit = { name: 'New name', color: '#654321', icon: 'clock' };
   const alias = await json<ManagedActor>(f.patch(lane.submittedBy, { ...edit, expectedVersion: 1 }));
   assert.equal(alias.profileVersion, 2);
   const renamed = await json<Snapshot>(f.get(f.p + '/snapshot', f.admin));
@@ -629,6 +751,7 @@ test('write-key profile changes follow attribution, not grant scope, once per pr
   const publicAlias = snapshotSchema.parse(renamed).actors.find(item => item.id === lane.submittedBy)!;
   assert.equal(publicAlias.name, edit.name);
   assert.equal(publicAlias.color, edit.color);
+  assert.equal(publicAlias.icon, edit.icon);
   assert.deepEqual((await json<Identity>(f.get('/whoami', asKey(key.token, 'one')))).actor, publicAlias);
   await f.revoke(key);
   const after = await f.board();
@@ -636,6 +759,7 @@ test('write-key profile changes follow attribution, not grant scope, once per pr
   assert.deepEqual(after.actors.filter(item => item.origin === 'key').map(item => item.revoked), [true, true]);
   assert.equal((await f.board(f.q)).project.boardVersion, f.other.boardVersion);
   assert.deepEqual(await f.profile(lane.submittedBy), { ...alias, profileVersion: 3, revoked: true });
+  await denied(f.patch(lane.submittedBy, { expectedVersion: 3, icon: 'bot' }), 403);
   await json(f.write('/auth/logout', {}));
   await Promise.all([a(2), b(0)]);
 });
@@ -674,6 +798,7 @@ test('4095 authors leave one ordered slot: displacement, backfill and overflow p
   const explicit = { allProjects: false, projects: [f.first.id] };
   await roster('admin', 0);
   await denied(f.patch('past:1', { name: 'Tampered', expectedVersion: 1 }), 403);
+  await denied(f.patch('past:1', { icon: 'rocket', expectedVersion: 1 }), 403);
   await json(f.patch('1-next', { ...explicit, expectedVersion: 1 }));
   await roster('1-next', 1);
   await json(f.patch('0-first', { ...explicit, expectedVersion: 1 }));

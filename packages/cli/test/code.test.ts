@@ -4,17 +4,17 @@ import { once } from 'node:events';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { getRequestListener } from '@hono/node-server';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
-import type { Actor, CodeAnswer, CodeMap, CodeStatus, Lane, ManagedActor, NowItem, Project, WallNode } from '@braidwall/shared';
+import type { Actor, CodeAnswer, CodeBindingResult, CodeMap, CodeStatus, Lane, ManagedActor, NowItem, Project, WallNode } from '@braidwall/shared';
 import { createIndexer } from '../../indexer/src/service.ts';
 import { fixture, listenHttp } from '../../server/test/fixture.ts';
 import { consumer } from './consumer.ts';
 
 interface Reply { isError?: boolean; content: { text: string }[] }
 
-test('standalone CLI → authenticated gateway → real graph → same MCP for discovery, work and handoff', async t => {
+async function indexed(t: TestContext) {
   const internal = createServer();
   const indexerKey = randomBytes(32).toString('hex');
   const { origin: indexerUrl } = await listenHttp(internal);
@@ -37,7 +37,95 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     await indexer.close();
     await f.close();
   });
-  const cli = consumer(t);
+  return { f, admin, project, base, cli: consumer(t) };
+}
+
+test('binding needs explicit project and live full grants; workspace MCP binds only its base', async t => {
+  const { f, admin, cli } = await indexed(t);
+  const target = await admin<Project>('/projects', { slug: 'target', name: 'Target' });
+  const other = await admin<Project>('/projects', { slug: 'other', name: 'Other' });
+  const binding = (id: string) => admin<CodeBindingResult>(`/projects/${id}/code/binding`);
+  const { token } = await admin<{ token: string }>('/tokens', { kind: 'join', projects: [target.id] });
+  const profile = ['--profile', 'binder'];
+  const { actor } = await cli.ok<{ actor: Actor }>(['enroll', '--url', f.origin, ...profile, '--slug', 'binder', '--name', 'Binder'], { stdin: token });
+  const flags = [...profile, '--project', target.id];
+  const local = ['code', 'bind', '--provider', 'local'];
+  await cli.ok([...flags, 'link']);
+  assert.match(await cli.reject([...flags, 'code', 'status']), /HTTP 404/);
+  await cli.reject([...flags, ...local]);
+  const grant = async (allProjects: boolean, canCreateProjects: boolean) => {
+    const current = (await admin<ManagedActor[]>('/actors')).find(item => item.id === actor.id)!;
+    await admin(`/actors/${actor.id}`, {
+      expectedVersion: current.profileVersion, allProjects, canCreateProjects, projects: allProjects ? [] : [target.id],
+    }, 'PATCH');
+  };
+  await cli.mcp<Reply & { tools: { name: string }[] }>([...flags, '--workspace', 'edit'], async rpc => {
+    const listed = async () => (await rpc('tools/list', {})).tools.some(tool => tool.name === 'code_bind');
+    const call = (args: object, name = 'code_bind') => rpc('tools/call', { name, arguments: args });
+    const source = { provider: 'local' };
+    assert.equal(await listed(), false);
+    await grant(true, false);
+    assert.equal(await listed(), false);
+    assert.ok((await call(source)).isError);
+    await grant(true, true);
+    assert.ok(await listed());
+    await grant(false, true);
+    assert.ok((await call(source)).isError);
+    assert.equal(await listed(), false);
+    await grant(true, true);
+    for (const extra of [{ projectId: other.id }, { project: other.id }, { workspace: 'edit' }, { path: '..' },
+      { repository: '../other' }, { token: 'private' }, { actorId: actor.id }, { remote: 'https://example.invalid/a/b' }]) {
+      assert.ok((await call({ ...source, ...extra })).isError);
+    }
+    const unsafe = await call({ provider: 'git', remote: 'https://user:private@example.invalid/a/b' });
+    assert.ok(unsafe.isError);
+    assert.doesNotMatch(unsafe.content[0].text, /private/);
+    const git = await call({ provider: 'gitea', remote: 'https://example.invalid/a/b' });
+    assert.ok(git.isError);
+    assert.match(git.content[0].text, /HTTP 422/);
+    for (const name of ['code_rebind', 'code_unbind', 'code_sync']) assert.ok((await call(source, name)).isError);
+    assert.equal((await binding(target.id)).binding, null);
+    const created = await call(source);
+    assert.ok(!created.isError, created.content[0].text);
+    const result = JSON.parse(created.content[0].text) as CodeBindingResult;
+    assert.equal(result.binding?.repository, 'local');
+    assert.deepEqual(await binding(target.id), result);
+    assert.equal((await binding(other.id)).binding, null);
+    const conflict = await call({ ...source, repository: 'different' });
+    assert.ok(conflict.isError);
+    assert.match(conflict.content[0].text, /HTTP 409/);
+    assert.deepEqual(await binding(target.id), result);
+  });
+  const baseStatus = await cli.ok<CodeStatus>([...flags, 'code', 'status']);
+  assert.equal(baseStatus.state, 'empty');
+  assert.equal(baseStatus.files, 0);
+  const second = [...profile, '--project', other.id];
+  await cli.reject([...profile, ...local]);
+  await cli.reject([...second, ...local]);
+  const directory = join(cli.root, 'unlinked');
+  mkdirSync(directory);
+  const bind = [...second, 'code', 'bind'];
+  mkdirSync(join(directory, '.git'));
+  writeFileSync(join(directory, '.git', 'config'), '[remote "origin"]\n  url = https://example.invalid/a/b\n');
+  await cli.ok([...second, 'link'], { directory });
+  assert.equal((await binding(other.id)).binding, null);
+  assert.doesNotMatch(await cli.reject([...bind, '--provider', 'git'], { directory }), /HTTP \d{3}/);
+  await cli.reject([...bind, '--provider', 'local', '--path', directory], { directory });
+  await cli.reject([...bind, '--provider', 'local', '--project', target.id], { directory });
+  assert.match(await cli.reject([...bind, '--provider', 'git', '--remote', 'https://example.invalid/a/b', '--branch', 'feature/test'],
+    { directory }), /HTTP 422/);
+  assert.equal((await binding(other.id)).binding, null);
+  const created = await cli.ok<CodeBindingResult>([...second, ...local, '--repository', 'Second'], { directory });
+  assert.equal(created.binding?.repository, 'Second');
+  assert.deepEqual(await binding(other.id), created);
+  assert.notEqual(created.binding?.repositoryId, baseStatus.repositoryId);
+  const replay = await cli.ok<CodeBindingResult>(['--admin', '--url', f.origin, '--project', other.id, ...local, '--repository', 'Second'],
+    { directory, env: { BRAIDWALL_ADMIN_PASSWORD: f.adminPassword } });
+  assert.deepEqual(replay, created);
+});
+
+test('standalone CLI → authenticated gateway → real graph → same MCP for discovery, work and handoff', async t => {
+  const { f, admin, project, base, cli } = await indexed(t);
   const root = join(cli.root, 'synthetic checkout');
   mkdirSync(join(root, 'src'), { recursive:true });
   const directory = { directory:root };

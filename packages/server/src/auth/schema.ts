@@ -7,7 +7,7 @@ import { bootstrapPasswords } from './crypto.ts';
 import { initializeRequests, validateRequests, validProjects } from './request-schema.ts';
 
 // v1 left SQLite's application-managed user_version at zero.
-const schemaVersion = 4;
+const schemaVersion = 5;
 const permissions = {
   all_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
   can_create_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0,1))',
@@ -48,6 +48,33 @@ const indexes = [
   'CREATE INDEX session_expiry ON sessions(expires_at)',
   'CREATE INDEX session_grant ON sessions(grant_id)',
 ];
+
+const accessTable = `CREATE TABLE site_access(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  mode TEXT NOT NULL CHECK(mode IN ('protected','open')),
+  viewer_enabled INTEGER NOT NULL CHECK(viewer_enabled IN (0,1)),
+  managed INTEGER NOT NULL CHECK(managed IN (0,1)),
+  version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 9007199254740990)
+) STRICT`;
+
+// Until an administrator saves the policy, a temporary open-mode preview
+// must end when the environment changes. A saved policy owns both switches.
+function initializeAccess(db: DatabaseSync, config: Config, create: boolean, hadViewer: boolean) {
+  const mode = config.open ? 'open' : 'protected';
+  const configured = Boolean(db.prepare("SELECT 1 FROM passwords WHERE role='viewer'").get());
+  if (create) {
+    db.prepare('INSERT INTO site_access VALUES(1,?,?,0,1)').run(mode, Number(configured));
+    return;
+  }
+  const row = db.prepare('SELECT mode,viewer_enabled,managed FROM site_access WHERE id=1').get();
+  if (!row || ((!row.managed || row.viewer_enabled) && Boolean(row.viewer_enabled) !== hadViewer)) {
+    throw new Error('Inconsistent site access policy');
+  }
+  if (hadViewer !== configured || (!row.managed && row.mode !== mode)) {
+    db.prepare('UPDATE site_access SET mode=?,viewer_enabled=?,version=version+1 WHERE id=1')
+      .run(row.managed ? row.mode : mode, row.managed ? row.viewer_enabled : Number(configured));
+  }
+}
 
 // Only v3 had repository ACLs. Verify the original declarations before dropping either table.
 const legacyCodeAccess = [
@@ -96,6 +123,7 @@ function validateAuth(db: DatabaseSync) {
         OR (json_array_length(projects)=0)<>all_projects OR NOT (${validProjects('t.projects')})`).get() ||
       db.prepare(`SELECT 1 FROM sessions s LEFT JOIN tokens t ON t.id=s.grant_id
         WHERE s.role NOT IN ('admin','viewer','tv_session') OR (s.role='tv_session')<>(s.grant_id IS NOT NULL)
+          OR (s.role='viewer' AND NOT EXISTS (SELECT 1 FROM site_access WHERE viewer_enabled=1))
           OR (s.role='tv_session' AND (t.kind<>'tv' OR t.revoked))`).get()) {
     throw new Error('Inconsistent authentication data');
   }
@@ -106,7 +134,7 @@ function validateAuth(db: DatabaseSync) {
 export function initializeSchema(db: DatabaseSync, config: Config): void {
   if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
   const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== schemaVersion) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== schemaVersion) {
     throw new Error(`Unsupported database schema version: ${version}`);
   }
   const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
@@ -126,10 +154,13 @@ export function initializeSchema(db: DatabaseSync, config: Config): void {
     WHERE name COLLATE NOCASE IN ('code_access','code_grants','code_grants_actor')`).get()) {
     throw new Error('Incompatible database schema: unexpected repository ACL');
   }
+  ensureObjects(db, version < 5, [accessTable]);
+  const hadViewer = Boolean(db.prepare("SELECT 1 FROM passwords WHERE role='viewer'").get());
   bootstrapPasswords(db, config);
   if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
   if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Database foreign key check failed');
   if (version === 3) db.exec('DROP TABLE code_grants; DROP TABLE code_access');
+  initializeAccess(db, config, version < 5, hadViewer);
   validateAuth(db);
   validateRequests(db);
   if (version !== schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);

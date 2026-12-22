@@ -1,5 +1,9 @@
+import { useEffect, useState } from 'react';
 import { ChevronRight, ExternalLink, X } from 'lucide-react';
-import type { Board, CodeMap, CodeStatus, CodeSymbol } from '@braidwall/shared';
+import type { Board, CodeAnswer, CodeMap, CodeStatus, CodeSymbol } from '@braidwall/shared';
+import { ApiError, readAdmin } from '../api.ts';
+import { Modal } from '../ui.tsx';
+import { failureText } from './data.ts';
 import { Tool } from '../controls.tsx';
 import { timestamp } from '../clock.tsx';
 import { WorkLinks, type Links, type OpenItem } from './Links.tsx';
@@ -27,6 +31,34 @@ function Relations({ map, node, expand }: { map: CodeMap; node: CodeSymbol; expa
   </details>;
 }
 
+function SourceExcerpt({ projectId, repositoryId, revision, node }: {
+  projectId: string; repositoryId: string; revision: string; node: CodeSymbol;
+}) {
+  const [open, setOpen] = useState(false);
+  const [answer, setAnswer] = useState<string>();
+  const [error, setError] = useState<number>();
+  useEffect(() => {
+    if (!open || answer !== undefined) return;
+    const controller = new AbortController();
+    const path = `/projects/${projectId}/code/explore?repositoryId=${encodeURIComponent(repositoryId)}`;
+    readAdmin<CodeAnswer>(path, controller.signal, {
+      query: node.path, symbol: node.id, revision, source: true, mode: 'quick', budget: 2048,
+    }).then(result => {
+      if (!controller.signal.aborted) setAnswer(result.text);
+    }, reason => {
+      if (!controller.signal.aborted) setError(reason instanceof ApiError ? reason.status : 0);
+    });
+    return () => controller.abort();
+  }, [open, answer, projectId, repositoryId, revision, node.id, node.path]);
+  return <>
+    <button type="button" className="subtle" onClick={() => { setError(undefined); setOpen(true); }}>查看源码片段</button>
+    {open && <Modal title="源码片段" onClose={() => setOpen(false)}>
+      {error !== undefined ? <p role="alert">{failureText(error)}</p>
+        : answer === undefined ? <p role="status">正在读取…</p> : <pre>{answer}</pre>}
+    </Modal>}
+  </>;
+}
+
 export function Inspector({ board, status, revision, indexedAt, map, node, scope, links, onOpen, close, expand }: InspectorProps) {
   const { file, symbol, directory } = scope;
   const href = file && giteaSource(status, revision, file, node?.line);
@@ -42,6 +74,8 @@ export function Inspector({ board, status, revision, indexedAt, map, node, scope
         <code>{node.path}:{node.line}</code>
         {node.signature && <pre>{node.signature}</pre>}
         {node.doc && <p>{node.doc}</p>}
+        <SourceExcerpt key={`${status.repositoryId}/${revision}/${node.id}`} projectId={board.project.id}
+          repositoryId={status.repositoryId} revision={revision} node={node}/>
         {node.evidence === 'name' && <p className="muted">仅按名称匹配，请在源码中核对。</p>}
         {map && node.id !== map.root && <button type="button" className="subtle" onClick={() => expand(node)}>
           以此符号展开<ChevronRight size={14} aria-hidden/></button>}

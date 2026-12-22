@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { getRequestListener } from '@hono/node-server';
+import type { Actor, CodeBindingResult, CodeIndexSettings, CodeLink, CodeStatus, NowItem, Project } from '@braidwall/shared';
+import { createIndexer } from '../../indexer/src/service.ts';
+import { fixture, listenHttp } from './fixture.ts';
+
+type Headers = Record<string, string>;
+const settings = '/admin/code/settings';
+const local = { provider: 'local', repository: 'notes' };
+
+async function ok<T>(request: Promise<Response>): Promise<T> {
+  const response = await request;
+  assert.equal(response.status, 200, response.url);
+  return await response.json() as T;
+}
+
+async function denied(request: Promise<Response>, expected = 403) {
+  const response = await request;
+  assert.equal(response.status, expected, response.url);
+  assert.doesNotMatch(await response.text(), /private-file|example\.invalid|tokenFile|codeRefs/);
+}
+
+async function setup(t: TestContext) {
+  const peer = createServer();
+  const { origin: indexerUrl } = await listenHttp(peer);
+  const indexerKey = randomUUID();
+  const f = await fixture({ open: true, indexerUrl, indexerKey });
+  const indexer = createIndexer({ repositories: [], pollSeconds: 300, workspaceTtlSeconds: 600 }, join(f.dir, 'index'), indexerKey);
+  peer.on('request', getRequestListener(indexer.app.fetch));
+  t.after(async () => {
+    const closed = once(peer, 'close');
+    peer.close(); peer.closeAllConnections();
+    await closed;
+    await indexer.close();
+    await f.close();
+  });
+  const admin = await f.login();
+  const get = (path: string, headers: Headers = admin) => f.request(path, { headers });
+  const write = (path: string, body: object, headers: Headers = admin, method = 'POST') => f.request(path, { headers, method, body });
+  const project = await ok<Project>(write('/projects', { slug: 'notes', name: 'Notes' }));
+  const base = `/projects/${project.id}`;
+  const code = base + '/code';
+  async function enroll(slug: string, allProjects: boolean, canCreateProjects: boolean) {
+    const grant = await ok<{ token: string }>(write('/tokens', {
+      kind: 'join', projects: allProjects ? [] : [project.id], allProjects, canCreateProjects,
+    }));
+    const actor = await ok<{ token: string; actor: Actor }>(write('/auth/enroll', {
+      token: grant.token, slug, name: slug, supportsAllProjects: true,
+    }, {}));
+    return { headers: { Authorization: `Bearer ${actor.token}` }, id: actor.actor.id };
+  }
+  return { ...f, admin, project, base, code, get, write, enroll };
+}
+
+test('a fixed project needs both live actor privileges for first binding, not merely board or sync access', async t => {
+  const f = await setup(t);
+  const { admin, base, code, enroll, get, write } = f;
+  const bind = (headers: Headers) => write(code + '/bind', local, headers);
+  const member = await enroll('member', false, false);
+  const global = await enroll('global', true, false);
+  const creator = await enroll('creator', false, true);
+  const full = await enroll('full', true, true);
+  const alias = await ok<{ token: string }>(write('/tokens', { kind: 'write_key', projects: [f.project.id] }));
+  const tv = await ok<{ token: string }>(write('/tokens', { kind: 'tv', projects: [f.project.id] }));
+  const paired = await write('/auth/tv/redeem', { ticket: tv.token }, { Origin: f.origin });
+  const tvHeaders = { Cookie: paired.headers.get('set-cookie')!.split(';')[0], Origin: f.origin,
+    'X-Braidwall-CSRF': (await paired.json() as { csrf: string }).csrf };
+  const key = { Authorization: `Bearer ${alias.token}`, 'X-Braidwall-Actor': 'full' };
+  for (const auth of [{}, await f.login('viewer'), tvHeaders, key, member.headers, global.headers, creator.headers]) {
+    await denied(bind(auth));
+    await denied(get(code + '/binding', auth));
+  }
+  await denied(bind({ Cookie: admin.Cookie }));
+  await denied(get(code + '/binding', full.headers));
+  await denied(get(settings, full.headers));
+  await denied(write(settings, {}, full.headers, 'PATCH'));
+  await denied(write(code + '/binding', {}, full.headers, 'PATCH'));
+  await denied(write(code + '/bind', { ...local, projectId: 'other' }, full.headers), 400);
+  await denied(write(code + '/bind', { ...local, repositoryId: 'old' }, full.headers), 400);
+  await denied(write(code + '/bind', { provider: 'git', remote: 'https://example.invalid/a/b.git' }, full.headers), 422);
+  assert.deepEqual(await ok(get(code + '/binding')), { binding: null });
+  const profile = (version: number, change: object) => ok(write('/actors/' + full.id, { expectedVersion: version, ...change }, admin, 'PATCH'));
+  await profile(1, { canCreateProjects: false });
+  await denied(bind(full.headers));
+  await profile(2, { canCreateProjects: true });
+  const { binding } = await ok<CodeBindingResult>(bind(full.headers));
+  assert.equal(binding?.repository, 'notes');
+  assert.ok(binding?.managed);
+  assert.deepEqual(await ok(bind(full.headers)), { binding });
+  assert.equal((await ok<CodeStatus>(get(code + '/status', member.headers))).repositoryId, binding.repositoryId);
+  await denied(write(code + '/bind', { ...local, repository: 'different' }, full.headers), 409);
+  await denied(write(code + '/binding', { expectedRepositoryId: binding.repositoryId, binding: null }, full.headers, 'PATCH'));
+  await profile(3, { revoked: true });
+  await denied(bind(full.headers), 401);
+  await ok(write(base, { expectedVersion: 1 }, admin, 'DELETE'));
+  await denied(bind(admin), 404);
+  await denied(get(code + '/binding'), 404);
+});
+
+test('administrator can bind, change and clear without leaking pinned links across repositories', async t => {
+  const { base, code, get, write, admin } = await setup(t);
+  const { binding } = await ok<CodeBindingResult>(write(code + '/bind', local));
+  assert.ok(binding);
+  const change = (expectedRepositoryId: string, binding: object | null) =>
+    write(code + '/binding', { expectedRepositoryId, binding }, admin, 'PATCH');
+  const links = (id: string) => get(code + '/links?repositoryId=' + id);
+  const codeRefs = [{ path: 'private-file.ts', revision: 'a'.repeat(64) }];
+  const item = await ok<NowItem>(write(base + '/now/start', {
+    slug: 'task', title: 'Task', codeRefs, codeRepositoryId: binding.repositoryId,
+  }));
+  assert.deepEqual(await ok<CodeLink[]>(links(binding.repositoryId)), [{ target: 'run', id: item.runId, refs: codeRefs }]);
+  const { binding: replacement } = await ok<CodeBindingResult>(change(binding.repositoryId, { ...local, repository: 'new' }));
+  assert.ok(replacement);
+  assert.notEqual(replacement.repositoryId, binding.repositoryId);
+  await denied(change(binding.repositoryId, null), 409);
+  await denied(links(binding.repositoryId), 409);
+  await denied(write(base + '/now/' + item.runId, {
+    expectedVersion: item.version, codeRefs, codeRepositoryId: binding.repositoryId,
+  }, admin, 'PATCH'), 409);
+  assert.deepEqual(await ok(links(replacement.repositoryId)), []);
+  assert.deepEqual(await ok(change(replacement.repositoryId, null)), { binding: null });
+  await denied(get(code + '/status'), 404);
+  assert.deepEqual(await ok(get(code + '/binding')), { binding: null });
+});
+
+test('index settings are versioned and a site origin is not a repository URL or credential', async t => {
+  const { admin, get, write } = await setup(t);
+  const current = await ok<CodeIndexSettings>(get(settings));
+  const update = { expectedVersion: current.version, pollSeconds: 90, workspaceTtlSeconds: 3600, gitOrigins: ['https://git.example.invalid'] };
+  const save = (body: object) => write(settings, body, admin, 'PATCH');
+  for (const bad of ['http://example.invalid', 'https://user@example.invalid', 'https://example.invalid/path']) {
+    await denied(save({ ...update, gitOrigins: [bad] }), 400);
+  }
+  await denied(save({ ...update, pollSeconds: 29 }), 400);
+  const saved = await ok<CodeIndexSettings>(save(update));
+  assert.equal(saved.pollSeconds, 90);
+  assert.deepEqual(saved.gitOrigins, update.gitOrigins);
+  await denied(save({ ...update, gitOrigins: [] }), 409);
+  assert.deepEqual(await ok(get(settings)), saved);
+});

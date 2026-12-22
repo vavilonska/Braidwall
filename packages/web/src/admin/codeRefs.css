@@ -1,0 +1,7 @@
+.adm-root .adm-code-refs { border-top: 1px solid var(--line); }
+.adm-code-refs legend { padding-right: 8px; }
+.adm-code-refs .adm-stack.adm-code-row { gap: 8px; }
+.adm-code-row + .adm-code-row { border-top: 1px solid var(--line); padding-top: 12px; }
+.adm-code-row .adm-toolbar { align-items: flex-end; }
+.adm-code-row input { font-family: ui-monospace, Consolas, monospace; }
+.adm-code-refs .adm-toolbar:empty { display: none; }

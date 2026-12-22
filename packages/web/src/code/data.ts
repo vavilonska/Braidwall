@@ -17,11 +17,14 @@ export function failureText(status: number) {
 }
 
 type ReadState<T> = { key: string; value?: T; pending: boolean; error?: number };
-export type ReadResult<T> = Omit<ReadState<T>, 'key'> & { reload: () => void };
+export type ReadResult<T> = Omit<ReadState<T>, 'key'> & { reload: () => void; invalidate: () => void };
 export type MapPage = Omit<ReadState<CodeMap>, 'key'> & { more: () => void };
 
 export function useAdminRead<T>(path?: string, version?: number): ReadResult<T> {
-  const key = path ? `${path}/${version ?? ''}` : '';
+  // Polling keeps the current view. A changed binding must drop it immediately,
+  // even when the project, board version and revision have not changed.
+  const [generation, invalidate] = useReducer(n => n + 1, 0);
+  const key = path ? `${path}/${version ?? ''}/${generation}` : '';
   const [state, setState] = useState<ReadState<T>>({ key, pending:!!path });
   const [attempt, reload] = useReducer(n => n + 1, 0);
   useEffect(() => {
@@ -39,7 +42,7 @@ export function useAdminRead<T>(path?: string, version?: number): ReadResult<T> 
     });
     return () => controller.abort();
   }, [path, key, attempt]);
-  return { ...(state.key === key ? state : { pending:!!path }), reload };
+  return { ...(state.key === key ? state : { pending:!!path }), reload, invalidate };
 }
 
 interface Page extends ReadState<CodeMap> { offset: number }

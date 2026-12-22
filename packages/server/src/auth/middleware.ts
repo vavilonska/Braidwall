@@ -39,11 +39,16 @@ function bearer(c: Context<Env>, { db, limit }: Services, authorization: string,
   return { role: 'write_key', key, actor, grantId, displayName, projects: JSON.parse(String(grant.projects)) };
 }
 
+const publicAccess = "SELECT 1 FROM site_access WHERE id=1 AND mode='open'";
+
 // Re-resolve the actual credential in the board's transaction. A session or
 // bearer that expired while waiting must not fall back to anonymous access.
 export function currentPrincipal(c: Context<Env>, services: Services): Principal {
   const previous = c.get('principal');
-  if (previous.role === 'open') return previous;
+  if (previous.role === 'open') {
+    if (!services.db.prepare(publicAccess).get()) fail(401, 'Authentication failed');
+    return previous;
+  }
   const current = previous.sessionId
     ? lookupSession(c, services, sessionCookie(c)!)
     : bearer(c, services, c.req.header('Authorization')!, previous);
@@ -74,10 +79,11 @@ export function middleware(services: Services) {
     if (identify(c)) fail(400, 'Mixed credentials');
     await next();
   };
+  const open = services.db.prepare(publicAccess);
   function identity(c: Context<Env>): Principal | undefined {
     const principal = identify(c);
     if (principal) return principal;
-    if (services.config.open) return { role: 'open', projects: null, key: 'open' };
+    if (open.get()) return { role: 'open', projects: null, key: 'open' };
   }
   const required: MiddlewareHandler<Env> = async (c, next) => {
     const p = identity(c);

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { id } from '@braidwall/shared';
+import { codeBind, id } from '@braidwall/shared';
 import { validateGitSource } from './git.ts';
 
 const file = z.string().trim().min(1).optional();
@@ -9,6 +9,8 @@ const git = z.strictObject({
   remote: z.string().min(1), branch: z.string().min(1), sshKeyFile: file, knownHostsFile: file,
   username: z.string().min(1).optional(), tokenFile: file, caFile: file,
 });
+const credentials = git.pick({ username: true, tokenFile: true, caFile: true })
+  .extend({ projectId: id, remote: codeBind.shape.remote.unwrap() });
 const webUrl = z.url().refine(value => {
   const url = new URL(value);
   return !url.username && !url.password && !url.search && !url.hash &&
@@ -21,13 +23,14 @@ const repo = z.strictObject({
 });
 const config = z.strictObject({
   repositories: z.array(repo).max(512),
+  bindingCredentials: z.array(credentials).optional(),
   pollSeconds: z.int().min(30).max(86400).default(300),
   workspaceTtlSeconds: z.int().min(60).max(604800).default(86400),
 });
 export type RepositoryConfig = z.infer<typeof repo>;
 export type IndexerConfig = z.infer<typeof config>;
 
-/** The indexer, not a checked-out file or an MCP caller, selects every source. */
+/** Operator-controlled sources and optional, exact HTTPS credential mappings. */
 export function loadConfig(path: string): IndexerConfig {
   const data = config.parse(JSON.parse(readFileSync(path, 'utf8')));
   const projects = new Set<string>();
@@ -49,6 +52,16 @@ export function loadConfig(path: string): IndexerConfig {
       }
       validateGitSource(r.git);
     }
+  }
+  const mappings = new Set<string>();
+  for (const entry of data.bindingCredentials ?? []) {
+    const key = `${entry.projectId}\0${entry.remote}`;
+    if (mappings.has(key)) throw new Error('Duplicate binding credentials');
+    mappings.add(key);
+    for (const field of ['tokenFile', 'caFile'] as const) {
+      if (entry[field]) entry[field] = resolve(dirname(path), entry[field]);
+    }
+    validateGitSource({ ...entry, branch: 'main' });
   }
   return data;
 }

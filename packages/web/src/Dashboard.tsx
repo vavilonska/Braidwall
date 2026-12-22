@@ -159,6 +159,7 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
 export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut, error }: DashboardProps) {
   const { connection, controls } = useLiveBoard(identity, invalidate);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [bindingVersion, setBindingVersion] = useState(0);
   const [choice, chooseView] = useState<View | null>(identity.role === 'tv_session' ? 'tv' : null);
   const small = useSyncExternalStore(subscribeWidth, () => narrow.matches);
   const view = choice ?? (small ? 'feed' : 'wall');
@@ -204,7 +205,7 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
         onAdmin={settings} onLogin={onLogin} onLogout={onLogout} signingOut={signingOut}/>
       {error && <p className="global-error" role="alert">{error}</p>}
       {signingOut ? <main className="empty limit" role="status">正在退出登录…</main>
-        : board ? <ProjectBoard key={board.project.id} board={board} projects={projects} switchTo={refresh}
+        : board ? <ProjectBoard key={`${board.project.id}/${bindingVersion}`} board={board} projects={projects} switchTo={refresh}
         view={view} chooseView={chooseView} filters={filters} filter={filter} activeCount={activeCount} manage={manage}/>
         : <main className="empty limit">
           <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
@@ -212,6 +213,7 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
         </main>}
       {view !== 'tv' && <div className="mobile-switch"><ViewSwitch view={view} setView={chooseView} admin={admin}/></div>}
       {admin && editor && <AdminDrawer board={board} projects={projects} refresh={refresh}
+        onBindingChanged={() => setBindingVersion(v => v + 1)}
         onClose={() => setEditor(null)} start={editor.target}/>}
     </div>
   </ServerClock>;

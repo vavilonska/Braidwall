@@ -3,7 +3,7 @@ import { Copy, KeyRound } from 'lucide-react';
 import type { Grant, ManagedActor, Project } from '@braidwall/shared';
 import { api, ApiError } from '../api.ts';
 import { PasswordField } from '../controls.tsx';
-import { Palette } from './Fields.tsx';
+import { Icons, Palette } from './Fields.tsx';
 import { Collection, Confirm, RemoteList, text, useAdmin } from './common.tsx';
 
 const origins = { admin: '管理员', actor: '自主登记', key: 'Write Key 别名', snapshot: '快照历史署名' };
@@ -43,7 +43,15 @@ export function ProjectFields({ projects, current, assigned, permissions, onChan
       <input type="checkbox" name="canCreateProjects" checked={canCreateProjects}
         onChange={e => onChange({ allProjects, canCreateProjects: e.target.checked })}/>允许创建项目（与项目范围独立）
     </label>}
+    {onChange && allProjects && canCreateProjects && <p className="adm-info">
+      两项权限同时启用时，登记署名可为尚未绑定的项目直接绑定仓库。只有管理员可以换绑或解绑。
+    </p>}
   </fieldset>;
+}
+
+function ActorIcon({ initial }: { initial: ManagedActor['icon'] }) {
+  const [icon, setIcon] = useState(initial);
+  return <Icons label="署名图标" value={icon} set={setIcon}/>;
 }
 
 function ActorProjects({ actor, projects }: { actor: ManagedActor; projects: Project[] }) {
@@ -70,7 +78,7 @@ export function Actors({ projects }: { projects: Project[] }) {
           run(async () => {
             const color = change !== 'revoke' && text(change, 'color');
             const value = change === 'revoke' ? { revoked: true } : {
-              name: text(change, 'name'),
+              name: text(change, 'name'), icon: text(change, 'icon'),
               ...(color !== actor.color.toLowerCase() && { color }),
               ...(actor.origin === 'actor' && scope(change)),
             };
@@ -97,6 +105,7 @@ export function Actors({ projects }: { projects: Project[] }) {
           <fieldset className="adm-stack" disabled={!editable}>
             <label>显示名<input required name="name" maxLength={80} defaultValue={actor.name}/></label>
             <Palette initial={actor.color} name="署名颜色"/>
+            {editable && <ActorIcon initial={actor.icon}/>}
           </fieldset>
           {actor.origin === 'actor' && <fieldset disabled={!editable}><ActorProjects actor={actor} projects={projects}/></fieldset>}
           {editable ? <div className="adm-actions">
@@ -231,7 +240,7 @@ export function Grants({ projects, current }: { projects: Project[]; current?: s
     <h3>授权记录 · {rows.length}</h3>
     <div className="adm-list">
       {rows.map(grant => {
-        const state = grant.revoked ? '已吊销' : grant.kind === 'tv' && grant.usesCount ? '已配对'
+        const state = grant.revoked ? '已吊销' : grant.kind === 'tv' && grant.usesCount ? '已兑换'
           : grant.expiresAt <= Date.now() ? '已过期' : grant.maxUses !== null && grant.usesCount >= grant.maxUses ? '已用尽' : '可用';
         return <div className="adm-row" key={grant.id}>
           <div className="adm-grow">
@@ -240,6 +249,7 @@ export function Grants({ projects, current }: { projects: Project[]; current?: s
               {grant.canCreateProjects && ' · 允许创建项目'}</p>
             <p className="adm-info">{grant.kind === 'tv' ? '票据' : '凭据'}到期：{new Date(grant.expiresAt).toLocaleString()}
               {grant.kind === 'join' && ` · 已登记 ${grant.usesCount} / ${grant.maxUses ?? '不限'}`}</p>
+            {grant.kind === 'tv' && !!grant.usesCount && !grant.revoked && <p className="adm-info">兑换记录不代表设备仍在线。</p>}
             <code className="adm-info">{grant.id}</code>
           </div>
           {!grant.revoked && <Confirm label="吊销" title={`吊销 ${kinds[grant.kind]}`} onConfirm={() => run(async () => {
@@ -248,7 +258,7 @@ export function Grants({ projects, current }: { projects: Project[]; current?: s
             if (issue?.grant.id === grant.id) setIssue(undefined);
           }, '授权已吊销')}>
             <p>授权 ID：<code>{grant.id}</code></p>
-            {grant.kind === 'tv' ? '已配对的副屏会立即断开，未兑换的链接也将失效。' : grant.kind === 'join' ? '此凭据将不能再登记新署名，不影响已登记的署名。' : '使用该密钥的所有别名都将失去访问权限。'}
+            {grant.kind === 'tv' ? '此票据及其已兑换的副屏会话将立即失效。' : grant.kind === 'join' ? '此凭据将不能再登记新署名，不影响已登记的署名。' : '使用该密钥的所有别名都将失去访问权限。'}
           </Confirm>}
         </div>;
       })}
@@ -279,7 +289,8 @@ export function Password() {
     <input type="hidden" name="username" autoComplete="username" value={role}/>
     <PasswordField label="新密码" name="password" autoComplete="new-password" required minLength={8} maxLength={256}/>
     <PasswordField label="确认新密码" name="repeat" autoComplete="new-password" required minLength={8} maxLength={256}/>
-    <p className="adm-info">{role === 'admin' ? '修改后所有管理员会话将失效，包括当前会话。请使用新密码重新登录。' : '修改后所有只读访客会话将失效。'}</p>
+    <p className="adm-info">{role === 'admin' ? '修改后所有管理员会话将失效，包括当前会话。请使用新密码重新登录。'
+      : '修改后所有访客会话将失效。尚未保存站点访问策略时，首次设置口令会启用访客登录。已在「站点访问」停用的登录不会自动恢复。'}</p>
     <button type="submit" className="primary">修改{role === 'admin' ? '管理员' : '访客'}密码</button>
   </form>;
 }

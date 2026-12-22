@@ -24,7 +24,7 @@ body:has(dialog[open]) {overflow:hidden;}
 .sheet-header h2 svg {color:var(--accent);}
 [data-mode=dark] .sheet-header {background:#1d1c1980;}
 .bw-dialog-body {padding:var(--gutter);min-height:0;overflow-y:auto;overscroll-behavior:contain;}
-.drawer .bw-dialog-body {padding:0;overflow:hidden;flex:1;}
+.drawer > .bw-dialog-body {padding:0;overflow:hidden;flex:1;}
 .bw-between {display:flex;align-items:center;justify-content:space-between;gap:10px;}
 .bw-between code {min-width:0;overflow-wrap:anywhere;}
 .bw-detail .state .cut,.bw-detail .credits .cut {white-space:normal;overflow-wrap:anywhere;max-width:100%;}

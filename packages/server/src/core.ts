@@ -12,6 +12,7 @@ export type Config = {
 export interface Hub {
   publish(projectId: string, boardVersion: number): void;
   revoke(sessionIds: string[]): void;
+  revokeRole(role: Identity['role']): void;
   close(): void;
 }
 export type Services = { db: DatabaseSync; config: Config; hub: Hub; limit: RateLimiter };

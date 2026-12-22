@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { id } from '@braidwall/shared';
+import { id, type Identity } from '@braidwall/shared';
 import { fail, type Env, type Hub, type Services } from './core.ts';
 
 const encoder = new TextEncoder();
@@ -12,6 +12,7 @@ function message(projectId: string, boardVersion: number) {
 
 interface Subscription {
   projectId: string;
+  role: Identity['role'];
   sessionId?: string;
   expiresAt?: number;
   signal: AbortSignal;
@@ -58,7 +59,7 @@ class StreamHub implements Hub {
     client.controller.enqueue(data);
   }
 
-  subscribe(options: Pick<Subscription, 'projectId' | 'sessionId' | 'expiresAt' | 'signal'>, version: number) {
+  subscribe(options: Pick<Subscription, 'projectId' | 'role' | 'sessionId' | 'expiresAt' | 'signal'>, version: number) {
     if (this.closed) fail(503, 'Stream unavailable');
     if (this.clients.size >= 256) fail(429, 'Too many streams');
     if (options.sessionId) {
@@ -104,6 +105,12 @@ class StreamHub implements Hub {
     }
   }
 
+  revokeRole(role: Identity['role']) {
+    for (const client of this.clients) {
+      if (client.role === role) this.end(client, revoked);
+    }
+  }
+
   close() {
     this.closed = true;
     this.onClose?.();
@@ -132,7 +139,7 @@ export function registerStream(app: Hono<Env>, { db, hub }: Services) {
     if (c.req.method === 'HEAD') return c.body(null);
     const expiresAt = sessionId ? Number(db.prepare('SELECT expires_at FROM sessions WHERE id=?').get(sessionId)?.expires_at) : undefined;
     if (sessionId && !expiresAt) fail(401, 'Authentication failed');
-    const stream = hub.subscribe({ projectId, sessionId, expiresAt, signal: c.req.raw.signal }, Number(row.board_version));
+    const stream = hub.subscribe({ projectId, role, sessionId, expiresAt, signal: c.req.raw.signal }, Number(row.board_version));
     return c.body(stream, 200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
       'X-Accel-Buffering': 'no', 'Content-Encoding': 'identity',

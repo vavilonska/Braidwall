@@ -29,7 +29,9 @@ export function StatusField({ project, value, onChange }: {
   </fieldset>;
 }
 
-export function Icons({ value, set }: { value: Lane['icon']; set: (icon: Lane['icon']) => void }) {
+export function Icons({ value, set, label = '泳道图标' }: {
+  value: Lane['icon']; set: (icon: Lane['icon']) => void; label?: string;
+}) {
   const keys = Object.keys(laneIcons) as Lane['icon'][];
   const selected = keys.indexOf(value);
   // Small phones use a centred five-plus-four layout. Move the same surface
@@ -38,7 +40,7 @@ export function Icons({ value, set }: { value: Lane['icon']; set: (icon: Lane['i
     '--position':selected, '--compact-col':selected < 5 ? selected : selected - 4.5,
     '--compact-row':selected < 5 ? 0 : 1,
   } as React.CSSProperties;
-  return <fieldset className="field"><legend>泳道图标
+  return <fieldset className="field"><legend>{label}
     <span className="icon-label" aria-live="polite">{laneIcons[value][1]}</span>
   </legend>
     <input type="hidden" name="icon" value={value}/>

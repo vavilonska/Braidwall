@@ -8,11 +8,15 @@ import { Projects, Lanes, Nodes, Runs } from './admin/Records.tsx';
 import { Actors, Grants, Password } from './admin/Access.tsx';
 import { Requests, useRequests } from './admin/Requests.tsx';
 import { Snapshots } from './admin/Snapshots.tsx';
+import { SiteAccess } from './admin/SiteAccess.tsx';
+import { IndexSettings } from './admin/IndexSettings.tsx';
+import { RepositoryManager } from './code/Binding.tsx';
 
 const groups = [
   ['看板内容', ['项目', '泳道', '节点', 'NOW']],
   ['成员与权限', ['署名', '申请', '授权']],
-  ['系统', ['快照', '密码']],
+  ['代码地图', ['仓库', '索引设置']],
+  ['系统', ['站点访问', '快照', '密码']],
 ] as const;
 type Section = typeof groups[number][1][number];
 export type EditorTarget =
@@ -22,9 +26,9 @@ export type EditorTarget =
   | { section: 'NOW'; item?: NowItem };
 export type Manage = (target: EditorTarget) => void;
 
-export function AdminDrawer({ board, projects, refresh, onClose, start }: {
+export function AdminDrawer({ board, projects, refresh, onBindingChanged, onClose, start }: {
   board: Board | null; projects: Project[]; refresh: (projectId?: string) => void;
-  onClose: () => void; start: EditorTarget;
+  onBindingChanged: () => void; onClose: () => void; start: EditorTarget;
 }) {
   const [section, setSection] = useState<Section>(start.section);
   const [initial, setInitial] = useState<{ project?: string; target: EditorTarget } | null>(
@@ -67,6 +71,8 @@ export function AdminDrawer({ board, projects, refresh, onClose, start }: {
       case '署名': return <Actors projects={projects}/>;
       case '申请': return <Requests projects={projects} {...inbox}/>;
       case '授权': return <Grants projects={projects} current={board?.project.id}/>;
+      case '站点访问': return <SiteAccess/>;
+      case '索引设置': return <IndexSettings/>;
       case '密码': return <Password/>;
     }
     if (!board) return <p className="adm-empty">请先创建项目，或在看板中选择一个未归档的项目。</p>;
@@ -77,10 +83,11 @@ export function AdminDrawer({ board, projects, refresh, onClose, start }: {
       case '节点': return <Nodes board={board} initial={record?.section === '节点' ? record.item : undefined}
         startNew={record?.section === '节点' && record.create}/>;
       case 'NOW': return <Runs board={board} initial={record?.section === 'NOW' ? record.item : undefined}/>;
+      case '仓库': return <RepositoryManager project={board.project} onChanged={onBindingChanged}/>;
       case '快照': return <Snapshots board={board}/>;
     }
   }
-  const scoped = ['泳道', '节点', 'NOW', '快照'].includes(section);
+  const scoped = ['泳道', '节点', 'NOW', '仓库', '快照'].includes(section);
   const extra = !groups[0][1].some(name => name === section);
   return <Modal title="管理看板" drawer onClose={onClose}>
     <AdminContext.Provider value={{ run, refresh, clearNotice }}>

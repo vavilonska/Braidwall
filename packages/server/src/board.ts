@@ -52,6 +52,9 @@ async function mutate(c: Context<Env>, services: Services, operation: string, pe
   if (Object.hasOwn(body, 'codeRefs') && ['now.start', 'now.patch', 'now.finish', 'node.create', 'node.patch'].includes(operation)) {
     const refs = codeRefs.parse(body.codeRefs);
     const { repositoryId } = await resolveRepository(c, services, pid);
+    if (body.codeRepositoryId !== undefined && id.parse(body.codeRepositoryId) !== repositoryId) {
+      fail(409, 'Code repository changed');
+    }
     code = { repositoryId, refs };
   }
   const header = c.req.header('Idempotency-Key');
@@ -65,7 +68,10 @@ async function mutate(c: Context<Env>, services: Services, operation: string, pe
   }
   // Only the opaque fingerprint covers refs. Public payload schemas, receipts,
   // errors, streams and snapshots never receive the private field.
-  if (code) delete body.codeRefs;
+  if (code) {
+    delete body.codeRefs;
+    delete body.codeRepositoryId;
+  }
   const result = transaction(db, () => {
     const principal = currentPrincipal(c, services);
     authorize(principal, access);

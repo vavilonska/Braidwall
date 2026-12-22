@@ -27,7 +27,9 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
     headers.set('Content-Type', 'application/json');
     if (current?.identity.csrf) headers.set('X-Braidwall-CSRF', current.identity.csrf);
   }
-  const timeout = AbortSignal.timeout(30_000);
+  const finishing = method === 'POST' && path.endsWith('/code/sync') && body !== null && typeof body === 'object'
+    && 'action' in body && body.action === 'finish';
+  const timeout = AbortSignal.timeout(finishing ? 155_000 : 30_000);
   const response = await fetch(`/api/v1${path}`, {
     method, headers, body: JSON.stringify(body), cache: 'no-store',
     mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
