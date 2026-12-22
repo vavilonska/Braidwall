@@ -5,7 +5,7 @@ import { codeRefs, id, idemKey, slug, type Project } from '@braidwall/shared';
 import { materializeAlias } from './auth.ts';
 import { currentPrincipal } from './auth/middleware.ts';
 import { resolveRepository } from './code.ts';
-import { codePermissions, type LinkUpdate } from './domain/code.ts';
+import { codeActor, type LinkUpdate } from './domain/code.ts';
 import { fail, transaction, type Env, type Principal, type Services } from './core.ts';
 import {
   advanceRun, createProject, deleteLane, deleteNode, patchProject, writeLane, writeNode, writeRun, type Write,
@@ -73,7 +73,7 @@ async function mutate(c: Context<Env>, services: Services, operation: string, pe
     const actorId = admin ? 'admin' : principal.actor!.id;
     if (creating && !admin && header === undefined) fail(400, 'Idempotency-Key required');
     const project = perform ? accessible(services, principal, pid, metadata) : undefined;
-    if (code) codePermissions(db, principal, pid, code.repositoryId);
+    if (code) codeActor(principal);
     if (header !== undefined) {
       const replay = db.prepare(`SELECT request_hash,response FROM board_requests
         WHERE principal_key=? AND project_id=? AND operation=? AND idem_key=?`).get(principal.key, pid, operation, header);

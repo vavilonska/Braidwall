@@ -5,7 +5,7 @@ import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { buffer } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
 import {
-  boardSchema, snapshotSchema, type Actor, type CodeAccess, type CodeLink, type CodeMap, type CodePermission,
+  boardSchema, snapshotSchema, type Actor, type CodeLink, type CodeMap, type CodePermission,
   type CodeStatus, type Lane, type NowItem, type Project, type WallNode,
 } from '@braidwall/shared';
 import { configuration } from '../src/config.ts';
@@ -64,7 +64,7 @@ async function gateway(t: TestContext) {
     if (operation === 'status') return send({
       repositoryId: upstream.repositoryId, repository: 'isolated', provider: 'local', branch: 'local', revision,
       workspace: envelope.input.workspace, state: 'ready', files: 1, symbols: 1, edges: 0, scip: 0, versions: [],
-      stats: { queries: 0, hits: 0, tokens: 0, fallbacks: 0, reportedFallbacks: 0 }, permissions: all, error: 'diagnostic-secret',
+      stats: { queries: 0, hits: 0, tokens: 0, fallbacks: 0, reportedFallbacks: 0 }, permissions: [], error: 'diagnostic-secret',
     });
     if (envelope.repositoryId !== upstream.repositoryId) return send({}, 409);
     if (operation === 'map') return send({ revision, indexedAt: 100, nodes: [{ id: 'a', name: 'a', kind: 'function', line: 1, end: 1,
@@ -99,13 +99,10 @@ async function gateway(t: TestContext) {
     return { id: result.actor.id, headers: { Authorization: `Bearer ${result.token}` } };
   };
   const { id: actorId, headers: actor } = await enroll('author');
-  const access = () => json<CodeAccess>(get(code + '/access', admin));
-  const patch = (expectedVersion: number, grants: unknown, repositoryId = upstream.repositoryId) =>
-    write(code + '/access', { expectedVersion, grants, repositoryId }, admin, 'PATCH');
-  const grant = (expectedVersion: number, permissions: CodePermission[] = ['code.read']) =>
-    json<CodeAccess>(patch(expectedVersion, [{ actorId, permissions }]));
+  const profile = (expectedVersion: number, changes: object) =>
+    json(write('/actors/' + actorId, { expectedVersion, ...changes }, admin, 'PATCH'));
   const links = (headers: Headers = actor) => json<CodeLink[]>(get(code + '/links', headers));
-  return { ...f, project, p, code, admin, actor, actorId, get, write, create, token, enroll, access, patch, grant, links,
+  return { ...f, project, p, code, admin, actor, actorId, get, write, create, token, enroll, profile, links,
     webhookKey, upstream, requests, deliveries };
 }
 
@@ -129,91 +126,76 @@ test('no implicit endpoint or credentials, no public HTTP or credential-bearing 
   assert.deepEqual(board.now, []);
 });
 
-test('board visibility and aliases grant no code permissions; ACL binds enrolled actors and the current repository', async t => {
+test('only admins and enrolled actors in the active board scope can use its current code map', async t => {
   const f = await gateway(t);
-  const { admin, actor, actorId, p, code, get, write, patch, upstream } = f;
+  const { admin, actor, actorId, p, code, get, write, upstream } = f;
   const viewer = await f.login('viewer');
   const tv = await write('/auth/tv/redeem', { ticket: (await f.token('tv')).token }, { Origin: f.origin });
   assert.equal(tv.status, 200);
   const key = { Authorization: `Bearer ${(await f.token('write_key')).token}`, 'X-Braidwall-Actor': 'author' };
-  const alias = await json<NowItem>(write(p + '/now/start', { title: 'Alias', slug: 'alias' }, key));
-  const readers: Headers[] = [{}, viewer, { Cookie: tv.headers.get('set-cookie')!.split(';')[0] }, key, actor];
+  await json(write(p + '/now/start', { title: 'Alias', slug: 'alias' }, key));
+  const readers: Headers[] = [{}, viewer, { Cookie: tv.headers.get('set-cookie')!.split(';')[0] }, key];
   await tv.body?.cancel();
   for (const headers of readers) {
     assert.equal((await json<{ project: Project }>(get(p + '/board', headers))).project.id, f.project.id);
     await denied(get(code + '/status', headers), 403);
     await denied(get(code + '/links', headers), 403);
-    await denied(get(code + '/access', headers), 403);
+    await denied(write(code + '/explore', { query: 'a', source: true }, headers), 403);
+    await denied(write(code + '/sync', { action: 'refresh' }, headers), 403);
   }
-  await denied(write(code + '/access', { repositoryId: 'repo-a', grants: [], expectedVersion: 0 }, actor, 'PATCH'), 403);
+  await denied(get(code + '/access', admin), 404);
+  await denied(write(code + '/access', { repositoryId: 'repo-a', grants: [], expectedVersion: 0 }, admin, 'PATCH'), 404);
   await denied(write(code + '/map', { view: 'files' }, { Cookie: admin.Cookie }), 403);
   await denied(write(p + '/now/start', { title: 'Alias', slug: 'other', codeRefs: [first] }, key), 403);
-  assert.deepEqual(f.requests, []);
-  assert.deepEqual(await f.access(), { repositoryId: 'repo-a', grants: [], version: 0 });
-  assert.deepEqual((await json<CodeStatus>(get(code + '/status', admin))).permissions, all);
-  const outside = await f.create('outside');
-  const foreign = await f.enroll('foreign', [outside.id]);
-  const valid = { actorId, permissions: ['code.read'] };
-  for (const grants of [
-    [valid, valid], [{ actorId, permissions: ['code.read', 'code.read'] }],
-    [{ actorId, permissions: ['code.sync'] }], [{ actorId, permissions: ['code.source'] }],
-    ...[foreign.id, 'author', alias.submittedBy, 'admin'].map(id => [{ ...valid, actorId: id }]),
-  ]) await denied(patch(0, grants), 400);
-  assert.deepEqual(await f.grant(0), { repositoryId: 'repo-a', version: 1, grants: [valid] });
-  await denied(patch(0, []), 409);
-  await denied(get(`/projects/${outside.id}/code/status`, actor), 403);
-  const status = await json<CodeStatus>(get(code + '/status?workspace=review', actor));
-  assert.deepEqual(status.permissions, ['code.read']);
-  assert.doesNotMatch(status.error!, /diagnostic-secret/);
-  assert.deepEqual(f.requests.at(-1), { pid: f.project.id, operation: 'status', envelope: { actorId, source: false, input: { workspace: 'review' } } });
-  upstream.repositoryId = 'repo-b';
-  await denied(get(code + '/status', actor), 403);
-  await denied(get(code + '/links', actor), 403);
-  await denied(patch(1, [valid], 'repo-a'), 409);
-  assert.deepEqual(await f.access(), { repositoryId: 'repo-b', grants: [], version: 0 });
   const dynamic = await f.enroll('dynamic', [], { allProjects: true });
-  await json(patch(0, [{ actorId: dynamic.id, permissions: ['code.read'] }]));
+  const outside = await f.create('outside');
+  const other = `/projects/${outside.id}/code`;
+  await denied(get(other + '/status', actor), 403);
+  await denied(get(other + '/links', actor), 403);
+  await denied(write(other + '/map', { view: 'files' }, actor), 403);
+  await denied(write(other + '/explore', { query: 'a', source: true }, actor), 403);
+  await denied(write(other + '/sync', { action: 'refresh' }, actor), 403);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual((await json<CodeStatus>(get(code + '/status', admin))).permissions, all);
+  const status = await json<CodeStatus>(get(code + '/status?workspace=review', actor));
+  assert.deepEqual(status.permissions, all);
+  assert.doesNotMatch(status.error!, /diagnostic-secret/);
+  assert.deepEqual(f.requests.at(-1), { pid: f.project.id, operation: 'status', envelope: { actorId, source: true, input: { workspace: 'review' } } });
+  assert.deepEqual((await json<CodeStatus>(get(other + '/status', dynamic.headers))).permissions, all);
+  upstream.repositoryId = 'repo-b';
+  assert.equal((await json<CodeStatus>(get(code + '/status', actor))).repositoryId, 'repo-b');
   assert.equal((await json<CodeStatus>(get(code + '/status', dynamic.headers))).repositoryId, 'repo-b');
   await json(write(p, { expectedVersion: 1 }, admin, 'DELETE'));
   for (const headers of [admin, dynamic.headers]) await denied(get(code + '/status', headers), 404);
-  await denied(get(code + '/access', admin), 404);
 });
 
-test('map, explore and sync verify the true subject, independent permissions and bounded inputs', async t => {
+test('map, explicit source excerpts and sync share the enrolled project identity and enforce input limits', async t => {
   const f = await gateway(t);
-  const { actor, actorId, code, write, grant } = f;
-  await grant(0);
+  const { actor, actorId, code, write } = f;
   const query = { view: 'calls', workspace: 'review' };
   const map = await json<CodeMap>(write(code + '/map', query, actor));
   assert.equal(map.nodes[0].name, 'a');
-  assert.equal(map.nodes[0].signature, undefined);
-  assert.equal(map.nodes[0].doc, undefined);
-  assert.deepEqual(f.requests.at(-1)?.envelope, { actorId, repositoryId: 'repo-a', source: false, input: query });
+  assert.equal(map.nodes[0].signature, 'sensitive signature');
+  assert.equal(map.nodes[0].doc, 'sensitive doc');
+  assert.deepEqual(f.requests.at(-1)?.envelope, { actorId, repositoryId: 'repo-a', source: true, input: query });
   const explore = { query: 'where?' };
   await denied(write(code + '/map', { ...query, actorId: 'admin' }, actor), 400);
-  await denied(write(code + '/explore', { ...explore, source: true }, actor), 403);
-  await denied(write(code + '/sync', { action: 'refresh' }, actor), 403);
-  await grant(1, ['code.read', 'code.source']);
-  assert.equal((await json<CodeMap>(write(code + '/map', query, actor))).nodes[0].signature, 'sensitive signature');
-  assert.deepEqual(f.requests.at(-1)?.envelope, { actorId, repositoryId: 'repo-a', source: true, input: query });
   const run = (input: object) => json<{ text: string }>(write(code + '/explore', input, actor));
   assert.equal((await run(explore)).text, 'result');
   assert.equal((await run({ ...explore, source: true })).text, 'body');
-  await denied(write(code + '/sync', { action: 'refresh' }, actor), 403);
-  await grant(2, ['code.read', 'code.sync']);
-  await denied(write(code + '/explore', { ...explore, source: true }, actor), 403);
   const sync = (input: object) => write(code + '/sync', input, actor);
   await denied(sync({ action: 'plan', repositoryId: 'old', files: [] }), 409);
   await denied(sync({ action: 'plan', repositoryId: 'repo-a', files: [{ path: 'dist/vendor.ts', hash: revision }] }), 400);
   await denied(sync({ action: 'upload', ticket: randomUUID(), files: [{ path: 'a.ts', content: '界'.repeat(350_000) }] }), 413);
   assert.deepEqual(await json(sync({ action: 'refresh' })), { queued: true });
-  assert.deepEqual(f.requests.at(-1)?.envelope, { actorId, repositoryId: 'repo-a', source: false, input: { action: 'refresh' } });
+  assert.deepEqual(f.requests.at(-1)?.envelope, { actorId, repositoryId: 'repo-a', source: true, input: { action: 'refresh' } });
 });
 
-test('in-flight reads and writes reauthorize after I/O; removing and restoring board scope never restores a code grant', async t => {
+test('in-flight code operations recheck board scope and restored membership immediately restores access', async t => {
   const f = await gateway(t);
-  const { actor, actorId, admin, code, p, get, write, grant } = f;
-  await grant(0, all);
+  const { actor, code, p, get, write, profile } = f;
+  const remove = (version: number) => profile(version, { allProjects: false, projects: [] });
+  const restore = (version: number) => profile(version, { allProjects: false, projects: [f.project.id] });
   async function during(operation: string, request: () => Promise<Response>, change: () => Promise<unknown>) {
     const entered = Promise.withResolvers<void>();
     const released = Promise.withResolvers<void>();
@@ -232,28 +214,27 @@ test('in-flight reads and writes reauthorize after I/O; removing and restoring b
     }
     return response;
   }
-  await denied(during('map', () => write(code + '/map', { view: 'files' }, actor), () => grant(1)), 403);
+  await denied(during('map', () => write(code + '/map', { view: 'files' }, actor), () => remove(1)), 403);
+  await denied(get(code + '/status', actor), 403);
+  await restore(2);
+  assert.deepEqual((await json<CodeStatus>(get(code + '/status', actor))).permissions, all);
   const start = () => write(p + '/now/start', { slug: 'r', title: 'R', codeRefs: [first] }, actor);
-  await denied(during('status', start, () => json(f.patch(2, []))), 403);
+  await denied(during('status', start, () => remove(3)), 403);
   assert.deepEqual(boardSchema.parse(await json(get(p + '/board'))).now, []);
-  await grant(3);
-  const profile = (expectedVersion: number, changes: object) => json(write('/actors/' + actorId, { expectedVersion, ...changes }, admin, 'PATCH'));
-  await profile(1, { allProjects: false, projects: [] });
-  await denied(get(code + '/status', actor), 403);
-  await profile(2, { allProjects: false, projects: [f.project.id] });
-  await denied(get(code + '/status', actor), 403);
-  assert.deepEqual(await f.access(), { repositoryId: 'repo-a', grants: [], version: 5 });
-  await grant(5);
-  await denied(during('explore', () => write(code + '/explore', { query: 'where?' }, actor), () => profile(3, { revoked: true })), 401);
+  await restore(4);
+  const sync = () => write(code + '/sync', { action: 'refresh' }, actor);
+  await denied(during('status', sync, () => remove(5)), 403);
+  assert.ok(!f.requests.some(request => request.operation === 'sync'));
+  await restore(6);
+  assert.deepEqual(await json(sync()), { queued: true });
+  await denied(during('explore', () => write(code + '/explore', { query: 'where?', source: true }, actor),
+    () => profile(7, { revoked: true })), 401);
   await denied(get(code + '/status', actor), 401);
-  assert.deepEqual((await f.access()).grants, []);
-  await denied(f.patch(7, [{ actorId, permissions: all }]), 400);
 });
 
 test('private run references follow successful promotion exactly once, not the public wall, events, exports, or receipts', async t => {
   const f = await gateway(t);
   const { p, project, actor, admin, get, write, links } = f;
-  await f.grant(0);
   const { id: laneId } = await json<Lane>(write(p + '/lanes', { slug: 'main', name: 'Main' }));
   const feed = await fetch(`${f.base}/stream?projectId=${project.id}`, { signal: AbortSignal.timeout(5000) });
   assert.equal(feed.status, 200);
@@ -282,7 +263,7 @@ test('private run references follow successful promotion exactly once, not the p
   assert.deepEqual(exported.nodes, board.nodes);
   const receipts = f.db.prepare('SELECT response FROM board_requests WHERE project_id=?').all(project.id);
   assert.doesNotMatch(JSON.stringify([run, result, board, exported, receipts]), privateText);
-  await json(f.patch(1, []));
+  await f.profile(1, { allProjects: false, projects: [] });
   await denied(start(), 403);
   await denied(write(`${p}/nodes/${result.node.id}`, { expectedVersion: 1, codeRefs: [] }, actor, 'PATCH'), 403);
   assert.deepEqual(await links(admin), [{ target: 'node', id: result.node.id, refs: [second] }]);
@@ -295,7 +276,6 @@ test('private run references follow successful promotion exactly once, not the p
 test('explicit refs replace and clear only owned records; rebindings isolate associations', async t => {
   const f = await gateway(t);
   const { p, actor, admin, write, links } = f;
-  await f.grant(0);
   const { id: laneId } = await json<Lane>(write(p + '/lanes', { slug: 'main', name: 'Main' }));
   const node = await json<WallNode>(write(p + '/nodes', { slug: 'result', title: 'Result', laneId, codeRefs: [first] }));
   const path = `${p}/nodes/${node.id}`;
@@ -310,7 +290,6 @@ test('explicit refs replace and clear only owned records; rebindings isolate ass
   assert.deepEqual(await links(), [{ target: 'node', id: node.id, refs: [second] }]);
   f.upstream.repositoryId = 'new';
   assert.deepEqual(await links(admin), []);
-  await f.grant(0);
   assert.deepEqual(await links(), []);
   await json(write(path, { expectedVersion: 3, codeRefs: [first] }, admin, 'PATCH'));
   assert.deepEqual(await links(), [{ target: 'node', id: node.id, refs: [first] }]);

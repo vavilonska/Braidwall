@@ -43,8 +43,7 @@ interface Matches {
   truncated: boolean;
 }
 
-// Lexical fallback only. In particular, code.read must not be able to probe private
-// comments or signatures by observing whether a search hits.
+// Lexical fallback must respect the same source visibility as the result.
 function ranked(graph: GraphView, terms: Mention[], allowSource: boolean): CodeSymbol[] {
   const best: { node: CodeSymbol; score: number }[] = [];
   for (const node of graph.nodes.values()) {

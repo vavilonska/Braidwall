@@ -40,7 +40,7 @@ function checkout(t: TestContext) {
   writeFileSync('.braidwall.json', JSON.stringify(binding));
   const repo = repository();
   const status: Pick<CodeStatus, 'repositoryId' | 'provider' | 'revision' | 'permissions' | 'files'> = {
-    repositoryId: 'sources', provider: 'local', permissions: ['code.sync', 'code.read'], files: 0,
+    repositoryId: 'sources', provider: 'local', permissions: ['code.read', 'code.source', 'code.sync'], files: 0,
   };
   const plans: Plan[] = [];
   const requests: string[] = [];
@@ -117,7 +117,7 @@ function checkout(t: TestContext) {
   return { client, repo, root, temp, config, binding, status, plans, requests, uploads, published, workspaces, faults, git };
 }
 
-test('binding and live code grants precede scanning; dry runs transmit no local manifest or content', async t => {
+test('binding and live server capabilities precede scanning; dry runs transmit no local manifest or content', async t => {
   const { client, repo, status, requests, config, root } = checkout(t);
   writeFileSync('demo.ts', 'export const label = "本地";');
   await assert.rejects(syncCode({ ...client, projectId: 'elsewhere' }, repo, { allowUpload: true }));
@@ -131,9 +131,9 @@ test('binding and live code grants precede scanning; dry runs transmit no local 
   process.chdir(root);
   assert.deepEqual(requests, []);
   status.permissions = ['code.read'];
-  await assert.rejects(syncCode(client, repo, { allowUpload: true }), /code.sync/);
+  await assert.rejects(syncCode(client, repo, { allowUpload: true }), /project scope/i);
   status.permissions = ['code.sync'];
-  await assert.rejects(syncCode(client, repo, {}), /code.read/);
+  await assert.rejects(syncCode(client, repo, {}), /project scope/i);
   status.permissions = ['code.read', 'code.sync'];
   for (const options of [{}, { dryRun: false }, { allowUpload: true, dryRun: true }]) {
     const summary = await syncCode(client, repo, options);

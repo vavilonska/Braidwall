@@ -30,7 +30,6 @@ function Relations({ map, node, expand }: { map: CodeMap; node: CodeSymbol; expa
 export function Inspector({ board, status, revision, indexedAt, map, node, scope, links, onOpen, close, expand }: InspectorProps) {
   const { file, symbol, directory } = scope;
   const href = file && giteaSource(status, revision, file, node?.line);
-  const source = status.permissions.includes('code.source');
   const stats = status.stats;
   return <aside className="map-detail" aria-label="代码详情" key={symbol || file || directory}>
     <div className="map-title"><h2 tabIndex={-1}>{symbol ? '符号详情' : file ? '文件详情' : directory ? '模块详情' : '仓库概览'}</h2>
@@ -41,8 +40,8 @@ export function Inspector({ board, status, revision, indexedAt, map, node, scope
       {node ? <>
         <h3>{node.name}</h3>
         <code>{node.path}:{node.line}</code>
-        {source && node.signature && <pre>{node.signature}</pre>}
-        {source && node.doc && <p>{node.doc}</p>}
+        {node.signature && <pre>{node.signature}</pre>}
+        {node.doc && <p>{node.doc}</p>}
         {node.evidence === 'name' && <p className="muted">仅按名称匹配，请在源码中核对。</p>}
         {map && node.id !== map.root && <button type="button" className="subtle" onClick={() => expand(node)}>
           以此符号展开<ChevronRight size={14} aria-hidden/></button>}

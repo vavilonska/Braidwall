@@ -13,6 +13,7 @@ import { consumer } from '../../cli/test/consumer.ts';
 import { createApp } from '../src/app.ts';
 import { initializeRequests } from '../src/auth/request-schema.ts';
 import type { Config } from '../src/core.ts';
+import { initializeCode } from '../src/domain/code.ts';
 import { listenHttp } from './fixture.ts';
 
 function configFor(t: TestContext): Config {
@@ -65,7 +66,9 @@ function expectRollback(config: Config, cause?: RegExp) {
 }
 
 function checkUpgrade(db: DatabaseSync) {
-  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 3);
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 4);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('code_access','code_grants','code_grants_actor')").get(), undefined);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='code_links'").get());
   assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
   assert.equal(db.prepare('PRAGMA foreign_key_check').get(), undefined);
   assert.deepEqual(db.prepare('SELECT * FROM request_window').all().map(row => ({ ...row })), [
@@ -144,7 +147,7 @@ function populate(db: DatabaseSync, version: HistoricalVersion) {
 }
 
 for (const version of [0, 1] as const) {
-  test(`${version} → 3 preserves the packaged CLI profile, credentials, graph and receipts across restarts`, async t => {
+  test(`${version} → 4 preserves the packaged CLI profile, credentials, graph and receipts across restarts`, async t => {
     const cli = consumer(t);
     const server = createServer();
     const { host, port, origin } = await listenHttp(server);
@@ -272,7 +275,7 @@ for (const version of [0, 1] as const) {
     }
   });
 
-  test(`${version} → 3 rolls back a dangling foreign key and can be retried after repair`, t => {
+  test(`${version} → 4 rolls back a dangling foreign key and can be retried after repair`, t => {
     const config = configFor(t);
     onDisk(config, db => {
       populate(db, version);
@@ -288,7 +291,7 @@ for (const version of [0, 1] as const) {
     onDisk(config, checkUpgrade);
   });
 
-  test(`${version} → 3 refuses a conflicting active-code index without leaving schema changes`, t => {
+  test(`${version} → 4 refuses a conflicting active-code index without leaving schema changes`, t => {
     const config = configFor(t);
     onDisk(config, db => {
       populate(db, version);
@@ -297,7 +300,7 @@ for (const version of [0, 1] as const) {
     expectRollback(config);
   });
 
-  test(`${version} → 3 rolls back the new schema on a late password bootstrap failure`, t => {
+  test(`${version} → 4 rolls back the new schema on a late password bootstrap failure`, t => {
     const config = configFor(t);
     config.viewPassword = secret();
     onDisk(config, db => {
@@ -340,7 +343,7 @@ test('fresh and partially upgraded stores enforce binary permissions and positiv
 
 test('startup rejects incompatible versions, columns and integrity violations without stamping a migration', t => {
   for (const change of [
-    'PRAGMA user_version=4',
+    'PRAGMA user_version=5',
     'PRAGMA user_version=1',
     'ALTER TABLE tokens ADD COLUMN all_projects TEXT NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
     'ALTER TABLE tokens ADD COLUMN all_projects INTEGER DEFAULT 0 CHECK(all_projects IN (0,1))',
@@ -369,7 +372,7 @@ test('a v1.1 store cannot skip migration by claiming version 2', t => {
   expectRollback(config);
 });
 
-test('2 → 3 adds private code storage without resetting the enrollment window or historical rows', t => {
+test('2 → 4 adds private links without resetting the enrollment window or historical rows', t => {
   const config = configFor(t);
   const before = onDisk(config, db => {
     populate(db, 1);
@@ -381,16 +384,89 @@ test('2 → 3 adds private code storage without resetting the enrollment window 
   restart(config);
   onDisk(config, db => {
     const { version, rows } = snapshot(db);
-    assert.equal(version, 3);
-    assert.deepEqual(rows, { ...before, code_access: [], code_grants: [], code_links: [] });
+    assert.equal(version, 4);
+    assert.deepEqual(rows, { ...before, code_links: [] });
   });
 });
 
-test('version 3 is revalidated instead of silently repaired or reset', t => {
+function populateV3(db: DatabaseSync) {
+  const { pid, memberId, child } = populate(db, 1);
+  initializeRequests(db, true);
+  initializeCode(db, true);
+  db.exec(`
+    CREATE INDEX nodes_recent ON nodes(project_id,json_extract(payload,'$.date'));
+    CREATE TABLE code_access (
+      project_id TEXT NOT NULL REFERENCES projects(id), repository_id TEXT NOT NULL,
+      version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 9007199254740990),
+      PRIMARY KEY(project_id,repository_id)
+    ) STRICT;
+    CREATE TABLE code_grants (
+      project_id TEXT NOT NULL, repository_id TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES actor_secrets(actor_id),
+      source INTEGER NOT NULL CHECK(source IN (0,1)), sync INTEGER NOT NULL CHECK(sync IN (0,1)),
+      PRIMARY KEY(project_id,repository_id,actor_id),
+      FOREIGN KEY(project_id,repository_id) REFERENCES code_access(project_id,repository_id)
+    ) STRICT;
+    CREATE INDEX code_grants_actor ON code_grants(actor_id,project_id);
+    PRAGMA user_version=3;
+  `);
+  const repository = randomUUID();
+  db.prepare('INSERT INTO code_access VALUES(?,?,7)').run(pid, repository);
+  db.prepare('INSERT INTO code_grants VALUES(?,?,?,1,0)').run(pid, repository, memberId);
+  db.prepare("INSERT INTO code_links VALUES(?,?,'node',?,?)")
+    .run(pid, repository, child.id, JSON.stringify([{ path: 'src/app.ts', revision: 'a'.repeat(40) }]));
+  return child.id;
+}
+
+test('3 → 4 removes only repository ACLs and preserves private links across restarts', t => {
+  const config = configFor(t);
+  const childId = onDisk(config, populateV3);
+  const before = onDisk(config, snapshot);
+  const { code_access, code_grants, ...retained } = before.rows;
+  assert.equal(code_access[0].version, 7);
+  assert.equal(code_grants[0].source, 1);
+  const schema = before.schema.filter(row => row.tbl_name !== 'code_access' && row.tbl_name !== 'code_grants');
+  for (let pass = 0; pass < 2; pass++) {
+    restart(config);
+    onDisk(config, db => {
+      checkUpgrade(db);
+      assert.deepEqual(snapshot(db), { version: 4, schema, rows: retained });
+    });
+  }
+  onDisk(config, db => {
+    db.prepare('DELETE FROM nodes WHERE id=?').run(childId);
+    assert.equal(db.prepare('SELECT 1 FROM code_links').get(), undefined);
+  });
+});
+
+test('3 → 4 rejects incompatible ACLs and rolls back both tables if the second drop fails', t => {
+  for (const [change, cause] of [
+    ['DROP INDEX code_grants_actor', /code_grants_actor/],
+    ['ALTER TABLE code_access ADD COLUMN extra TEXT', /code_access/],
+    ['DROP TABLE code_grants', /code_grants/],
+    ["PRAGMA foreign_keys=OFF; UPDATE code_grants SET actor_id='missing'", /foreign key/i],
+    ['PRAGMA ignore_check_constraints=ON; UPDATE code_grants SET sync=2', /integrity/i],
+    [`CREATE TABLE dependent (
+       project_id TEXT, repository_id TEXT,
+       FOREIGN KEY(project_id,repository_id) REFERENCES code_access(project_id,repository_id)
+     ) STRICT;
+     INSERT INTO dependent SELECT project_id,repository_id FROM code_access`, /foreign key/i],
+  ] as const) {
+    const config = configFor(t);
+    onDisk(config, db => {
+      populateV3(db);
+      db.exec(change);
+    });
+    expectRollback(config, cause);
+  }
+});
+
+test('version 4 is revalidated instead of silently repaired or reset', t => {
   for (const change of [
-    'PRAGMA user_version=4',
+    'PRAGMA user_version=5',
+    'PRAGMA user_version=3',
+    'CREATE TABLE code_access(id TEXT PRIMARY KEY) STRICT',
     'DROP TRIGGER remove_run_links',
-    'DROP INDEX code_grants_actor',
+    'DROP INDEX code_links_record',
     'DROP TABLE code_links',
     'ALTER TABLE actors DROP COLUMN can_create_projects',
     'DROP INDEX enrollment_active_code; CREATE INDEX enrollment_active_code ON enrollment_requests(code)',

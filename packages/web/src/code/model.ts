@@ -1,4 +1,4 @@
-import type { CodeAccess, CodeLink, CodeMap, CodePermission, CodeStatus, MapInput, NowItem } from '@braidwall/shared';
+import type { CodeLink, CodeMap, CodeStatus, MapInput, NowItem } from '@braidwall/shared';
 
 export const evidenceNames = { scip:'SCIP 精确', ast:'AST 推断', name:'名称匹配' };
 export const viewNames = { modules:'模块', calls:'调用链', impact:'影响范围' };
@@ -88,18 +88,4 @@ export function relatedCode(links: CodeLink[], { directory, file, symbol }: Scop
     }
   }
   return { runs, nodes };
-}
-
-export type Grants = CodeAccess['grants'];
-
-export function changeGrant(grants: Grants, actorId: string, permission: CodePermission, enabled: boolean): Grants {
-  const permissions = new Set(grants.find(row => row.actorId === actorId)?.permissions);
-  if (enabled) {
-    permissions.add('code.read');
-    permissions.add(permission);
-  } else if (permission === 'code.read') permissions.clear();
-  else permissions.delete(permission);
-  const next = grants.filter(row => row.actorId !== actorId);
-  if (permissions.size) next.push({ actorId, permissions:[...permissions] });
-  return next;
 }

@@ -1,13 +1,13 @@
 import type { Context, Hono } from 'hono';
 import {
-  codeAccessInput, codeExplore, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes,
-  workspaceId, type CodePermission, type CodeSync,
+  codeExplore, codePermission, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes,
+  workspaceId, type CodeSync,
 } from '@braidwall/shared';
-import { adminOnly, currentPrincipal } from './auth/middleware.ts';
+import { currentPrincipal } from './auth/middleware.ts';
 import { minuteBuckets, sourceIp } from './auth/rate-limit.ts';
 import { jsonBody, signedBody } from './body.ts';
-import { fail, transaction, type Env, type Services } from './core.ts';
-import { codeAccess, codeActor, codeLinks, codePermissions, replaceAccess } from './domain/code.ts';
+import { fail, type Env, type Services } from './core.ts';
+import { codeActor, codeLinks } from './domain/code.ts';
 import { accessible, consistentRead } from './domain/store.ts';
 
 const root = '/projects/:pid/code';
@@ -83,43 +83,35 @@ export function registerCodeIngress(app: Hono<Env>, services: Services) {
     if (!config.indexerUrl) fail(404, 'Code resource not found');
     sources(c, sourceIp(c, config.trustProxy), 600);
     const op = c.req.param('operation');
-    c.set('bodyLimit', op === 'sync' ? maxJsonBytes - 1 : op === 'access' ? 2 * 1024 * 1024 : 64 * 1024);
+    c.set('bodyLimit', op === 'sync' ? maxJsonBytes - 1 : 64 * 1024);
     await next();
   });
 }
 
 function subject(c: Context<Env>, services: Services, pid: string) {
   const p = currentPrincipal(c, services);
-  codeActor(p);
+  const actorId = codeActor(p);
   accessible(services, p, pid);
-  return p;
+  return actorId;
 }
 
-// Discover the current repository from the operator's indexer, never the
-// browser, a cached project mapping or a previously granted repository.
+// The project determines access; the live repository identifies the index and its links.
 export async function resolveRepository(c: Context<Env>, services: Services, pid: string, workspace?: string) {
   const { db, config } = services;
   if (!config.indexerUrl) fail(404, 'Code resource not found');
-  const p = consistentRead(db, () => {
-    const p = subject(c, services, pid);
-    if (p.role !== 'admin' && !db.prepare('SELECT 1 FROM code_grants WHERE actor_id=? AND project_id=? LIMIT 1')
-      .get(p.actor!.id, pid)) fail(403, 'Code access denied');
-    return p;
-  });
-  const actorId = p.actor!.id;
+  const actorId = consistentRead(db, () => subject(c, services, pid));
   services.limit(c, 'code', actorId);
-  // No actor source privilege can be assumed until repositoryId is verified.
-  const report = await post(services, pid, 'status', JSON.stringify({ actorId, source: p.role === 'admin', input: { workspace } }));
+  const report = await post(services, pid, 'status', JSON.stringify({ actorId, source: true, input: { workspace } }));
   const repositoryId = id.safeParse(report.repositoryId);
   if (!repositoryId.success) fail(503, 'Invalid indexer response');
   return { actorId, repositoryId: repositoryId.data, report };
 }
 
-function publicStatus(report: Record<string, unknown>, permissions: CodePermission[]) {
+function publicStatus(report: Record<string, unknown>) {
   const { repositoryId, repository, provider, branch, webUrl, head, revision, indexedAt, workspace, workspaceRevision, state,
     files, symbols, edges, scip, versions, stats } = report;
   return { repositoryId, repository, provider, branch, webUrl, head, revision, indexedAt, workspace, workspaceRevision, state,
-    files, symbols, edges, scip, versions, stats, permissions, error: report.error ? 'Indexing failed' : undefined };
+    files, symbols, edges, scip, versions, stats, permissions: codePermission.options, error: report.error ? 'Indexing failed' : undefined };
 }
 
 function checkSync(input: CodeSync, repositoryId: string) {
@@ -134,32 +126,14 @@ function checkSync(input: CodeSync, repositoryId: string) {
 
 export function registerCode(app: Hono<Env>, services: Services) {
   const { db } = services;
-  app.get(`${root}/access`, adminOnly, async c => {
-    const pid = id.parse(c.req.param('pid'));
-    const { repositoryId } = await resolveRepository(c, services, pid);
-    return c.json(consistentRead(db, () => {
-      subject(c, services, pid);
-      return codeAccess(db, pid, repositoryId);
-    }));
-  });
-  app.patch(`${root}/access`, adminOnly, async c => {
-    const pid = id.parse(c.req.param('pid'));
-    const input = codeAccessInput.parse(c.get('body'));
-    const { repositoryId } = await resolveRepository(c, services, pid);
-    return c.json(transaction(db, () => {
-      subject(c, services, pid);
-      if (input.repositoryId !== repositoryId) fail(409, 'Code repository changed');
-      return replaceAccess(db, pid, repositoryId, input.expectedVersion, input.grants);
-    }));
-  });
   for (const operation of ['status', 'links'] as const) {
     app.get(`${root}/${operation}`, async c => {
       const pid = id.parse(c.req.param('pid'));
       const workspace = operation === 'status' ? workspaceId.optional().parse(c.req.query('workspace')) : undefined;
       const { repositoryId, report } = await resolveRepository(c, services, pid, workspace);
       return c.json(consistentRead(db, () => {
-        const permissions = codePermissions(db, subject(c, services, pid), pid, repositoryId);
-        return operation === 'links' ? codeLinks(db, pid, repositoryId) : publicStatus(report, permissions);
+        subject(c, services, pid);
+        return operation === 'links' ? codeLinks(db, pid, repositoryId) : publicStatus(report);
       }));
     });
   }
@@ -167,28 +141,14 @@ export function registerCode(app: Hono<Env>, services: Services) {
     app.post(`${root}/${operation}`, async c => {
       const pid = id.parse(c.req.param('pid'));
       const { actorId, repositoryId } = await resolveRepository(c, services, pid);
-      const authorize = (source: boolean) => consistentRead(db, () => {
-        const permissions = codePermissions(db, subject(c, services, pid), pid, repositoryId);
-        if (operation === 'sync' && !permissions.includes('code.sync')) fail(403, 'Code sync denied');
-        const allowed = permissions.includes('code.source');
-        if (source && !allowed) fail(403, 'Code source denied');
-        return allowed;
-      });
+      consistentRead(db, () => subject(c, services, pid));
       const body = c.get('body');
-      const source = authorize(operation === 'explore' && body.source === true);
       const input = operation === 'sync' ? codeSync.parse(body) : operation === 'map' ? mapInput.parse(body) : codeExplore.parse(body);
       if ('action' in input) checkSync(input, repositoryId);
-      const output = await post(services, pid, operation, JSON.stringify({ actorId, repositoryId, source, input }), {},
+      const output = await post(services, pid, operation, JSON.stringify({ actorId, repositoryId, source: true, input }), {},
         'action' in input && input.action === 'finish' ? 150_000 : 30_000);
-      // An ACL edit, scope change, logout or revocation can win while awaiting
-      // the upstream. Never release a response with stale privileges.
-      authorize(source);
-      if (operation === 'map' && !source && Array.isArray(output.nodes)) {
-        for (const node of output.nodes) {
-          delete node.signature;
-          delete node.doc;
-        }
-      }
+      // Scope, credentials or project state can change during either indexer request.
+      consistentRead(db, () => subject(c, services, pid));
       return c.json(output);
     });
   }

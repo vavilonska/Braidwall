@@ -7,7 +7,7 @@ import { bootstrapPasswords } from './crypto.ts';
 import { initializeRequests, validateRequests, validProjects } from './request-schema.ts';
 
 // v1 left SQLite's application-managed user_version at zero.
-const schemaVersion = 3;
+const schemaVersion = 4;
 const permissions = {
   all_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
   can_create_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0,1))',
@@ -47,6 +47,22 @@ const indexes = [
   'CREATE INDEX actor_projects_project ON actor_projects(project_id,actor_id)',
   'CREATE INDEX session_expiry ON sessions(expires_at)',
   'CREATE INDEX session_grant ON sessions(grant_id)',
+];
+
+// Only v3 had repository ACLs. Verify the original declarations before dropping either table.
+const legacyCodeAccess = [
+  `CREATE TABLE code_access (
+    project_id TEXT NOT NULL REFERENCES projects(id), repository_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 9007199254740990),
+    PRIMARY KEY(project_id,repository_id)
+  ) STRICT`,
+  `CREATE TABLE code_grants (
+    project_id TEXT NOT NULL, repository_id TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES actor_secrets(actor_id),
+    source INTEGER NOT NULL CHECK(source IN (0,1)), sync INTEGER NOT NULL CHECK(sync IN (0,1)),
+    PRIMARY KEY(project_id,repository_id,actor_id),
+    FOREIGN KEY(project_id,repository_id) REFERENCES code_access(project_id,repository_id)
+  ) STRICT`,
+  `CREATE INDEX code_grants_actor ON code_grants(actor_id,project_id)`,
 ];
 
 function ensureTable(db: DatabaseSync, { name, columns, additions = {} }: Table, fresh: boolean, version: number) {
@@ -90,7 +106,7 @@ function validateAuth(db: DatabaseSync) {
 export function initializeSchema(db: DatabaseSync, config: Config): void {
   if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
   const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  if (version !== 0 && version !== 1 && version !== 2 && version !== schemaVersion) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== schemaVersion) {
     throw new Error(`Unsupported database schema version: ${version}`);
   }
   const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
@@ -104,9 +120,16 @@ export function initializeSchema(db: DatabaseSync, config: Config): void {
   initializeRequests(db, version < 2);
   initializeCode(db, version < 3);
   ensureObjects(db, version < 3, [`CREATE INDEX nodes_recent ON nodes(project_id,json_extract(payload,'$.date'))`]);
+  if (version === 3) {
+    ensureObjects(db, false, legacyCodeAccess);
+  } else if (db.prepare(`SELECT 1 FROM sqlite_schema
+    WHERE name COLLATE NOCASE IN ('code_access','code_grants','code_grants_actor')`).get()) {
+    throw new Error('Incompatible database schema: unexpected repository ACL');
+  }
   bootstrapPasswords(db, config);
   if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
   if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Database foreign key check failed');
+  if (version === 3) db.exec('DROP TABLE code_grants; DROP TABLE code_access');
   validateAuth(db);
   validateRequests(db);
   if (version !== schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);

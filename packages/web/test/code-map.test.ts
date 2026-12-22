@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CodeEdge, CodeLink, CodeMap, CodeSymbol, NowItem } from '@braidwall/shared';
 import { graphLayout, graphList } from '../src/code/layout.ts';
-import { activeAreas, appendPage, changeGrant, giteaSource, indexedAtFor, relatedCode, type Grants } from '../src/code/model.ts';
+import { activeAreas, appendPage, giteaSource, indexedAtFor, relatedCode } from '../src/code/model.ts';
 
 const revision = 'a'.repeat(40), older = 'b'.repeat(40);
 function symbol(id: string): CodeSymbol {
@@ -158,13 +158,4 @@ test('Gitea source links pin the selected digest and encode each file segment un
   for (const webUrl of ['https://user:pass@forge.invalid/team/notes', 'https://forge.invalid/notes?key=x', 'data:text/plain,test']) {
     assert.equal(giteaSource({ provider:'gitea', webUrl }, older, 'src/main.ts'), undefined);
   }
-});
-
-test('removing code.read revokes source and sync only for the chosen registered actor', () => {
-  const initial: Grants = [{ actorId:'reader', permissions:['code.read'] }];
-  const withSync = changeGrant(initial, 'worker', 'code.sync', true);
-  assert.deepEqual(withSync[1].permissions, ['code.read', 'code.sync']);
-  const next = changeGrant(withSync, 'worker', 'code.source', true);
-  assert.deepEqual(changeGrant(next, 'worker', 'code.source', false), withSync);
-  assert.deepEqual(changeGrant(next, 'worker', 'code.read', false), initial);
 });

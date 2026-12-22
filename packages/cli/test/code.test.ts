@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { getRequestListener } from '@hono/node-server';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
-import type { Actor, CodeAnswer, CodeMap, CodeStatus, Lane, NowItem, Project, WallNode } from '@braidwall/shared';
+import type { Actor, CodeAnswer, CodeMap, CodeStatus, Lane, ManagedActor, NowItem, Project, WallNode } from '@braidwall/shared';
 import { createIndexer } from '../../indexer/src/service.ts';
 import { fixture, listenHttp } from '../../server/test/fixture.ts';
 import { consumer } from './consumer.ts';
@@ -41,14 +41,10 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
   const root = join(cli.root, 'synthetic checkout');
   mkdirSync(join(root, 'src'), { recursive:true });
   const directory = { directory:root };
-  const readOnly = ['code.read'];
   const { token } = await admin<{token:string}>('/tokens', {kind:'join', projects:[project.id]});
   const profile = ['--profile','work'];
   const { actor } = await cli.ok<{actor:Actor}>(['enroll','--url',f.origin,...profile,'--slug','worker','--name','Worker'], {stdin:token});
   const flags = [...profile,'--project',project.id];
-  const grant = (expectedVersion: number, permissions: string[]) => admin<{version:number}>(`${base}/code/access`, {
-    repositoryId:'notes', expectedVersion, grants:permissions.length ? [{actorId:actor.id,permissions}] : [],
-  }, 'PATCH');
   await cli.ok([...flags,'link'], directory);
   const lane = await admin<Lane>(`${base}/lanes`, {slug:'work',name:'Work'});
   const source = [
@@ -59,12 +55,12 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
   const path = 'src/notes.ts';
   writeFileSync(join(root,path), source);
   writeFileSync(join(root,'.env'), 'never publish this file');
-  await cli.reject([...flags,'code','sync','--allow-upload'], directory);
-  const access = await grant(0, [...readOnly,'code.source','code.sync']);
   const sync = [...flags,'code','sync'];
   const preview = await cli.ok<{dryRun:boolean}>([...sync,'--dry-run'],directory);
   assert.ok(preview.dryRun);
-  assert.equal((await admin<CodeStatus>(`${base}/code/status`)).state,'empty');
+  const empty = await cli.ok<CodeStatus>([...flags,'code','status'],directory);
+  assert.equal(empty.state,'empty');
+  assert.deepEqual(empty.permissions,['code.read','code.source','code.sync']);
   const {revision} = await cli.ok<{revision:string}>([...sync,'--allow-upload'],directory);
   const status = await cli.ok<CodeStatus>([...flags,'code','status'],directory);
   assert.equal(status.files,1);
@@ -130,13 +126,26 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     assert.ok('actors' in wall && !JSON.stringify(wall).includes(path));
     const links = await admin<{id:string;refs:{symbol:string}[]}[]>(`${base}/code/links`);
     assert.equal(links.find(link => link.id === node.id)?.refs[0].symbol,publish.id);
-    const restricted = await grant(access.version,readOnly);
-    assert.ok((await raw('code_explore',{query:'saveNote',source:true})).isError);
-    const result = await call<CodeAnswer>('code_explore',{query:'saveNote'});
-    assert.ok(!result.text.includes('private_body_marker'));
-    await grant(restricted.version,[]);
+    const current = (await admin<ManagedActor[]>('/actors')).find(item => item.id === actor.id);
+    assert.ok(current);
+    const setProjects = (expectedVersion: number, projects: string[]) => admin<ManagedActor>(`/actors/${actor.id}`,
+      {expectedVersion,allProjects:false,projects}, 'PATCH');
+    const removed = await setProjects(current.profileVersion,[]);
+    assert.match(await cli.reject([...sync,'--allow-upload'],directory),/scope/i);
+    assert.ok((await raw('board')).isError);
     assert.ok((await raw('code_status')).isError);
     assert.ok((await raw('code_explore',{query:'publishNote'})).isError);
+    const denied = await raw('code_explore',{query:'saveNote',source:true});
+    assert.ok(denied.isError);
+    assert.doesNotMatch(denied.content[0].text,/private_body_marker/);
+
+    await setProjects(removed.profileVersion,[project.id]);
     assert.ok(!(await raw('board')).isError);
+    assert.deepEqual((await call<CodeStatus>('code_status')).permissions,empty.permissions);
+    const result = await call<CodeAnswer>('code_explore',{query:'saveNote'});
+    assert.ok(!result.text.includes('private_body_marker'));
+    const restored = await call<CodeAnswer>('code_explore',{query:'saveNote',source:true,mode:'explore'});
+    assert.equal(restored.revision,revision);
+    assert.match(restored.text,/private_body_marker/);
   }, root);
 });

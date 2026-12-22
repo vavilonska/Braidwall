@@ -25,6 +25,7 @@ export function ProjectFields({ projects, current, assigned, permissions, onChan
   for (const id of existing) if (!options.has(id)) options.set(id, `${id}（不在当前列表）`);
   return <fieldset className="adm-stack">
     <legend>授权项目</legend>
+    {onChange && <p className="adm-info">登记署名可查看授权项目的代码图谱和源码，并同步索引。</p>}
     {onChange && <label className="adm-check">
       <input type="checkbox" name="allProjects" checked={allProjects}
         onChange={e => onChange({ allProjects: e.target.checked, canCreateProjects })}/>全部项目（含未来项目）

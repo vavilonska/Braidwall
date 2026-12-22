@@ -28,7 +28,6 @@
 .map-sync > span[data-state=error] {color:var(--danger);}
 .map-sync > span:is([data-state=stale],[data-state=empty]) {color:var(--pause);}
 .map-sync i,.map-related i {width:8px;height:8px;flex:none;border-radius:50%;background:currentColor;}
-.map-sync .quiet {padding-inline:8px;}
 .map-top .map-search {margin-left:auto;flex:0 1 365px;min-width:175px;height:42px;gap:12px;border-color:var(--line);box-shadow:var(--shadow);}
 .map-top .map-search:focus-within {box-shadow:var(--focus);border-color:var(--accent);}
 .map-search input {font-size:14px;}
@@ -173,21 +172,6 @@
 .map-related small code {font-size:13px;}
 .map-references button > span {flex:1;font-size:14px;}
 .map-references button > code {font-size:12px;}
-.map-access,.map-access form {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;overflow-wrap:anywhere;}
-.map-access fieldset {min-inline-size:0;}
-.map-access .search {width:100%;}
-.map-access .muted {font-size:13px;line-height:1.65;}
-.map-grants {max-height:43dvh;overflow:auto;overscroll-behavior:contain;}
-.map-grants > p {padding-block:15px;}
-.map-grant {display:grid;grid-template-columns:minmax(0,1fr) repeat(3, minmax(83px,16%));align-items:center;text-align:center;border-bottom:1px solid var(--map-hair);gap:5px;padding:8px 4px;}
-.map-grant:first-child {position:sticky;top:0;background:var(--base);z-index:1;}
-.map-grant > :first-child {text-align:start;}
-.map-grant code {display:block;margin-top:3px;font-size:12px;color:var(--muted);}
-.map-grant label {display:grid;place-items:center;min-height:40px;}
-.map-grant input {width:17px;height:17px;cursor:pointer;}
-.map-grant input:disabled {cursor:not-allowed;}
-.map-access .row {flex-wrap:wrap;justify-content:end;}
-.map-access .row span {margin-right:auto;}
 
 @media (min-width:981px) {
   .map-sheet[data-files=false] {--tree:0px;}
@@ -216,7 +200,6 @@
   .map-files {padding-inline:6px;}
   .map-tree .map-tree {margin-left:9px;}
   .map-tree button {gap:7px;padding-inline:6px;font-size:13px;}
-  .map-sync .quiet {padding-inline:5px;}
 }
 @media (max-width:980px) {
   .map-sheet {grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);}
@@ -255,7 +238,6 @@
   .map-tree button {height:41px;font-size:14px;}
   .map-top .map-search {min-width:153px;}
   .map-version > button {max-width:92px;}
-  .map-sync .quiet {gap:4px;}
   .map-repository > span {display:none;}
 }
 @media (max-width:767px) {
@@ -280,20 +262,11 @@
   .map-next {min-height:39px;padding-block:2px;}
   .map-message {padding:14px;}
   .map-note {padding:5px 10px;font-size:12px;}
-  .map-access .search input {font-size:16px;}
   .mobile-switch .view-switch button {padding-inline:4px;white-space:nowrap;}
-}
-@media (max-width:515px) {
-  .map-grant {grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:5px 0;}
-  .map-grant > span:first-child {grid-column:1/-1;}
-  .map-grant > b {display:none;}
-  .map-grant label {min-height:37px;}
-  .map-grant code {font-size:11px;}
 }
 @media (max-width:420px) {
   .map-top {column-gap:3px;}
   .map-sync > span {gap:4px;font-size:12px;margin-right:0;}
-  .map-sync .quiet {font-size:12px;}
   .map-repository {padding-left:0;}
   .map-version {gap:5px;}
   .map-mode .segments {width:min(70%,245px);}

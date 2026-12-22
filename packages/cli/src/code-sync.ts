@@ -88,7 +88,7 @@ export async function syncCode(client: Client, repo: Repository, options: Option
   // Always query the published base, not a possibly stale workspace view.
   const status = statusSchema.parse(await client.request<CodeStatus>(`${baseUrl}/status`, 'GET'));
   if (!status.permissions.includes('code.read') || !status.permissions.includes('code.sync')) {
-    throw new Error('Code sync requires code.read and code.sync.');
+    throw new Error('Code sync is unavailable. Check your project scope and the server’s reported capabilities.');
   }
   if (status.provider !== 'local' && !workspace) throw new Error('Git mirrors require --workspace.');
   if (workspace && !status.revision) throw new Error('A workspace requires an indexed base revision.');

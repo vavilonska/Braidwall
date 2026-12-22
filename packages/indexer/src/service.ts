@@ -206,7 +206,7 @@ class Repository {
 }
 
 /** The private service is not a browser endpoint. Its sole caller is the
- * Braidwall gateway, which rechecks live identity and code grants. */
+ * Braidwall gateway, which rechecks live identity and project scope. */
 export function createIndexer(config: IndexerConfig, root: string, key: string) {
   if (!/^[\x21-\x7e]{32,256}$/.test(key)) throw new Error('Invalid indexer key');
   const expected = Buffer.from(`Bearer ${key}`);

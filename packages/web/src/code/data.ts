@@ -83,19 +83,19 @@ export function useMap(base: string, input: MapInput, indexedAt: number | undefi
   return { ...page, more };
 }
 
-export function useCodeAction<T>(path: string, method: 'POST' | 'PATCH', accept: (value: T) => void) {
+export function useCodeSync(base: string, setQueued: (queued: boolean) => void) {
   const active = useRef<AbortController | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<number>();
-  useEffect(() => () => active.current?.abort(), [path]);
-  async function send(body: object) {
+  useEffect(() => () => active.current?.abort(), [base]);
+  async function send() {
     if (active.current) return;
     const controller = active.current = new AbortController();
     setPending(true);
     setError(undefined);
     try {
-      const result = await api<T>(path, method, body, controller.signal);
-      if (!controller.signal.aborted) accept(result);
+      const result = await api<{ queued: true }>(base + '/sync', 'POST', { action:'refresh' }, controller.signal);
+      if (!controller.signal.aborted) setQueued(result.queued);
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof ApiError ? reason.status : 0);
     } finally {

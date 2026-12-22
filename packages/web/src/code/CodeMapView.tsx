@@ -1,16 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ArrowUp, ChevronDown, Download, FolderTree, Network, PanelRightOpen, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ArrowUp, ChevronDown, Download, FolderTree, Network, PanelRightOpen, RefreshCw } from 'lucide-react';
 import type { Board, CodeStatus, CodeSymbol, MapInput, Project } from '@braidwall/shared';
 import type { Manage } from '../AdminDrawer.tsx';
 import { ProjectPicker } from '../OverviewNow.tsx';
 import { Choice, Pop, Tool } from '../controls.tsx';
 import { timestamp } from '../clock.tsx';
-import { AccessDialog } from './Access.tsx';
 import { Explorer, MapSearch, PageActions } from './Explorer.tsx';
 import { GraphCanvas, GraphList } from './GraphCanvas.tsx';
 import { Inspector } from './Inspector.tsx';
 import type { Links, OpenItem } from './Links.tsx';
-import { failureText, useAdminRead, useCodeAction, useMap } from './data.ts';
+import { failureText, useAdminRead, useCodeSync, useMap } from './data.ts';
 import { activeAreas, indexedAtFor, viewNames, type GraphView, type Scope } from './model.ts';
 
 export interface MapRoute extends Scope { view: GraphView; revision?: string }
@@ -63,8 +62,7 @@ export function CodeMapView(props: MapProps) {
   const base = `/projects/${board.project.id}/code`;
   const { value:status, pending, error, reload } = useAdminRead<CodeStatus>(base + '/status');
   const [queued, setQueued] = useState(false);
-  const [access, showAccess] = useState(false);
-  const sync = useCodeAction<{ queued: true }>(base + '/sync', 'POST', result => setQueued(result.queued));
+  const sync = useCodeSync(base, setQueued);
   const refresh = () => { reload(); links.reload(); };
   useEffect(() => {
     if (pending || !status || (!queued && status.state !== 'syncing')) return;
@@ -90,14 +88,11 @@ export function CodeMapView(props: MapProps) {
     <div className="map-sync">
       <span role="status" data-state={status.state}><i/>{sync.pending ? '请求中' : queued ? '已排队' : pending ? '读取中' : stateNames[status.state]}</span>
       <Tool label="刷新索引状态" icon={RefreshCw} size={15} disabled={pending} onClick={refresh}/>
-      {remote && status.permissions.includes('code.sync') && <Tool icon={Download} size={16} label="手动拉取"
-        onClick={() => void sync.send({ action:'refresh' })} disabled={pulling || pending}/>}
-      <button className="quiet" type="button" aria-label="仓库代码权限" title="仓库代码权限" onClick={() => showAccess(true)}>
-        <ShieldCheck size={16} aria-hidden/>权限</button>
+      {remote && <Tool icon={Download} size={16} label="手动拉取" onClick={sync.send} disabled={pulling || pending}/>}
     </div>
   </>;
   const notice = sync.error !== undefined ? <p className="map-note" role="alert">拉取请求失败。{failureText(sync.error)}</p>
-    : status.state === 'error' ? <p className="map-note" role="alert">同步失败，请检查索引服务和仓库读取权限。{revision && '当前显示已保存的索引。'}</p>
+    : status.state === 'error' ? <p className="map-note" role="alert">同步失败，请检查索引服务及其仓库连接配置。{revision && '当前显示已保存的索引。'}</p>
     : status.state === 'stale' ? <p className="map-note" role="status">索引尚未跟上最新提交，当前显示已保存的版本。</p> : null;
   return <main className="code-view limit">
     {revision ? <Repository key={status.repositoryId} {...props} base={base} status={status} revision={revision}
@@ -106,12 +101,11 @@ export function CodeMapView(props: MapProps) {
       <div className="map-sheet map-message"><Network size={30} aria-hidden/>
         <h2>{pulling ? '正在准备代码索引' : '仓库尚无可查看的版本'}</h2>
         {notice}
-        {!pulling && (remote ? <button type="button" className="primary" disabled={pending || !status.permissions.includes('code.sync')}
-          onClick={() => void sync.send({ action:'refresh' })}><Download size={16} aria-hidden/>拉取并建立索引</button>
-          : <p>请由已获同步权限的登记署名通过 CLI 发布本地索引，然后刷新状态。</p>)}
+        {!pulling && (remote ? <button type="button" className="primary" disabled={pending} onClick={sync.send}>
+          <Download size={16} aria-hidden/>拉取并建立索引</button>
+          : <p>请使用已获本项目授权的登记署名，通过 CLI 发布本地索引后刷新状态。</p>)}
       </div>
     </>}
-    {access && <AccessDialog key={status.repositoryId} status={status} project={board.project} close={() => showAccess(false)} refresh={refresh}/>}
   </main>;
 }
 

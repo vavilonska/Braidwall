@@ -20,9 +20,6 @@ export function isCodeFile(path: string): boolean {
 }
 
 export type CodePermission = z.infer<typeof codePermission>;
-export const codeGrant = z.strictObject({ actorId: id, permissions: z.array(codePermission).max(3) });
-export const codeAccessInput = z.strictObject({ repositoryId: id, expectedVersion: z.int().nonnegative(), grants: z.array(codeGrant).max(4096) });
-export interface CodeAccess { repositoryId: string; version: number; grants: z.infer<typeof codeGrant>[] }
 export const codeRef = z.strictObject({ path: codePath, revision: revisionId, symbol: symbolId.optional() });
 export const codeRefs = z.array(codeRef).max(32);
 export type CodeRef = z.infer<typeof codeRef>;
