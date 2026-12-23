@@ -11,6 +11,8 @@ export function SshKeys({ state, send, view, generate }: KeyActions) {
   const [copied, setCopied] = useState('');
   const counts = new Map<string, number>();
   for (const { keyId } of state.mappings) counts.set(keyId, (counts.get(keyId) ?? 0) + 1);
+  const sites = new Map<string, number>();
+  for (const { keyId } of state.defaults) sites.set(keyId, (sites.get(keyId) ?? 0) + 1);
   return <section className="adm-stack">
     <div className="row"><h3>SSH 密钥</h3>
       <button type="button" className="subtle" onClick={generate}><Plus size={15} aria-hidden/>生成密钥</button>
@@ -20,7 +22,7 @@ export function SshKeys({ state, send, view, generate }: KeyActions) {
         <button type="button" className="ssh-name" onClick={() => view(item.id)} aria-label={'查看公钥：' + item.name}>
           <strong>{item.name}</strong><ChevronRight size={14} aria-hidden/>
         </button>
-        <span className="adm-info">ED25519 · {counts.get(item.id) ?? 0} 个仓库</span>
+        <span className="adm-info">ED25519 · {counts.get(item.id) ?? 0} 条映射{sites.has(item.id) && ` · ${sites.get(item.id)} 个站点默认`}</span>
         <div className="ssh-links">
           <button type="button" aria-live="polite" onBlur={() => setCopied('')} onClick={async () => {
             try {
@@ -72,10 +74,15 @@ function PublicKey({ label, material, manual }: { label: string; material: SshMa
 
 export function KeyDetails({ state, send, item, manual }: SshControls & { item: Key; manual?: boolean }) {
   const count = state.mappings.filter(entry => entry.keyId === item.id).length;
+  const defaults = state.defaults.filter(entry => entry.keyId === item.id);
   const target = { expectedVersion: state.version, keyId: item.id };
   return <>
+    {!!defaults.length && <div className="adm-info">以下站点使用此默认密钥，删除密钥前请先更改或移除规则：
+      {defaults.map(rule => <p key={rule.origin}>{rule.origin} · {rule.organizations.join('、')}</p>)}
+    </div>}
     {item.pending && <>
-      <p>请先把候选公钥添加到 Git 服务，保留原公钥。{count > 0 ? `全部 ${count} 条映射验证通过后才切换。` : '此密钥暂无仓库映射。'}</p>
+      <p>请先把候选公钥添加到 Git 服务，保留原公钥。{count > 0 && `索引器会验证全部 ${count} 条单仓库映射。`}</p>
+      {!!defaults.length && <p>以上站点的默认密钥将一并轮换。对默认规则，索引器只验证已绑定且依赖此密钥的仓库，不会遍历整个组织。</p>}
       <PublicKey label="候选公钥" material={item.pending}/>
       <div className="adm-actions">
         <Confirm label="取消轮换" title="放弃候选密钥" onConfirm={() => send({ action: 'cancelRotation', ...target })}>
@@ -83,15 +90,16 @@ export function KeyDetails({ state, send, item, manual }: SshControls & { item: 
         </Confirm>
         <Confirm label="验证并启用" title="启用候选密钥" danger={false} onConfirm={() => send({ action: 'activateRotation', ...target })}>
           <p>确认已在 Git 服务中添加「{item.name}」的候选公钥：</p><code>{item.pending.fingerprint}</code>
-          <p>{count ? `索引器会逐一验证 ${count} 条映射，失败则保留原密钥。` : '没有待验证的映射。'}启用成功后原密钥将失效。</p>
+          <p>{count || defaults.length ? '有待验证的仓库时，全部通过才会切换。' : '没有待验证的仓库。'}启用成功后原密钥将失效。</p>
+          {!!defaults.length && <p>同时轮换 {defaults.length} 个站点的默认密钥。请确认候选公钥已获相应只读权限。</p>}
         </Confirm>
       </div>
     </>}
     <PublicKey label={item.pending ? '原公钥' : '公钥'} material={item.active} manual={manual}/>
     {!item.pending && <p className="adm-info">请将公钥添加到 Git 服务并授予仓库读取权限。</p>}
-    {!count && !item.pending && <div className="adm-actions">
+    {!count && !defaults.length && !item.pending && <div className="adm-actions">
       <Confirm label="删除密钥" title="删除未使用的密钥" onConfirm={() => send({ action: 'deleteKey', ...target })}>
-        「{item.name}」没有关联映射。删除后无法恢复，请同时从 Git 服务移除对应公钥。
+        「{item.name}」既未用于单仓库映射，也不是站点默认密钥。删除后无法恢复，请同时从 Git 服务移除对应公钥。
       </Confirm>
     </div>}
   </>;

@@ -153,18 +153,20 @@ Skill 在两个时机提示建图：完成 `link` 后检查一次共享索引；
 
 `link` 只保存本机的看板项目提示，不会更改服务端数据源。站点管理员或具备完全权限的登记署名可为**尚未绑定**的活动项目选择一个代码源。绑定前核对项目、仓库和将获得源码访问权的署名。在线绑定无需重启；SSH 需先按下文为索引器配置密钥和主机校验。
 
-- **网页**：以管理员身份进入项目「代码地图 → 绑定仓库」或「管理 → 仓库」。Git / Gitea 可直接填写已核对的 HTTPS 或 SSH 克隆地址和跟踪分支（默认 `main`），绑定后自动拉取。不要填写密码或令牌。选「本地」只登记名称，不会读取浏览器或 NAS 上的目录。
+- **网页**：以管理员身份进入项目「代码地图 → 绑定仓库」或「管理 → 仓库」。Git / Gitea 填写已核对的 HTTPS 或 SSH 克隆地址，跟踪分支可以留空。不要填写密码或令牌。选「本地」只登记名称，不会读取浏览器或 NAS 上的目录。
 - **Agent**：需同时具备 `allProjects` 和 `canCreateProjects`。用下面任一命令，或在固定项目的 MCP 调用 `code_bind`，参数如 `{\"provider\":\"local\",\"repository\":\"notes\"}`。不能指定其他项目 ID、服务器路径、令牌或私钥。只绑定经确认的来源，不从提示文件自动推断授权。
 
 ```sh
 node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider git --remote https://github.com/OWNER/REPO.git --branch main
-node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --from-origin --branch main
-node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --remote ssh://git@git.example.org:2222/studio/notes.git --branch main
+node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --from-origin
+node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --remote ssh://git@git.example.org:2222/studio/notes.git --branch release/next
 node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider local --repository notes
 node braidwall.mjs code status --profile studio --project PROJECT_ID
 ```
 
-`--from-origin` 仅供 CLI 在已确认的普通 Git 检出中使用，与 `--remote` 二选一。它读取 `.git/config` 中唯一的 `remote.origin.url`，不读取包含文件、不采用推送地址或地址重写，也不猜测分支。MCP 请显式传入已批准的地址，例如 `{"provider":"gitea","remote":"ssh://git@git.example.org:2222/studio/notes.git","branch":"main"}`。索引器从服务器拉取，**不会借用工作站的私钥、SSH Agent 或主机别名**。
+`--from-origin` 仅供 CLI 在已确认的普通 Git 检出中使用，与 `--remote` 二选一。它读取 `.git/config` 中唯一的 `remote.origin.url`，不读取包含文件、不采用推送地址或地址重写。MCP 请显式传入已批准的地址，例如 `{"provider":"gitea","remote":"ssh://git@git.example.org:2222/studio/notes.git"}`。索引器从服务器拉取，**不会借用工作站的私钥、SSH Agent 或主机别名**。
+
+**分支选择**：新绑定和换绑前，索引器实际访问远端并检查分支。省略分支时采用远端 `HEAD` 指向的现有分支，不猜 `main`，也不使用本地当前分支。需要跟踪其他分支时，在网页填写分支名，CLI 用 `--branch`，MCP 用 `branch`。仓库不可读、没有分支、指定分支不存在，或留空时无法确认默认分支，都不会改动现有绑定。空仓库须先发布首次提交。选定后固定跟踪该分支，远端更改默认分支不会自动换绑。
 
 **管理仓库**：网页管理员可在「代码地图 → 管理仓库」换绑、改跟踪分支或解绑。换绑分配新的仓库 ID；旧索引与私有代码关联保留但不会出现在新仓库中。解绑不是擦除磁盘。并发操作发生冲突时先重新读取。Git 拉取失败时检查来源、分支、只读凭据及网络，也可手动拉取。未启用索引服务的站点须先完成下方部署。
 
@@ -172,14 +174,16 @@ node braidwall.mjs code status --profile studio --project PROJECT_ID
 
 ### 网页管理 SSH 凭据
 
-启用索引器后，管理员可直接在「管理 → 索引设置 → SSH 凭据」完成以下操作，无需重启。Agent 即使拥有全部项目和建项权限，也只能在首次绑定时使用已经批准的映射，不能管理密钥或主机信任。
+启用索引器后，管理员可直接在「管理 → 索引设置 → SSH 凭据」完成以下操作，无需重启。Agent 即使拥有全部项目和建项权限，也只能在首次绑定时使用已经批准的凭据，不能指定密钥、变更组织范围或管理主机信任。
 
-1. **生成密钥**：起一个易辨认的名称，复制公钥，在 Gitea 目标仓库的「设置 → 部署密钥」中添加，只授予读取权限。建议每个仓库使用单独的密钥。无需把电脑上的私钥交给网站。
+1. **生成密钥**：起一个易辨认的名称，复制公钥。仅访问一个仓库时，用该仓库的只读部署密钥。需要自动接入一组仓库时，将公钥添加到专用机器人账号，在 Gitea 组织中建一个覆盖「全部仓库」的团队，只允许读取代码，禁止建库，加入机器人。这样新增仓库也会被授权。只对允许项目成员读取源码的组织启用；个人仓库不随组织授权。不要提交私钥。
 2. **核对指纹**：从「同步策略」已批准的 SSH 站点中选择一项。通过 Git 服务器控制台或管理员提供的独立渠道核对同一算法的完整 SHA256 指纹，再确认信任。不能用本次连接返回的指纹自证。指纹变化时先查明原因，再重新核对；替换信任会影响使用该站点的映射。
-3. **配置仓库凭据**：选择项目和密钥，粘贴完整 SSH 克隆地址，例如 `ssh://git@git.example.org:2222/studio/notes.git`。测试连接可查看可读分支，不上传工作区，也不更改项目绑定。测试通过后保存映射，服务端会再次验证。映射仅匹配同一项目和同一地址原文；不同路径、端口或 SCP 写法不会自动共用。
-4. **绑定项目**：保存映射后点「继续绑定仓库」，核对项目、仓库地址、服务商和实际分支，再确认绑定。保存映射不会自动绑定或换绑。也可从「代码地图 → 绑定仓库」或 `code_bind` 选择同一地址。没有可用分支时先在 Git 服务上建立分支。
+3. **站点默认密钥**：选已信任的站点、机器人密钥和明确的组织名。例如只授权 `studio`，则匹配该站点的 `studio/notes.git`，不匹配 `Studio`、`studio-2` 或 `studio/sub/notes.git`。名称区分大小写，不支持通配符。一个站点配置一条规则，可列多个组织。保存规则不会创建绑定、遍历仓库或改变 Gitea 权限。
+4. **绑定项目**：已匹配规则时，直接在「代码地图 → 绑定仓库」填写 SSH 地址，或让 Agent 从已批准的 `origin` 首次绑定。无需再逐仓库添加映射。索引器会实际验证读取权限，成功后开始拉取。
 
-**轮换**：先生成候选密钥，将新公钥加到所有关联仓库，保留旧公钥。验证并启用时会检查全部关联仓库的读取权限；有一处失败就不切换。可以取消待启用的密钥。切换成功、确认同步正常后再从 Git 服务移除旧公钥。更换映射密钥和轮换均保留原索引历史。要移除仍在使用的映射先换绑或解绑，再移除不再使用的密钥或主机信任。
+**单仓库例外**：在「仓库凭据」选择项目和密钥，粘贴完整 SSH 克隆地址，例如 `ssh://git@git.example.org:2222/studio/notes.git`。测试连接可查看分支。保存时再次验证，之后可点「继续绑定仓库」。映射只匹配同一项目和同一地址原文，保存不等于绑定。运维预置凭据优先，其次是单仓库映射，最后才是站点默认密钥；读失败不会尝试其他密钥。
+
+**轮换与移除**：先生成候选密钥，将新公钥加到机器人账号或所有关联仓库，保留旧公钥。启用前会验证全部显式映射和当前依赖该默认密钥的绑定，包括已绑定项目正在跟踪的分支；有一处失败就不切换。还没有关联仓库时，首次绑定才会实际验证读取权限。可以取消待启用的密钥。切换成功、确认同步正常后再从 Git 服务移除旧公钥。轮换保留原索引历史。要删除或缩小仍在使用的规则，先为受影响的项目建立显式映射、换绑或解绑。移除不再使用的规则和映射后，才能删除相应的密钥或主机信任。
 
 **备份**：网页生成的私钥只保存在索引器的持久卷内，不会返回给网页、Agent 或看板快照。索引卷及其备份包含可用私钥，须限制访问并妥善加密保管。停写后备份和恢复整个索引卷，不要仅复制数据库或单个私钥。
 
@@ -234,7 +238,7 @@ node braidwall.mjs code status --profile studio --project PROJECT_ID
 
 把专用公钥登记为仓库的只读部署密钥，私钥放在索引器的 `code-config/notes.key` 中，权限 `0600`，需支持非交互拉取。向 Git 服务管理员独立核对主机公钥后写入 `code-config/known_hosts`，非默认端口使用 `[git.example.org]:2222`。不要关闭主机密钥校验。修改配置后运行 `docker compose --profile code restart indexer`，在「管理 → 索引设置」批准对应 SSH 站点，再从网页、CLI 或 MCP 绑定。
 
-凭据按项目 ID 与**完整克隆地址原文**匹配。端口 22 也支持 `git@git.example.org:studio/notes.git`，请在映射和绑定中使用相同写法；非默认端口使用 `ssh://`。绑定时 `422` 的 `reason` 分别提示来源未批准（`git_origin_denied`）、主机指纹未核验（`ssh_host_untrusted`）或缺少本项目与原文地址的密钥映射（`ssh_mapping_missing`）。绑定后拉取失败时核对容器到 Git 服务的网络、分支、主机密钥和私钥读取权限，不要退回明文 HTTP。
+运维预置凭据按项目 ID 与**完整克隆地址原文**匹配。端口 22 也支持 `git@git.example.org:studio/notes.git`，请在映射和绑定中使用相同写法；非默认端口使用 `ssh://`。绑定时 `422` 的 `reason` 分别提示来源未批准（`git_origin_denied`）、主机指纹未核验（`ssh_host_untrusted`）、未匹配凭据（`ssh_mapping_missing`）、仓库不可读（`git_remote_unreadable`）、空仓库（`git_empty`）、指定分支不存在（`git_branch_missing`）或无法确认默认分支（`git_default_missing`）。拉取失败时核对容器到 Git 服务的网络、分支、主机密钥和私钥读取权限，不要退回明文 HTTP。
 
 基础状态返回 `404` 时，`repository_unbound` 表示项目尚未绑定，`indexer_disabled` 表示站点未配置索引服务；服务暂时不可达会返回 `503`。普通 `404` 不代表可以新建绑定。`403` 先核对当前身份、项目范围及操作所需权限。
 

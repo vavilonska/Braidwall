@@ -139,10 +139,13 @@ export class Repository {
 
   async readHeads(source: GitSource, signal: AbortSignal, onLine: (line: string) => void): Promise<boolean> {
     validateGitSource(source);
-    if (!source.sshKeyFile) throw new IndexError(400, 'Expected SSH source');
     return this.#withTransport(source, async env => {
       if (signal.aborted) return false;
-      const { file, argv, options } = this.#command(['ls-remote', '--heads', '--', source.remote], env);
+      // Sort HEAD before the heads so even a target beyond the preview limit
+      // can be checked in one pass, regardless of remote advertisement order.
+      const { file, argv, options } = this.#command([
+        'ls-remote', '--symref', '--sort=refname', '--', source.remote, 'HEAD', 'refs/heads/*',
+      ], env);
       const child = spawn(file, argv, {
         ...options, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'],
       });

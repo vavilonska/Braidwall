@@ -22,7 +22,7 @@ export function useRepositoryChanges(projectId: string | undefined, onChanged: (
 
 export function RepositorySource({ binding }: { binding: CodeBindingInfo | CodeBind }) {
   return <span className="binding-source">{providerNames[binding.provider]} · <code>{binding.remote ?? binding.repository ?? 'local'}</code>
-    {binding.provider !== 'local' && <> · 分支 <code>{binding.branch || 'main'}</code></>}</span>;
+    {binding.provider !== 'local' && <> · {binding.branch ? <>分支 <code>{binding.branch}</code></> : '自动选择远端默认分支（HEAD）'}</>}</span>;
 }
 
 export function RepositoryManager({ project }: { project: Project }) {
@@ -117,9 +117,13 @@ function bindingFailure({ status, reason }: BindingError, ssh: boolean) {
     switch (reason) {
       case 'git_origin_denied': return '此 Git 站点未获批准。请在「管理 → 索引设置 → 同步策略」中核对协议、主机和端口。';
       case 'ssh_host_untrusted': return '此 SSH 主机尚未受信任。请在「索引设置 → SSH 凭据」中向 Git 服务管理员独立核实指纹后再信任。';
-      case 'ssh_mapping_missing': return '缺少 SSH 凭据映射。请在「索引设置 → SSH 凭据」中选择此项目，原样填写仓库地址，核对部署密钥、测试连接并保存映射。';
+      case 'ssh_mapping_missing': return '没有可用的 SSH 凭据。请在「索引设置 → SSH 凭据」中核对站点默认密钥的组织范围，或为此项目和完整仓库地址测试并保存映射。';
+      case 'git_remote_unreadable': return '无法读取远端仓库。请核对仓库地址、索引服务的网络连接和仓库读取权限。';
+      case 'git_branch_missing': return '远端没有此分支。请核对分支名和大小写，或留空使用远端默认分支。';
+      case 'git_default_missing': return '无法从远端 HEAD 确认默认分支。请手动指定已有的跟踪分支。';
+      case 'git_empty': return '远端仓库尚无可跟踪的分支。请先在仓库中创建分支并提交代码。';
       default: return '请核对 origin 地址和「管理 → 索引设置」中的可信 Git 站点。' +
-        (ssh ? '请在「SSH 凭据」中核对主机指纹，并为此项目和完整仓库地址测试并保存映射。' : '');
+        (ssh ? '请在「SSH 凭据」中核对主机指纹、站点默认密钥的组织范围或此项目的完整地址映射。' : '');
     }
   }
   return status === 400 ? '仓库信息无效，请检查名称、地址和跟踪分支。'
@@ -134,21 +138,21 @@ function BindingForm({ current, mapping, project, close, save, saving, error }: 
   const [provider, choose] = useState<CodeBind['provider'] | undefined>(mapping ? undefined : current?.provider ?? 'git');
   const [address, setRemote] = useState(current?.remote ?? '');
   const remote = mapping?.remote ?? address;
-  const [branch, setBranch] = useState(mapping ? '' : current?.provider !== 'local' && current?.branch || 'main');
+  const [branch, setBranch] = useState(current && current.provider !== 'local' ? current.branch : '');
+  const branchName = branch.trim();
   const options = useMemo(() => mapping?.tested?.branches.map(name => <option key={name} value={name}/>), [mapping?.tested]);
   const [repository, setRepository] = useState(current?.provider === 'local' ? current.repository : '');
   const [invalid, setInvalid] = useState('');
   const [proposal, confirm] = useState<CodeBind | null>();
   const local = provider === 'local';
   const ssh = !local && /^(?:ssh:\/\/|git@)/.test(remote.trimStart());
-  const branchOnly = current && !local && current.provider === provider && current.remote === remote.trim() && current.branch !== (branch.trim() || 'main');
+  const branchOnly = current && !local && current.provider === provider && current.remote === remote.trim() && current.branch !== branchName;
   const action = current ? branchOnly ? '修改分支' : '换绑仓库' : local ? '绑定仓库' : '绑定并建立索引';
-  const ready = !mapping || !!(provider && branch.trim());
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!ready) return;
+    if (!provider) return;
     const result = codeBind.safeParse(local ? { provider, repository:repository.trim() || undefined }
-      : { provider, remote, branch:branch.trim() || 'main' });
+      : { provider, remote, ...(branchName && { branch: branchName }) });
     if (!result.success) {
       setInvalid(local ? '仓库名称须以字母或数字开头，可包含空格、点、下划线或短横线，不能填写路径。'
         : result.error.issues.some(issue => issue.path[0] === 'branch') ? '请输入有效的跟踪分支名称。'
@@ -161,7 +165,7 @@ function BindingForm({ current, mapping, project, close, save, saving, error }: 
   return <form onSubmit={submit} autoComplete="off">
     <fieldset className="binding-fields" disabled={saving}>
       {current && <p className="adm-info">当前仓库 · <RepositorySource binding={current}/></p>}
-      {mapping && <p className="adm-info">请选择 Git 或 Gitea，并核对要跟踪的分支。</p>}
+      {mapping && <p className="adm-info">请选择 Git 或 Gitea，再核对仓库地址和分支选择。</p>}
       <div className="segments" role="group" aria-label="仓库来源">{providers.map(item => mapping && item === 'local' ? null :
         <button type="button" key={item} aria-pressed={provider === item} onClick={() => { choose(item); setInvalid(''); }}>
           {providerNames[item]}</button>)}</div>
@@ -174,15 +178,23 @@ function BindingForm({ current, mapping, project, close, save, saving, error }: 
         {mapping ? <p className="binding-source">仓库地址 · <code>{remote}</code></p> : <div className="binding-field">
           <label>仓库地址<input inputMode="url" spellCheck={false} autoCapitalize="none" required maxLength={512} value={remote}
             placeholder={`https://${provider === 'gitea' ? 'gitea.com' : 'github.com'}/owner/repo.git`}
-            onChange={e => { setRemote(e.target.value); setInvalid(''); }}/></label>
+            onChange={e => {
+              const next = e.target.value.trim();
+              if (next !== remote.trim()) setBranch(next === current?.remote ? current.branch : '');
+              setRemote(e.target.value); setInvalid('');
+            }}/></label>
           <p className="adm-info">原样填写仓库的 HTTPS 或 SSH origin 地址，勿填密码、令牌或密钥。<br/>
-            SSH 示例：ssh://git@host:2222/<wbr/>team/repo.git 或 git@host:<wbr/>team/repo.git。在「索引设置 → SSH 凭据」中授权。</p>
+            SSH 示例：ssh://git@host:2222/<wbr/>team/repo.git 或 git@host:<wbr/>team/repo.git。优先使用项目的完整地址映射，否则按站点和组织匹配默认密钥。</p>
         </div>}
         <div className="binding-field">
           <label>跟踪分支<input spellCheck={false} autoCapitalize="none" maxLength={255} value={branch}
-            required={!!mapping} placeholder={mapping ? '请输入跟踪分支' : 'main'} list={options ? branchList : undefined}
+            placeholder="留空使用远端默认分支" list={options ? branchList : undefined}
             onChange={e => { setBranch(e.target.value); setInvalid(''); }}/></label>
           {options && <datalist id={branchList}>{options}</datalist>}
+          <p className="adm-info">
+            {mapping?.tested?.defaultBranch && <>测试时的默认分支：<code>{mapping.tested.defaultBranch}</code>。<br/></>}
+            留空时，索引服务会在绑定前核验远端 HEAD，跟踪当时的默认分支。无法确认时请手动指定。
+          </p>
           <p className="adm-info">绑定后，项目内的登记署名可查看源码并同步索引。</p>
         </div>
       </>}
@@ -190,7 +202,7 @@ function BindingForm({ current, mapping, project, close, save, saving, error }: 
       <div className="adm-actions">
         {current && <button type="button" className="adm-danger" onClick={() => confirm(null)}>解绑</button>}
         <button type="button" className="subtle" onClick={close}>取消</button>
-        <button type="submit" className="primary" disabled={!ready}>{saving ? '正在提交…' : mapping ? '核对绑定' : action}</button>
+        <button type="submit" className="primary" disabled={!provider}>{saving ? '正在提交…' : mapping ? '核对绑定' : action}</button>
       </div>
     </fieldset>
     {proposal !== undefined && <Modal title={proposal ? `确认${action}？` : '确认解绑仓库？'} onClose={() => confirm(undefined)}>

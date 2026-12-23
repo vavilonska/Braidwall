@@ -32,7 +32,7 @@
 .ssh-test summary { padding-block: 7px; }
 .ssh-mappings h4 { margin-bottom: 5px; font-size: 15px; }
 .ssh-mappings .ssh-row { padding-inline: 0; }
-.ssh-mappings .adm-grow { flex-basis: 210px; }
+.ssh-mappings .adm-grow, .ssh-defaults .adm-grow { flex-basis: 210px; }
 .adm-ssh > .adm-actions { margin-top: 12px; }
 .ssh-dialog :is(code, textarea), .ssh-mappings code { overflow-wrap: anywhere; white-space: pre-wrap; }
 .ssh-fingerprint { justify-content: space-between; padding-top: 10px; border-top: 1px solid var(--line); }

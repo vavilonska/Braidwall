@@ -156,7 +156,7 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
   assert.deepEqual(replay, created);
 });
 
-test('a fully authorized MCP can use only the SSH mapping approved by the administrator', async t => {
+test('CLI and MCP bind over SSH with exact project mappings or organization-scoped site defaults', async t => {
   const { f, admin, adminHeaders, cli, whenIdle } = await indexed(t);
   const forge = await startSshFixture(f.dir);
   t.after(() => forge.close());
@@ -186,21 +186,60 @@ test('a fully authorized MCP can use only the SSH mapping approved by the admini
   await cli.ok(['enroll', '--url', f.origin, ...profile, '--slug', 'reader', '--name', 'Reader'], { stdin: token });
   const unmapped = await cli.reject([...profile, '--project', other.id, 'code', 'bind', '--provider', 'gitea',
     '--remote', forge.remote]);
-  assert.match(unmapped, /HTTP 422.*deploy key/i);
+  assert.match(unmapped, /HTTP 422.*SSH/i);
   assert.doesNotMatch(unmapped, /Git origin|verify the SSH host/i);
-  await cli.mcp<Reply>([...profile, '--project', project.id], async rpc => {
+  const bindMcp = (target: Project, branch: string, revision: string) => cli.mcp<Reply>([...profile, '--project', target.id], async rpc => {
     const bind = (extra: object = {}) => rpc('tools/call', { name: 'code_bind',
       arguments: { provider: 'gitea', remote: forge.remote, ...extra } });
     assert.ok((await bind({ keyId })).isError);
+    const missing = await bind({ branch: 'missing' });
+    assert.ok(missing.isError);
+    assert.match(missing.content[0].text, /HTTP 422.*branch/i);
     const result = await bind();
     assert.ok(!result.isError, result.content[0].text);
     const response = JSON.parse(result.content[0].text) as CodeBindingResult;
     assert.equal(response.binding?.remote, forge.remote);
+    assert.equal(response.binding?.branch, branch);
     for (const value of [keyId, active.publicKey, active.fingerprint, forge.fingerprint]) assert.ok(!result.content[0].text.includes(value));
     await whenIdle();
     const status = await rpc('tools/call', { name: 'code_status', arguments: {} });
-    assert.equal(JSON.parse(status.content[0].text).revision, forge.revision);
+    assert.equal(JSON.parse(status.content[0].text).revision, revision);
   });
+  await bindMcp(project, 'main', forge.revision);
+
+  // Keep the two branches on different commits so status verifies the actual pull.
+  const releaseRevision = forge.revision;
+  const mainRevision = forge.advance();
+  forge.setHead('release/next');
+  const site = { action: 'setDefault', origin: forge.origin, keyId };
+  await update({ ...site, organizations: ['Team'] });
+  mkdirSync(join(cli.cwd, '.git'));
+  writeFileSync(join(cli.cwd, '.git', 'config'),
+    `[remote "origin"]\n  url = ${forge.remote}\n[branch "main"]\n  remote = origin\n  merge = refs/heads/main\n`);
+  const flags = [...profile, '--project', other.id, 'code'];
+  const fromOrigin = [...flags, 'bind', '--provider', 'gitea', '--from-origin'];
+  const denied = await cli.reject(fromOrigin);
+  assert.match(denied, /HTTP 422.*SSH/i);
+  assert.doesNotMatch(denied, /Team|127\.0\.0\.1/);
+  assert.deepEqual(await admin(`/projects/${other.id}/code/binding`), { binding: null });
+
+  await update({ ...site, organizations: ['team'] });
+  const automatic = await cli.ok<CodeBindingResult>(fromOrigin);
+  assert.equal(automatic.binding?.remote, forge.remote);
+  assert.equal(automatic.binding?.branch, 'release/next');
+  await whenIdle();
+  assert.equal((await cli.ok<CodeStatus>([...flags, 'status'])).revision, releaseRevision);
+
+  const manual = await admin<Project>('/projects', { slug: 'ssh-manual', name: 'Manual branch' });
+  const git = [...profile, '--project', manual.id, 'code'];
+  const selected = await cli.ok<CodeBindingResult>([...git, 'bind', '--provider', 'git', '--remote', forge.remote, '--branch', 'main']);
+  assert.equal(selected.binding?.branch, 'main');
+  await whenIdle();
+  assert.equal((await cli.ok<CodeStatus>([...git, 'status'])).revision, mainRevision);
+
+  const target = await admin<Project>('/projects', { slug: 'ssh-auto', name: 'Automatic branch' });
+  await bindMcp(target, 'release/next', releaseRevision);
+  assert.deepEqual(sshState.parse(await admin(path)).mappings, state.mappings);
 });
 
 test('full boards work without a binding and never reuse links after a repository change', async t => {

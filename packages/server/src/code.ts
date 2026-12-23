@@ -24,7 +24,11 @@ const diagnostics: Record<IndexReason, string> = {
   repository_unbound: 'Project is not bound to a repository. Confirm the approved source before binding.',
   git_origin_denied: 'Git origin not approved. Ask an administrator to check the scheme, host and port in Index Settings.',
   ssh_host_untrusted: 'SSH host not trusted. Ask an administrator to independently verify the host fingerprint in SSH Credentials.',
-  ssh_mapping_missing: 'No SSH deploy key mapping for this project and exact remote. Ask an administrator to test and save it in SSH Credentials.',
+  ssh_mapping_missing: 'No matching SSH deploy key. Ask an administrator to check the approved organization or map this project and exact remote in SSH Credentials.',
+  git_remote_unreadable: 'Cannot read the Git repository. Check the clone address, server connectivity and read permissions.',
+  git_branch_missing: 'The requested branch was not found. Check the branch name and case.',
+  git_default_missing: 'Cannot identify the default branch. Specify an existing branch or fix the remote HEAD.',
+  git_empty: 'The repository has no branches. Publish an initial commit before binding.',
 };
 
 async function diagnostic(response: Response, operation: Operation) {

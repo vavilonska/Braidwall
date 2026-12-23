@@ -88,6 +88,8 @@ test('a fixed project needs both live actor privileges for first binding, not me
   for (const auth of [...restricted, full.headers]) {
     await denied(get(sshPath, auth));
     await denied(write(sshPath, { action: 'generate', expectedVersion: 1, name: 'deploy' }, auth));
+    await denied(write(sshPath, { action: 'setDefault', expectedVersion: 1, origin: 'ssh://forge', keyId: randomUUID(), organizations: ['team'] }, auth));
+    await denied(write(sshPath, { action: 'removeDefault', expectedVersion: 1, origin: 'ssh://forge' }, auth));
   }
   await denied(bind({ Cookie: admin.Cookie }));
   await denied(get(code + '/binding', full.headers));
@@ -100,6 +102,7 @@ test('a fixed project needs both live actor privileges for first binding, not me
   const ssh = { provider: 'gitea', remote: 'ssh://git@forge.example.invalid:2222/team/notes.git' };
   await denied(write(code + '/bind', ssh, global.headers));
   await denied(write(code + '/bind', { ...ssh, knownHostsFile: 'private-file' }, full.headers), 400);
+  await denied(write(code + '/bind', { ...ssh, keyId: randomUUID() }, full.headers), 400);
   const blocked = await write(code + '/bind', ssh, full.headers);
   assert.equal(blocked.status, 422);
   const failure = await blocked.json() as { reason: string; error: string };
@@ -190,6 +193,11 @@ test('SSH administration exposes only public keys and checks live projects befor
   await denied(write(sshPath, generate), 409);
   const target = { projectId: project.id, remote: 'ssh://git@forge.example.invalid:2222/team/notes.git' };
   const probe = { ...target, expectedVersion: saved.version, keyId: saved.keys[0].id };
+  const rule = { action: 'setDefault', origin: 'ssh://forge.example.invalid:2222', organizations: ['team'],
+    expectedVersion: saved.version, keyId: saved.keys[0].id };
+  await denied(write(sshPath, { ...rule, organizations: ['*'] }), 400);
+  await denied(write(sshPath, { ...rule, projectId: project.id }), 400);
+  assert.deepEqual(await ok(write(sshPath, rule)), { kind: 'failure', reason: 'notApproved' });
   assert.deepEqual(await ok(write(sshPath, { ...probe, action: 'test' })), { kind: 'failure', reason: 'notApproved' });
   await ok(write(base, { expectedVersion: project.version }, admin, 'DELETE'));
   for (const action of ['test', 'map']) {
@@ -246,6 +254,13 @@ test('only recognized indexer reasons for the current operation reach a still-au
   const body = await missing.json() as { reason: string; error: string };
   assert.equal(body.reason, reason);
   assert.doesNotMatch(body.error, /diagnostic-secret|forge\.example|Git origin|verify the host/i);
+  for (reason of ['git_remote_unreadable', 'git_branch_missing', 'git_default_missing', 'git_empty']) {
+    const response = await bind();
+    assert.equal(response.status, 422);
+    const diagnostic = await response.json() as { reason: string; error: string };
+    assert.equal(diagnostic.reason, reason);
+    assert.doesNotMatch(diagnostic.error, /diagnostic-secret|forge\.example|private-file/);
+  }
   for (reason of ['repository_unbound', '__proto__', 'diagnostic-secret']) {
     const response = await bind();
     assert.equal(response.status, 422);

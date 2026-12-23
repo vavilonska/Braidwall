@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actorColor, artifactUrl, codeBind, color, duration, icon, isStale, localDate, nowSchema, profileName, status } from '../src/index.ts';
+import {
+  actorColor, artifactUrl, codeBind, color, duration, icon, isStale, localDate, matchSshDefault, nowSchema,
+  profileName, sshDefault, sshState, status,
+} from '../src/index.ts';
 import { randomUUID } from 'node:crypto';
 
 test('only web links become anchors; untrusted styles, icon names and reserved profiles fail closed', () => {
@@ -50,6 +53,27 @@ test('Git and Gitea accept SSH clone addresses, not shell options, credentials o
   }
   for (const field of ['sshKeyFile', 'knownHostsFile', 'username', 'sshCommand']) {
     assert.equal(codeBind.safeParse({ ...ssh, [field]: 'private' }).success, false);
+  }
+});
+
+test('SSH defaults require a literal organization and one approved site, never a path prefix', () => {
+  const keyId = randomUUID();
+  const rule = sshDefault.parse({ origin: 'ssh://forge.example:22', keyId, organizations: ['Studio', 'data-lab.tools'] });
+  const legacy = { kind: 'state', version: 1, origins: [], hosts: [], keys: [], mappings: [] };
+  assert.deepEqual(sshState.parse(legacy).defaults, []);
+  assert.equal(sshState.safeParse({ ...legacy, defaults: [rule, { ...rule, origin: 'ssh://forge.example:22' }] }).success, false);
+  for (const organizations of [[], [''], ['*'], ['Studio', 'Studio'], ['a/b'], ['a..b'], ['.org'], ['org.'], ['org '],
+    ['a'.repeat(65)], Array.from({ length: 65 }, (_, i) => `org-${i}`)]) {
+    assert.equal(sshDefault.safeParse({ ...rule, organizations }).success, false);
+  }
+  for (const remote of ['git@FORGE.example:Studio/app.git', 'ssh://git@forge.example:22/data-lab.tools/app', 'ssh://forge.example/Studio/示例.git']) {
+    assert.equal(matchSshDefault([rule], remote), rule);
+  }
+  for (const remote of ['https://forge.example/Studio/app', 'ssh://forge.example:2222/Studio/app', 'git@other:Studio/app',
+    'git@forge.example:studio/app', 'git@forge.example:Studio2/app', 'git@forge.example:Studio/group/app',
+    'git@forge.example:Studio/../app', 'git@forge.example:Studio%2fother/app', 'git@forge.example:Studio/.git',
+    'git@forge.example:Studio/app/', 'ssh://forge.example/Studio//app']) {
+    assert.equal(matchSshDefault([rule], remote), undefined, remote);
   }
 });
 

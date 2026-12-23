@@ -16,6 +16,7 @@ export function SshHosts({ state, check, onPolicy }: { state: SshState; check: (
       {state.hosts.map(host => <div key={host.origin} className="ssh-row">
         <span className="ssh-origin">{host.origin}</span>
         {state.origins.includes(host.origin) ? <span className="ssh-ok">已核对</span> : <span className="adm-info">站点未获批准</span>}
+        {state.defaults.some(rule => rule.origin === host.origin) && <span className="adm-info">已设默认密钥</span>}
         <div className="ssh-links"><button type="button" onClick={() => check(host.origin)}>查看</button></div>
       </div>)}
     </div>}
@@ -30,6 +31,7 @@ export function HostCheck({ state, send, initial }: SshControls & { initial: str
   const [origin, setOrigin] = useState(initial);
   const [found, setFound] = useState<SshHostKey[]>();
   const trusted = state.hosts.find(host => host.origin === origin);
+  const rule = state.defaults.find(item => item.origin === origin);
   const approved = state.origins.includes(origin);
   const target = { expectedVersion: state.version, origin };
   function discover() {
@@ -45,8 +47,9 @@ export function HostCheck({ state, send, initial }: SshControls & { initial: str
     {trusted && <div className="adm-stack">
       <strong>已信任的主机指纹</strong>
       <Fingerprint host={trusted}/>
+      {rule && <p className="adm-info">站点默认密钥：{state.keys.find(key => key.id === rule.keyId)?.name}。移除信任前，请先移除本站点的默认密钥规则。</p>}
       <div className="adm-actions">
-        <Confirm label="移除信任" title="移除主机信任" onConfirm={() => send({ action: 'forget', ...target })}>
+        <Confirm label="移除信任" title="移除主机信任" disabled={!!rule} onConfirm={() => send({ action: 'forget', ...target })}>
           <p>{origin}</p><Fingerprint host={trusted}/><p>移除后需重新核对指纹才能再次信任此主机。</p>
         </Confirm>
       </div>
@@ -66,7 +69,7 @@ export function HostCheck({ state, send, initial }: SshControls & { initial: str
             title={trusted ? '确认更换主机指纹' : '确认已独立核对'} danger={!!trusted}
             onConfirm={() => send({ action: 'trust', ...target, fingerprint: host.fingerprint })}>
             <p>{origin}</p>
-            {trusted && <><p>原指纹</p><Fingerprint host={trusted}/><p>替换后，该站点的所有网页凭据映射将使用以下新指纹：</p></>}
+            {trusted && <><p>原指纹</p><Fingerprint host={trusted}/><p>替换后，该站点的默认密钥和单仓库映射将使用以下新指纹：</p></>}
             <Fingerprint host={host}/>
             <p>请确认已通过独立渠道核对以上主机、算法和完整指纹。未经核实请取消。</p>
           </Confirm>}

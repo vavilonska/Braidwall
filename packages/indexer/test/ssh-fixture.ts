@@ -36,6 +36,7 @@ export async function startSshFixture(root: string) {
   }
 
   const uploads = new Set<ChildProcess>();
+  let nextRead: (() => void) | undefined;
   const serve = () => new ssh2.Server({ hostKeys: [host.private] }, client => {
     // ssh-keyscan opens short-lived sessions, including probes for other host-key algorithms.
     client.on('error', () => client.end());
@@ -53,6 +54,9 @@ export async function startSshFixture(root: string) {
         const channel = accept();
         const upload = spawn(binary, ['upload-pack', upstream], options);
         uploads.add(upload);
+        const notify = nextRead;
+        nextRead = undefined;
+        notify?.();
         channel.once('close', () => { if (uploads.has(upload)) upload.kill(); });
         channel.on('error', () => client.end());
         upload.once('error', () => channel.close());
@@ -101,6 +105,15 @@ export async function startSshFixture(root: string) {
       ssh = serve();
     },
     get revision() { return revision; }, advance,
+    setHead(branch: string) {
+      git(['-C', upstream, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
+    },
+    clearBranches(...branches: string[]) {
+      const names = branches.length ? branches : ['main', 'release/next'];
+      git(['-C', upstream, 'update-ref', '--stdin'], names.map(name => `delete refs/heads/${name}\n`).join(''));
+      if (names.includes('main')) revision = '';
+    },
+    onNextRead(callback: () => void) { nextRead = callback; },
     authorize(publicKey: string) {
       const key = ssh2.utils.parseKey(publicKey);
       if (key instanceof Error) throw key;

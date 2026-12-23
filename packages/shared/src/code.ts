@@ -33,7 +33,8 @@ export function bindingDenied(identity: Identity) {
 }
 
 // Only these machine-readable reasons can be translated across the indexer boundary.
-export type IndexReason = 'repository_unbound' | 'git_origin_denied' | 'ssh_host_untrusted' | 'ssh_mapping_missing';
+export type IndexReason = 'repository_unbound' | 'git_origin_denied' | 'ssh_host_untrusted' | 'ssh_mapping_missing'
+  | 'git_remote_unreadable' | 'git_branch_missing' | 'git_default_missing' | 'git_empty';
 
 export function isGitBranch(branch: string): boolean {
   return !!branch && branch !== '@' && branch !== 'HEAD' && !branch.startsWith('-') && !branch.endsWith('.')

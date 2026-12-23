@@ -11,6 +11,7 @@ import {
 import { BindingStore, describe, digest, fingerprint, sameSource, type Binding } from './bindings.ts';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
 import { GitMirror, verifyGitea } from './git.ts';
+import { testGitRepository } from './git/ssh.ts';
 import { GraphStore } from './store.ts';
 import { codeMap, explore } from './query.ts';
 import { Uploads } from './sync.ts';
@@ -272,7 +273,15 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     if (!repo) throw new IndexError(404, 'Project is not bound to a repository', 'repository_unbound');
     return repo;
   }
-  function manage(pid: string, action: 'bind' | 'binding' | 'rebind', input: unknown) {
+  function* activeSshTargets() {
+    for (const { input, config } of projects.values()) {
+      if (input && config.git && !config.git.remote.startsWith('https://')) {
+        yield { projectId: config.projectId, remote: config.git.remote, branch: config.git.branch };
+      }
+    }
+  }
+  const probes = new Map<string, { controller: AbortController; result: Promise<unknown> }>();
+  async function manage(pid: string, action: 'bind' | 'binding' | 'rebind', input: unknown) {
     const current = projects.get(pid);
     if (action === 'binding') {
       empty.parse(input);
@@ -291,6 +300,34 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
       if (current?.config.repositoryId !== expectedRepositoryId) throw new IndexError(409, 'Repository changed');
       if (binding) next = bindings.prepare(pid, binding);
     }
+    if (next?.config.git) {
+      const git = next.config.git;
+      const source = next.input!;
+      const settings = bindings.settings;
+      const vault = git.sshKeyFile ? bindings.ssh : undefined;
+      const version = vault?.version;
+      if (probes.has(pid) || vault?.busy) throw new IndexError(409, 'Binding or SSH change in progress');
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+      const result = testGitRepository(git, signal, source.branch);
+      probes.set(pid, { controller, result });
+      try {
+        const probe = await result;
+        // Nothing else may yield between rechecking the policy and exchanging
+        // the live repository. A local bind or unbind can cancel a slow read.
+        running();
+        if (controller.signal.aborted || projects.get(pid) !== current || bindings.settings !== settings ||
+            vault?.busy || vault?.version !== version) throw new IndexError(409, 'Binding or policy changed');
+        if (!probe) throw new IndexError(422, 'Cannot read Git repository', 'git_remote_unreadable');
+        if (!probe.hasBranches) throw new IndexError(422, 'No Git branches', 'git_empty');
+        if (source.branch && !probe.requestedFound) throw new IndexError(422, 'Branch not found', 'git_branch_missing');
+        const branch = source.branch ?? probe.listing.defaultBranch;
+        if (!branch) throw new IndexError(422, 'No default branch', 'git_default_missing');
+        source.branch = git.branch = branch;
+      } finally {
+        probes.delete(pid);
+      }
+    }
     const result = describe(next);
     const replacement = next && open(next);
     try { bindings.save(pid, next); }
@@ -300,6 +337,7 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     }
     if (replacement) projects.set(pid, replacement);
     else projects.delete(pid);
+    probes.get(pid)?.controller.abort();
     current?.close();
     if (replacement?.config.git) replacement.refresh();
     return result;
@@ -346,8 +384,8 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     if (actorId !== 'admin') throw new IndexError(403, 'Administrator required');
     if (!Object.keys(input).length) return c.json(bindings.ssh.state);
     const action = sshAction.parse(input);
-    const result = await bindings.ssh.run(action, target => projects.get(target.projectId)?.input?.remote === target.remote);
-    if (result.kind === 'state' && ['map', 'trust', 'activateRotation'].includes(action.action)) {
+    const result = await bindings.ssh.run(action, activeSshTargets);
+    if (result.kind === 'state' && ['map', 'unmap', 'trust', 'activateRotation', 'setDefault', 'removeDefault'].includes(action.action)) {
       for (const repo of projects.values()) repo.updateCredentials(bindings);
     }
     return c.json(sshResult.parse(result));
@@ -364,7 +402,7 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     const payload = await c.req.json();
     running();
     if (action === 'bind' || action === 'binding' || action === 'rebind') {
-      return c.json(manage(pid, action, management.parse(payload).input));
+      return c.json(await manage(pid, action, management.parse(payload).input));
     }
     const repo = repository(pid);
     const result = await repo.request(action, envelope.parse(payload));
@@ -377,7 +415,9 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     writer.stopping = true;
     clearInterval(timer);
     clearInterval(gc);
-    await Promise.all([writer.idle, bindings.ssh.idle()]);
+    for (const { controller } of probes.values()) controller.abort();
+    const reads = Promise.allSettled(Array.from(probes.values(), probe => probe.result));
+    await Promise.all([writer.idle, bindings.ssh.idle(), reads]);
     dispose();
   }
   return { app, whenIdle: () => writer.idle, close: () => closing ??= shutdown() };

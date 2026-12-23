@@ -147,7 +147,7 @@ code.command('bind').description('Bind an approved source to an unbound base. Re
   .option('--repository <name>', 'local only: display label, not a path (default: local)', once)
   .option('--remote <url>', 'git/gitea: exact approved HTTPS or SSH fetch URL without credentials', once)
   .option('--from-origin', 'git/gitea: confirm this trusted checkout and use its single fetch origin instead of --remote')
-  .option('--branch <name>', 'git/gitea only: branch to index (default: main)', once)
+  .option('--branch <name>', 'git/gitea: track this branch; omit to use the remote default verified at bind time', once)
   .allowExcessArguments(false)
   .addHelpText('after', `\nRequires an enrolled Actor with both allProjects and canCreateProjects, or --admin --url.
 For git/gitea choose --remote or --from-origin. Examples:
@@ -156,9 +156,12 @@ For git/gitea choose --remote or --from-origin. Examples:
   --remote git@forge.example:team/notes.git             (port 22)
 Use --from-origin only after reviewing the raw URL in .git/config. It ignores
 includes, URL rewrites, push URLs and branch settings. It never changes origin.
-On HTTP 422 follow the reported prerequisite: origin approval in Index Settings,
-independent host fingerprint verification, or a tested deploy key mapping for
-this project and exact remote in SSH Credentials. Never supply keys or paths.
+The indexer checks the remote before binding. If it cannot verify the default
+branch from the remote HEAD, specify an approved branch with --branch.
+SSH uses the project's exact remote mapping first, then an administrator-approved
+default for that site and organization. Never supply keys or paths.
+On HTTP 422 follow the reported prerequisite. Ask an administrator to check
+origin approval, host trust or read access in Index Settings when needed.
 Git sources trigger a server pull. Local uploads require separate review and code sync approval.
 Only an administrator can replace or remove an existing binding in the web interface.`)
   .action(async ({ fromOrigin, ...fields }) => {

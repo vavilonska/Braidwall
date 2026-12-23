@@ -32,7 +32,7 @@ export function describe(binding?: Binding) {
 
 export function sameSource(current: CodeBind, next: CodeBind) {
   return current.provider === next.provider && current.remote === next.remote &&
-    (current.branch ?? 'main') === (next.branch ?? 'main') && (current.repository ?? 'local') === (next.repository ?? 'local');
+    (next.branch === undefined || (current.branch ?? 'main') === next.branch) && (current.repository ?? 'local') === (next.repository ?? 'local');
 }
 
 /** The process owning the live repositories also holds the SQLite exclusive
@@ -106,6 +106,8 @@ export class BindingStore {
     const { origin, path, ssh } = parseGitRemote(remote)!;
     if (!this.settings.gitOrigins.includes(origin)) throw new IndexError(422, 'Git origin not allowed', 'git_origin_denied');
     const credentials = this.configured(projectId, remote) ?? (ssh ? this.ssh.credentials({ projectId, remote }) : undefined);
+    // Older records without a branch tracked main. New candidates are not
+    // committed until the probe resolves and pins their actual branch.
     const git = {
       remote, branch: input.branch ?? 'main', username: credentials?.username,
       tokenFile: credentials?.tokenFile, caFile: credentials?.caFile,

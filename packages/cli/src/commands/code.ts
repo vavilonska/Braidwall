@@ -7,10 +7,10 @@ import type { Operation } from '../operations.ts';
 import { repository } from '../repository.ts';
 
 const remoteHelp = 'Use the exact approved HTTPS URL, ssh://git@HOST:PORT/OWNER/REPO.git (git@ optional) or git@HOST:OWNER/REPO.git. No local paths or credentials.';
-const sshSetup = 'Ask an administrator to verify the SSH host and test a read-only deploy key for this project and exact remote in Index Settings → SSH Credentials. Never send keys or known_hosts.';
+const sshSetup = 'SSH uses the project’s exact remote mapping first, then a site default for approved organizations. Ask an administrator about missing SSH access. Never send keys or known_hosts.';
 
 export const bindCode = {
-  description: 'First binding of the fixed project base, even with a pinned workspace. Never replace, unlink or upload. Requires allProjects and canCreateProjects. For local use an optional repository label (default local); for git/gitea supply remote and optional branch (default main). '
+  description: 'First binding of the fixed project base, even with a pinned workspace. Never replace, unlink or upload. Requires allProjects and canCreateProjects. For local use an optional repository label (default local). For git/gitea supply remote; omit branch to track the default verified from remote HEAD at binding, or specify an approved branch. '
     + remoteHelp + ' ' + sshSetup,
   input: codeBind,
   async execute(client, args, originRoot?: string) {

@@ -11,6 +11,7 @@ import test from 'node:test';
 import { maxCodeFileBytes, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeStatus } from '@braidwall/shared';
 import { loadConfig } from '../src/config.ts';
 import { GitMirror, validateGitSource, verifyGitea } from '../src/git.ts';
+import { testGitRepository } from '../src/git/ssh.ts';
 import { IndexError, type GitSource } from '../src/model.ts';
 import { startIndexer } from './binding-client.ts';
 
@@ -177,6 +178,7 @@ basicConstraints = critical,CA:TRUE
     ['fresh.ts', 'independent root'], ['src/示例.ts', null], ['keep.ts', null], ['renamed.ts', null], ['symlink.ts', null],
   ]) });
   redirect = true;
+  assert.equal(await testGitRepository(source, AbortSignal.timeout(20_000)), undefined);
   await assert.rejects(mirror.fetch(forced), error => error instanceof IndexError && error.status === 503 &&
     !error.message.includes(token) && !error.message.includes(authorization) && !error.message.includes(root));
   assert.equal(followed, false);
@@ -202,15 +204,27 @@ basicConstraints = critical,CA:TRUE
       await site.whenIdle();
       return site.post<CodeStatus>('status', {}, { projectId });
     }
-    const input = { provider: 'gitea', remote: source.remote, branch };
-    await site.post('bind', input, { expected: 422 });
+    const input = { provider: 'gitea', remote: source.remote };
+    async function rejected(binding: object, reason: string, projectId = 'demo') {
+      const denied = await site.post<{ reason: string }>('bind', binding, { projectId, expected: 422 });
+      assert.equal(denied.reason, reason);
+      assert.deepEqual(await site.post('binding', {}, { projectId }), { binding: null });
+      const body = JSON.stringify(denied);
+      assert.ok(!body.includes(token) && !body.includes(authorization) &&
+        !body.includes(JSON.stringify(root).slice(1, -1)) && !body.includes(root.replaceAll('\\', '/')));
+    }
+    await rejected(input, 'git_origin_denied');
     const { version, workspaceTtlSeconds } = await site.post<CodeIndexSettings>('settings');
     const settings = { expectedVersion: version, gitOrigins: [origin], pollSeconds: 30, workspaceTtlSeconds };
     const updated = await site.post<CodeIndexSettings>('settings', settings);
+    // Only release/next exists. An unborn HEAD is not permission to guess it.
+    await rejected(input, 'git_default_missing');
+    git(['-C', upstream, 'symbolic-ref', 'HEAD', ref]);
+    await rejected({ ...input, branch: 'missing' }, 'git_branch_missing');
     const { binding } = await site.post<CodeBindingResult>('bind', input);
     assert.ok(binding);
     const { repositoryId } = binding;
-    assert.deepEqual(binding, { ...input, repositoryId, repository, managed: true });
+    assert.deepEqual(binding, { ...input, branch, repositoryId, repository, managed: true });
     const state = await settled();
     assert.equal(state.state, 'ready');
     assert.equal(state.revision, current);
@@ -219,16 +233,13 @@ basicConstraints = critical,CA:TRUE
     assert.equal(answer.outcome, 'hit');
     assert.ok(answer.text.includes('src/app.ts'));
     // Matching just the project or just the remote would disclose this private tree.
-    await site.post('bind', input, { projectId: 'other' });
-    const denied = await settled('other');
-    assert.equal(denied.state, 'error');
-    assert.equal(denied.files, 0);
-    const failure = JSON.stringify(denied);
-    assert.ok(!failure.includes(token) && !failure.includes(root));
-    await site.post('rebind', { expectedRepositoryId: denied.repositoryId, binding: { provider: 'local' } }, { projectId: 'other' });
+    await rejected({ ...input, branch }, 'git_remote_unreadable', 'other');
+    await site.post('bind', { provider: 'local' }, { projectId: 'other' });
     assert.equal((await settled('other')).state, 'empty');
     const remove = { ...settings, expectedVersion: updated.version, gitOrigins: [] };
     await site.post('settings', remove, { expected: 409 });
+    // The resolved branch must survive a change of HEAD, including on restart.
+    git(['-C', upstream, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
     const next = push({ 'src/app.ts': 'export const arrivedViaPoll = true;' }, current);
     t.mock.timers.tick(30_000);
     assert.equal((await settled()).revision, next);
@@ -247,6 +258,35 @@ basicConstraints = critical,CA:TRUE
     await site.close();
     site = startIndexer(loadConfig(config), index);
     assert.equal((await site.post<CodeStatus>('status')).state, 'empty');
+  });
+
+  await t.test('only safe symbolic heads resolve, including branches outside the preview', async () => {
+    const oid = git(['-C', upstream, 'rev-parse', ref]).toString().trim();
+    const probe = (requested?: string) => testGitRepository(source, AbortSignal.timeout(20_000), requested);
+    git(['-C', upstream, 'update-ref', '--no-deref', 'HEAD', oid]);
+    const detached = await probe();
+    assert.ok(detached?.hasBranches);
+    assert.equal(detached.listing.defaultBranch, undefined);
+
+    const unsafe = 'bw_act_not-a-credential';
+    git(['-C', upstream, 'update-ref', `refs/heads/${unsafe}`, oid]);
+    git(['-C', upstream, 'symbolic-ref', 'HEAD', `refs/heads/${unsafe}`]);
+    const filtered = await probe(unsafe);
+    assert.ok(filtered);
+    assert.equal(filtered.requestedFound, false);
+    assert.equal(filtered.listing.defaultBranch, undefined);
+    assert.deepEqual(filtered.listing.branches, [branch]);
+
+    const refs = Array.from({ length: 2048 }, (_, i) => `create refs/heads/feature/${i} ${oid}\n`);
+    refs.push(`create refs/heads/trunk ${oid}\n`);
+    git(['-C', upstream, 'update-ref', '--stdin'], Buffer.from(refs.join('')));
+    git(['-C', upstream, 'symbolic-ref', 'HEAD', 'refs/heads/trunk']);
+    const large = await probe(branch);
+    assert.ok(large?.requestedFound);
+    assert.equal(large.listing.defaultBranch, 'trunk');
+    assert.equal(large.listing.truncated, true);
+    assert.equal(large.listing.branches.length, 2048);
+    assert.ok(!large.listing.branches.includes(branch) && !large.listing.branches.includes('trunk'));
   });
   git(['-C', author, 'push', '--quiet', upstream, `:${ref}`]);
   await assert.rejects(mirror.fetch(forced), { status: 503 });

@@ -103,15 +103,36 @@ export async function discoverHostKeys(origin: string): Promise<(SshHostKey & { 
   return keys;
 }
 
-export async function testSshRepository(source: GitSource, signal: AbortSignal): Promise<SshBranches | undefined> {
+export async function testGitRepository(source: GitSource, signal: AbortSignal, requested?: string):
+    Promise<{ listing: SshBranches; requestedFound: boolean; hasBranches: boolean } | undefined> {
   if (signal.aborted) return;
-  const result: SshBranches = { kind: 'branches', branches: [], truncated: false };
+  const listing: SshBranches = { kind: 'branches', branches: [], truncated: false };
+  let requestedFound = false;
+  let hasBranches = false;
+  let target: string | undefined;
+  let head: string | undefined;
   const ok = await probe(root => new Repository(root).readHeads(source, signal, line => {
-    if (result.truncated) return;
-    const head = /^([a-f0-9]+)\trefs\/heads\/(.+)$/s.exec(line);
-    if (!head || !revisionId.safeParse(head[1]).success || !sshBranches.shape.branches.element.safeParse(head[2]).success) return;
-    if (result.branches.length === 2048) result.truncated = true;
-    else result.branches.push(head[2]);
+    const symbolic = /^ref: refs\/heads\/(.+)\tHEAD$/s.exec(line);
+    if (symbolic) {
+      target = symbolic[1];
+      return;
+    }
+    const ref = /^([a-f0-9]+)\t(?:HEAD|refs\/heads\/(.+))$/s.exec(line);
+    if (!ref) return;
+    const [, oid, name] = ref;
+    if (listing.truncated && name !== requested && name !== target) return;
+    if (!revisionId.safeParse(oid).success || /^0+$/.test(oid)) return;
+    if (!name) {
+      head = oid;
+      return;
+    }
+    hasBranches = true;
+    if (!sshBranches.shape.branches.element.safeParse(name).success) return;
+    if (name === requested) requestedFound = true;
+    // A detached HEAD can share its commit with any number of branches.
+    if (name === target && oid === head) listing.defaultBranch = name;
+    if (listing.branches.length === 2048) listing.truncated = true;
+    else listing.branches.push(name);
   }));
-  if (ok && !signal.aborted) return result;
+  if (ok && !signal.aborted) return { listing, requestedFound, hasBranches };
 }

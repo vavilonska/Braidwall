@@ -16,9 +16,27 @@ const hostKey = z.strictObject({ algorithm: z.enum(['ssh-ed25519', 'ecdsa-sha2-n
 const host = hostKey.extend({ origin });
 const target = { projectId: id, remote: sshRemote };
 const mapping = z.strictObject({ ...target, keyId });
+const organization = z.string().max(64).regex(/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/);
+export const sshDefault = z.strictObject({
+  origin, keyId, organizations: z.array(organization).min(1).max(64).refine(names => new Set(names).size === names.length),
+});
+export type SshDefault = z.infer<typeof sshDefault>;
+
+// The host and default port are canonicalized, but a namespace is literal.
+// Do not let a rule for an owner implicitly authorize subgroups or path prefixes.
+export function matchSshDefault(defaults: readonly SshDefault[], remote: string) {
+  if (!defaults.length || remote.endsWith('/')) return;
+  const parsed = parseGitRemote(remote);
+  if (!parsed?.ssh) return;
+  const [owner, repo, extra] = parsed.path.split('/');
+  if (!repo || extra !== undefined || ['', '.', '..'].includes(repo.replace(/\.git$/, ''))) return;
+  return defaults.find(rule => rule.origin === parsed.origin && rule.organizations.includes(owner));
+}
+
 export const sshState = z.strictObject({
   kind: z.literal('state'), version, origins: z.array(origin).max(64), keys: z.array(key).max(128),
   hosts: z.array(host).max(64), mappings: z.array(mapping).max(512),
+  defaults: z.array(sshDefault).max(64).refine(rules => new Set(rules.map(rule => rule.origin)).size === rules.length).default([]),
 });
 export type SshState = z.infer<typeof sshState>;
 export type SshMaterial = z.infer<typeof material>;
@@ -31,12 +49,15 @@ export const sshAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.enum(['prepareRotation', 'activateRotation', 'cancelRotation', 'deleteKey']), ...change, keyId }),
   z.strictObject({ action: z.enum(['discover', 'forget']), ...change, origin }),
   z.strictObject({ action: z.literal('trust'), ...change, origin, fingerprint }),
+  sshDefault.extend({ action: z.literal('setDefault'), ...change }),
+  z.strictObject({ action: z.literal('removeDefault'), ...change, origin }),
   z.strictObject({ action: z.enum(['test', 'map']), ...change, ...target, keyId }),
   z.strictObject({ action: z.literal('unmap'), ...change, ...target }),
 ]);
 export type SshAction = z.infer<typeof sshAction>;
 export const sshBranches = z.strictObject({
   kind: z.literal('branches'), branches: z.array(codeBind.shape.branch.unwrap()).max(2048), truncated: z.boolean(),
+  defaultBranch: codeBind.shape.branch,
 });
 export type SshBranches = z.infer<typeof sshBranches>;
 export const sshResult = z.discriminatedUnion('kind', [

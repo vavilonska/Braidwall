@@ -102,7 +102,7 @@ test('SSH mappings require pinned hosts and live reads; rotation must work on ev
     { expected: 409 });
   await denied({ action: 'test', ...mapping }, 'connection');
   forge.authorize(active.publicKey);
-  await unchanged({ action: 'test', ...mapping }, { kind: 'branches', branches: ['main', 'release/next'], truncated: false });
+  await unchanged({ action: 'test', ...mapping }, { kind: 'branches', branches: ['main', 'release/next'], truncated: false, defaultBranch: 'main' });
   // A successful preview is not a capability: the remote can revoke access before save.
   forge.revoke(active.publicKey);
   await denied({ action: 'map', ...mapping }, 'connection');
@@ -205,4 +205,153 @@ test('SSH mappings require pinned hosts and live reads; rotation must work on ev
   assert.deepEqual(state.keys, []);
   assert.deepEqual(state.hosts, []);
   assert.deepEqual(state.mappings, []);
+});
+
+test('organization defaults probe actual access, pin HEAD and protect active repositories across restarts', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bw-default-'));
+  const index = join(root, 'index');
+  const forge = await startSshFixture(root);
+  const { origin, remote } = forge;
+  const config = { repositories: [], pollSeconds: 300, workspaceTtlSeconds: 3600,
+    bindingCredentials: [{ projectId: 'operator', remote, sshKeyFile: join(root, 'absent.key'), knownHostsFile: join(root, 'absent.hosts') }] };
+  let site = startIndexer(config, index);
+  t.after(async () => {
+    try { await site.close(); } finally {
+      await forge.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  async function ssh(input: object) {
+    const res = await site.app.request('/ssh', { method: 'POST', headers: site.headers,
+      body: JSON.stringify({ actorId: 'admin', source: true, input }) });
+    assert.equal(res.status, 200);
+    return sshResult.parse(await res.json());
+  }
+  let state = sshState.parse(await ssh({}));
+  async function change(command: Command, denied?: 'notApproved' | 'notTrusted' | 'connection' | 'inUse') {
+    const result = await ssh({ ...command, expectedVersion: state.version });
+    if (denied) {
+      assert.deepEqual(result, { kind: 'failure', reason: denied }, command.action);
+      return;
+    }
+    assert.equal(result.kind, 'state', command.action);
+    state = result;
+  }
+  const input = { provider: 'gitea', remote };
+  async function rejected(reason: string, source: object = input, projectId = 'demo') {
+    const failure = await site.post<{ reason: string }>('bind', source, { projectId, expected: 422 });
+    assert.equal(failure.reason, reason);
+    assert.deepEqual(await site.post('binding', {}, { projectId }), { binding: null });
+  }
+  await change({ action: 'generate', name: 'Robot' });
+  const keyId = state.keys[0].id;
+  const rule = { origin, keyId, organizations: ['team'] };
+  const set = { action: 'setDefault', ...rule } as const;
+  await change(set, 'notApproved');
+  const { version, pollSeconds, workspaceTtlSeconds } = await site.post<CodeIndexSettings>('settings');
+  await site.post('settings', { expectedVersion: version, pollSeconds, workspaceTtlSeconds, gitOrigins: [origin] });
+  await change(set, 'notTrusted');
+  await change({ action: 'trust', origin, fingerprint: forge.fingerprint });
+  await change(set);
+  assert.deepEqual(state.defaults, [rule]);
+  await change({ action: 'forget', origin }, 'inUse');
+  await change({ action: 'deleteKey', keyId }, 'inUse');
+  await rejected('ssh_mapping_missing', { ...input, remote: remote.replace('/team/', '/Team/') });
+  await rejected('ssh_mapping_missing', { ...input, remote: remote.replace('/team/', '/team/nested/') });
+  // A rule with no repository cannot prove access. The first bind still has to.
+  await change({ action: 'prepareRotation', keyId });
+  await change({ action: 'activateRotation', keyId });
+  await rejected('git_remote_unreadable');
+  const bot = state.keys[0].active.publicKey;
+  forge.authorize(bot);
+  await rejected('git_remote_unreadable', input, 'operator');
+  await change({ action: 'generate', name: 'Project override' });
+  const exact = state.keys.find(key => key.id !== keyId)!;
+  const target = { projectId: 'override', remote };
+  forge.authorize(exact.active.publicKey);
+  await change({ action: 'map', ...target, keyId: exact.id });
+  forge.revoke(exact.active.publicKey);
+  await rejected('git_remote_unreadable', input, target.projectId);
+  await rejected('git_branch_missing', { ...input, branch: 'missing' });
+  forge.setHead('missing');
+  await rejected('git_default_missing');
+  forge.setHead('release/next');
+
+  // Change the credential policy during the authenticated ls-remote, before
+  // the fixture starts upload-pack. An obsolete read must not publish a bind.
+  const started = Promise.withResolvers<void>();
+  forge.onNextRead(started.resolve);
+  const pending = site.post('bind', input, { expected: 409 });
+  await Promise.race([started.promise, pending.then(() => assert.fail('probe did not reach the server'))]);
+  await change({ action: 'removeDefault', origin });
+  await pending;
+  assert.deepEqual(await site.post('binding'), { binding: null });
+  await change(set);
+  const { binding } = codeBindingResult.parse(await site.post('bind', input));
+  assert.ok(binding);
+  assert.equal(binding.branch, 'release/next');
+  assert.deepEqual(state.mappings.map(item => item.projectId), ['override']);
+  await site.whenIdle();
+  const status = await site.post<CodeStatus>('status');
+  assert.equal(status.state, 'ready');
+  assert.equal(status.revision, forge.revision);
+  const expectedRepositoryId = binding.repositoryId;
+  forge.setHead('main');
+  await site.close();
+  site = startIndexer(config, index);
+  assert.deepEqual(await ssh({}), state);
+  assert.deepEqual(await site.post('bind', input), { binding });
+  await site.post('bind', { ...input, branch: 'main' }, { expected: 409 });
+  await site.whenIdle();
+  assert.equal((await site.post<CodeStatus>('status')).branch, 'release/next');
+  const failed = await site.post<{ reason: string }>('rebind', { expectedRepositoryId, binding: { ...input, branch: 'missing' } }, { expected: 422 });
+  assert.equal(failed.reason, 'git_branch_missing');
+  assert.deepEqual(await site.post('binding'), { binding });
+  await change({ ...set, organizations: ['team', 'second'] });
+  await change({ ...set, organizations: ['second'] }, 'inUse');
+  await change({ ...set, keyId: exact.id }, 'inUse');
+  await change({ action: 'removeDefault', origin }, 'inUse');
+  await change({ action: 'prepareRotation', keyId });
+  await change({ action: 'activateRotation', keyId }, 'connection');
+  forge.authorize(state.keys.find(key => key.id === keyId)!.pending!.publicKey);
+  await change({ action: 'activateRotation', keyId });
+  forge.revoke(bot);
+  await site.whenIdle();
+  assert.equal((await site.post<CodeStatus>('status')).state, 'ready');
+  // A readable HEAD is not sufficient to replace a key: the active binding
+  // follows release/next even though the server now advertises main.
+  const sibling = codeBindingResult.parse(await site.post('bind', input, { projectId: 'sibling' }));
+  assert.equal(sibling.binding?.branch, 'main');
+  await site.whenIdle();
+  forge.clearBranches('release/next');
+  await change({ action: 'prepareRotation', keyId });
+  forge.authorize(state.keys.find(key => key.id === keyId)!.pending!.publicKey);
+  await change({ action: 'activateRotation', keyId }, 'connection');
+  await change({ action: 'cancelRotation', keyId });
+  forge.authorize(exact.active.publicKey);
+  await change({ action: 'map', projectId: 'demo', remote, keyId: exact.id }, 'connection');
+  assert.deepEqual(await site.post('binding'), { binding });
+  await site.post('rebind', { expectedRepositoryId: sibling.binding!.repositoryId, binding: null }, { projectId: 'sibling' });
+  forge.setHead('missing');
+  forge.advance();
+  const manual = codeBindingResult.parse(await site.post('rebind', { expectedRepositoryId, binding: { ...input, branch: 'main' } }));
+  assert.equal(manual.binding?.branch, 'main');
+  await site.whenIdle();
+  assert.equal((await site.post<CodeStatus>('status')).revision, forge.revision);
+  await change({ action: 'map', projectId: 'demo', remote, keyId: exact.id });
+  await change({ action: 'unmap', projectId: 'demo', remote }, 'inUse');
+  await change({ action: 'removeDefault', origin });
+  await change({ action: 'deleteKey', keyId });
+  await site.whenIdle();
+  assert.equal((await site.post<CodeStatus>('status')).state, 'ready');
+  const racing = Promise.withResolvers<void>();
+  forge.onNextRead(racing.resolve);
+  const remoteBind = site.post('bind', { ...input, branch: 'main' }, { projectId: target.projectId, expected: 409 });
+  await Promise.race([racing.promise, remoteBind.then(() => assert.fail('probe did not reach the server'))]);
+  const local = codeBindingResult.parse(await site.post('bind', { provider: 'local' }, { projectId: target.projectId }));
+  await remoteBind;
+  assert.deepEqual(await site.post('binding', {}, { projectId: target.projectId }), local);
+  await site.post('rebind', { expectedRepositoryId: local.binding!.repositoryId, binding: null }, { projectId: target.projectId });
+  forge.clearBranches();
+  await rejected('git_empty', input, target.projectId);
 });
