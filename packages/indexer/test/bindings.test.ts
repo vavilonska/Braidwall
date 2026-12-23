@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { Hono } from 'hono';
 import type { CodeAnswer, CodeBindingResult, CodeIndexSettings, CodeStatus, SyncPlan, SyncResult } from '@braidwall/shared';
@@ -110,6 +111,38 @@ test('managed local bindings survive restart without staged uploads; CAS replace
   const fresh = await site.post<CodeBindingResult>('bind', local);
   assert.ok(fresh.binding && ![repositoryId, binding.repositoryId].includes(fresh.binding.repositoryId));
   assert.equal((await site.post<CodeStatus>('status')).files, 0);
+});
+
+test('upgrading a pre-migration registry preserves the graph identity guard and ordinary replacements', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bw-legacy-bindings-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'bindings.sqlite');
+  const legacy = new DatabaseSync(file);
+  legacy.exec('CREATE TABLE bindings (projectId TEXT PRIMARY KEY, operator TEXT, repositoryId TEXT, input TEXT) STRICT');
+  const source = { ...local, repository: 'Prior' };
+  legacy.prepare('INSERT INTO bindings VALUES(?,NULL,?,?)').run('demo', 'original', JSON.stringify(source));
+  legacy.close();
+  const site = startIndexer(config, root);
+  try {
+    const { binding } = await site.post<CodeBindingResult>('binding');
+    assert.equal(binding?.repositoryId, 'original');
+    assert.equal(binding?.repository, 'Prior');
+    assert.equal(binding?.addressVersion, undefined);
+  } finally { await site.close(); }
+  function replaceInput(input: object) {
+    const db = new DatabaseSync(file);
+    try { db.prepare('UPDATE bindings SET input=? WHERE projectId=?').run(JSON.stringify(input), 'demo'); }
+    finally { db.close(); }
+  }
+  replaceInput({ ...local, repository: 'Other' });
+  assert.throws(() => startIndexer(config, root), /new repositoryId/);
+  replaceInput(source);
+  const restored = startIndexer(config, root);
+  try {
+    const replacement = await restored.post<CodeBindingResult>('rebind', { expectedRepositoryId: 'original', binding: local });
+    assert.notEqual(replacement.binding?.repositoryId, 'original');
+    assert.equal((await restored.post<CodeStatus>('status')).repository, 'local');
+  } finally { await restored.close(); }
 });
 
 test('operator sources are read-only; explicit takeovers and tombstones respect changes of static identity', async t => {

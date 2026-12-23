@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import {
-  bindingDenied, canBindCode, codeBind, codeBindingResult, codeExplore, codeIndexSettings, codePermission, codeRebind,
+  bindingDenied, canBindCode, codeBind, codeBindingResult, codeExplore, codeIndexSettings, codeMigrate, codePermission, codeRebind,
   codeSettingsUpdate, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes, sshAction, sshResult, sshState,
   workspaceId, type CodeSync, type IndexReason, type SshAction,
 } from '@braidwall/shared';
@@ -12,7 +12,7 @@ import { codeActor, codeLinks } from './domain/code.ts';
 import { accessible, consistentRead } from './domain/store.ts';
 
 const root = '/projects/:pid/code';
-type Management = 'bind' | 'binding' | 'rebind' | 'settings' | 'ssh';
+type Management = 'bind' | 'binding' | 'rebind' | 'migrate' | 'settings' | 'ssh';
 type Operation = 'status' | 'map' | 'explore' | 'sync' | 'hook' | Management;
 const sitePaths: Partial<Record<Operation, string>> = { settings: '/settings', ssh: '/ssh' };
 const failures: Record<number, string> = {
@@ -29,10 +29,12 @@ const diagnostics: Record<IndexReason, string> = {
   git_branch_missing: 'The requested branch was not found. Check the branch name and case.',
   git_default_missing: 'Cannot identify the default branch. Specify an existing branch or fix the remote HEAD.',
   git_empty: 'The repository has no branches. Publish an initial commit before binding.',
+  git_history_mismatch: 'The destination branch does not contain the indexed revision. The address was not changed.',
+  git_migration_unavailable: 'Only a managed Git repository with a published index can change its address.',
 };
 
 async function diagnostic(response: Response, operation: Operation) {
-  const binding = operation === 'bind' || operation === 'rebind';
+  const binding = operation === 'bind' || operation === 'rebind' || operation === 'migrate';
   if (!(binding && response.status === 422 || operation === 'status' && response.status === 404)) return;
   const body = await jsonBody(response, 1024).catch(error => {
     if (!(error instanceof RequestError)) throw error;
@@ -41,6 +43,7 @@ async function diagnostic(response: Response, operation: Operation) {
   const reason = body?.reason;
   if (typeof reason !== 'string' || !Object.hasOwn(diagnostics, reason)) return;
   if ((reason === 'repository_unbound') !== (operation === 'status')) return;
+  if ((reason === 'git_history_mismatch' || reason === 'git_migration_unavailable') && operation !== 'migrate') return;
   return new RequestError(response.status, diagnostics[reason as IndexReason], undefined, reason);
 }
 
@@ -196,6 +199,7 @@ async function manage(c: Context<Env>, services: Services, operation: Management
   if (target) active(services, target);
   const input = operation === 'bind' ? codeBind.parse(body)
     : operation === 'rebind' ? codeRebind.parse(body)
+    : operation === 'migrate' ? codeMigrate.parse(body)
     : operation === 'settings' && c.req.method === 'PATCH' ? codeSettingsUpdate.parse(body) : action ?? {};
   const data = await post(services, pid, operation, JSON.stringify({ actorId, source: true, input })).finally(authorize);
   if (target) active(services, target);
@@ -210,6 +214,7 @@ export function registerCode(app: Hono<Env>, services: Services) {
   app.post(`${root}/bind`, c => manage(c, services, 'bind'));
   app.get(`${root}/binding`, c => manage(c, services, 'binding'));
   app.patch(`${root}/binding`, c => manage(c, services, 'rebind'));
+  app.post(`${root}/migrate`, c => manage(c, services, 'migrate'));
   app.on(['GET', 'PATCH'], '/admin/code/settings', c => manage(c, services, 'settings'));
   app.on(['GET', 'POST'], '/admin/code/ssh', c => manage(c, services, 'ssh'));
   for (const operation of ['status', 'links'] as const) {

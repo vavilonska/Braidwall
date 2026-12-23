@@ -149,7 +149,7 @@ test('SSH mappings require pinned hosts and live reads; rotation must work on ev
 
   const previousHost = forge.fingerprint;
   const published = forge.revision;
-  forge.rotateHost();
+  await forge.rotateHost();
   forge.advance();
   await site.post('sync', { action: 'refresh' }, { repositoryId });
   await site.whenIdle();

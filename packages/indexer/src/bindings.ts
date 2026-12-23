@@ -2,8 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
 import {
-  codeBind, codeBindingResult, codeIndexSettings, codeSettingsUpdate, id, parseGitRemote, type CodeBind, type CodeIndexSettings,
+  codeBind, codeBindingResult, codeIndexSettings, codeSettingsUpdate, id, parseGitRemote, version, type CodeBind, type CodeIndexSettings,
 } from '@braidwall/shared';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
 import { validateGitSource } from './git.ts';
@@ -15,10 +16,15 @@ export const digest = (value: string) => createHash('sha256').update(value).dige
 export const fingerprint = (repo: RepositoryConfig) =>
   digest(JSON.stringify([repo.provider, repo.repository, repo.git?.remote, repo.git?.branch]));
 
-// Only the validated client input, never the resolved transport, can be saved.
+// The on-disk graph marker remains immutable. Store both sides of an approved
+// address change with the new input, never in a separate filesystem write.
+const stamp = z.string().regex(/^[0-9a-f]{64}$/);
+const migration = z.strictObject({ version, original: stamp, current: stamp });
+
 export interface Binding {
   config: RepositoryConfig;
   input?: CodeBind;
+  migration?: z.infer<typeof migration>;
 }
 
 export function describe(binding?: Binding) {
@@ -27,6 +33,7 @@ export function describe(binding?: Binding) {
   return codeBindingResult.parse({ binding: {
     repositoryId, repository, provider, branch: git?.branch ?? 'local', managed: !!binding.input,
     remote: binding.input?.remote,
+    ...(binding.migration && { addressVersion: binding.migration.version }),
   } });
 }
 
@@ -59,8 +66,11 @@ export class BindingStore {
           CHECK ((repositoryId IS NULL) = (input IS NULL))
         ) STRICT;
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), value TEXT NOT NULL) STRICT;
-        COMMIT;
       `);
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('bindings') WHERE name='migration'").get()) {
+        this.db.exec('ALTER TABLE bindings ADD COLUMN migration TEXT CHECK (migration IS NULL OR input IS NOT NULL)');
+      }
+      this.db.exec('COMMIT');
       const saved = this.db.prepare('SELECT value FROM settings WHERE id=1').get();
       this.settings = codeIndexSettings.parse(saved ? JSON.parse(String(saved.value)) : {
         version: 1, pollSeconds: config.pollSeconds, workspaceTtlSeconds: config.workspaceTtlSeconds, gitOrigins: defaultOrigins,
@@ -85,7 +95,13 @@ export class BindingStore {
         continue;
       }
       configured.delete(pid);
-      if (row.input !== null) attach(this.prepare(pid, codeBind.parse(JSON.parse(String(row.input))), id.parse(row.repositoryId)));
+      if (row.input !== null) {
+        const restored = this.prepare(pid, codeBind.parse(JSON.parse(String(row.input))), {
+          repositoryId: id.parse(row.repositoryId), restoring: true,
+        });
+        if (row.migration !== null) restored.migration = migration.parse(JSON.parse(String(row.migration)));
+        attach(restored);
+      }
     }
     for (const config of configured.values()) attach({ config });
     // Don't discard overrides if opening the replacement configuration failed.
@@ -96,8 +112,8 @@ export class BindingStore {
     return this.config.bindingCredentials?.find(entry => entry.projectId === projectId && entry.remote === remote);
   }
 
-  prepare(projectId: string, input: CodeBind, restoredId?: string): Binding {
-    const repositoryId = restoredId ?? randomUUID();
+  prepare(projectId: string, input: CodeBind, existing?: { repositoryId: string; restoring?: boolean }): Binding {
+    const repositoryId = existing?.repositoryId ?? randomUUID();
     const { provider } = input;
     if (provider === 'local') {
       return { input, config: { projectId, repositoryId, provider, repository: input.repository ?? 'local' } };
@@ -116,7 +132,7 @@ export class BindingStore {
     // A removed mapping must not block other projects at startup. The existing
     // binding stays a Git source and fails closed when its mirror opens.
     if (ssh && !credentials) {
-      if (!restoredId) {
+      if (!existing?.restoring) {
         if (!this.ssh.state.hosts.some(host => host.origin === origin)) {
           throw new IndexError(422, 'SSH host not trusted', 'ssh_host_untrusted');
         }
@@ -131,9 +147,9 @@ export class BindingStore {
   }
 
   save(projectId: string, next?: Binding) {
-    this.db.prepare('INSERT OR REPLACE INTO bindings(projectId,operator,repositoryId,input) VALUES(?,?,?,?)')
+    this.db.prepare('INSERT OR REPLACE INTO bindings(projectId,operator,repositoryId,input,migration) VALUES(?,?,?,?,?)')
       .run(projectId, this.operators.get(projectId) ?? null, next?.config.repositoryId ?? null,
-        next ? JSON.stringify(next.input) : null);
+        next ? JSON.stringify(next.input) : null, next?.migration ? JSON.stringify(next.migration) : null);
   }
 
   update(input: unknown, active: Iterable<Binding>) {

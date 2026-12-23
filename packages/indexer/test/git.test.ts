@@ -8,10 +8,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import test from 'node:test';
+import { createGunzip } from 'node:zlib';
 import { maxCodeFileBytes, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeStatus } from '@braidwall/shared';
 import { loadConfig } from '../src/config.ts';
 import { GitMirror, validateGitSource, verifyGitea } from '../src/git.ts';
-import { testGitRepository } from '../src/git/ssh.ts';
+import { testGitRepository, verifyGitMigration } from '../src/git/ssh.ts';
 import { IndexError, type GitSource } from '../src/model.ts';
 import { startIndexer } from './binding-client.ts';
 
@@ -117,19 +118,27 @@ basicConstraints = critical,CA:TRUE
   // The test endpoint exposes only upload-pack on one authenticated URL.
   let redirect = false;
   let followed = false;
+  let served = upstream;
+  let afterAdvertise: (() => void) | undefined;
+  let uploads: Buffer[] | undefined;
+  let cancelFetch: AbortController | undefined;
   const path = `/self/hosted/${repository}.git`;
   server = createServer({ cert: readFileSync(caFile), key: readFileSync(join(root, 'key.pem')) }, async (req, res) => {
     if (req.url?.startsWith('/elsewhere')) { followed = true; res.writeHead(403).end(); return; }
     if (req.headers.authorization !== authorization) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="fixture"' }).end(); return; }
     if (redirect) { res.writeHead(302, { Location: '/elsewhere/info/refs?service=git-upload-pack' }).end(); return; }
-    const upload = ['-C', upstream, 'upload-pack', '--stateless-rpc'];
+    const upload = ['-C', served, 'upload-pack', '--stateless-rpc'];
     if (req.method === 'GET' && req.url === `${path}/info/refs?service=git-upload-pack`) {
       res.setHeader('Content-Type', 'application/x-git-upload-pack-advertisement');
       res.write('001e# service=git-upload-pack\n0000');
       res.end(git([...upload, '--advertise-refs', '.']));
+      afterAdvertise?.();
     } else if (req.method === 'POST' && req.url === `${path}/git-upload-pack`) {
+      const request = await buffer(req.headers['content-encoding'] === 'gzip' ? req.pipe(createGunzip()) : req);
+      uploads?.push(request);
+      if (cancelFetch) { cancelFetch.abort(); return; }
       res.setHeader('Content-Type', 'application/x-git-upload-pack-result');
-      res.end(git([...upload, '.'], await buffer(req)));
+      res.end(git([...upload, '.'], request));
     } else res.writeHead(404).end();
   });
   server.listen(0, '127.0.0.1');
@@ -155,6 +164,12 @@ basicConstraints = critical,CA:TRUE
     return git(['-C', author, 'rev-parse', local]).toString().trim();
   }
 
+  const verify = (revision: string, target = source, signal = AbortSignal.timeout(20_000)) =>
+    verifyGitMigration(target, revision, signal);
+  const rejected = (reason: string) => (error: unknown) => error instanceof IndexError && error.status === 422 &&
+    error.reason === reason && !error.message.includes(token) && !error.message.includes(authorization) &&
+    !error.message.includes(root) && !error.message.includes(source.remote);
+  await assert.rejects(verify('1'.repeat(40)), rejected('git_empty'));
   await assert.rejects(mirror.fetch(), { status: 503 }); // unborn branch, no fabricated revision
   const empty = push({});
   assert.deepEqual(await mirror.fetch(), { revision: empty, changes: new Map() });
@@ -177,8 +192,78 @@ basicConstraints = critical,CA:TRUE
   assert.deepEqual(await mirror.fetch(b), { revision: forced, changes: new Map([
     ['fresh.ts', 'independent root'], ['src/示例.ts', null], ['keep.ts', null], ['renamed.ts', null], ['symlink.ts', null],
   ]) });
+
+  await t.test('migration proves ancestry of the pinned branch, not HEAD, another ref or an identical tree', async t => {
+    const other = 'refs/heads/main';
+    git(['-C', upstream, 'update-ref', other, forced]);
+    const tip = push({ 'fresh.ts': 'independent root' }, b);
+    t.after(() => {
+      uploads = undefined;
+      afterAdvertise = undefined;
+      cancelFetch = undefined;
+      git(['-C', upstream, 'update-ref', ref, forced]);
+      git(['-C', upstream, 'update-ref', '-d', other]);
+      git(['-C', upstream, 'config', '--unset', 'uploadpack.allowFilter']);
+    });
+    git(['-C', upstream, 'config', 'uploadpack.allowFilter', 'true']);
+    uploads = [];
+    await assert.rejects(verify(tip, { ...source, branch: 'missing' }), rejected('git_branch_missing'));
+    await verify(tip);
+    assert.equal(uploads.length, 0);
+    await verify(a);
+    assert.ok(uploads.some(body => body.includes(`want ${tip}`)));
+    assert.ok(uploads.some(body => body.includes('filter tree:0')));
+    assert.ok(uploads.every(body => !body.includes(a) && !body.includes(forced)));
+    await assert.rejects(verify(forced), rejected('git_history_mismatch'));
+    assert.ok(uploads.every(body => !body.includes(forced)));
+
+    cancelFetch = new AbortController();
+    await assert.rejects(verify(b, source, cancelFetch.signal), rejected('git_remote_unreadable'));
+    assert.ok(cancelFetch.signal.aborted);
+    cancelFetch = undefined;
+
+    // Both tips contain a, but the branch moved after ls-remote.
+    afterAdvertise = () => {
+      afterAdvertise = undefined;
+      git(['-C', upstream, 'update-ref', ref, b]);
+    };
+    await assert.rejects(verify(a), rejected('git_remote_unreadable'));
+    await assert.rejects(verify(tip), rejected('git_history_mismatch'));
+  });
+
+  await t.test('migration deepens SHA-256 history without treating a SHA-1 as an abbreviation', async t => {
+    served = join(root, 'sha256.git');
+    t.after(() => { served = upstream; });
+    git(['init', '--bare', '--quiet', '--template=', '--object-format=sha256', served]);
+    const commit = `commit ${ref}\ncommitter Sample <test@example.invalid> 1700000000 +0000\ndata 4\ntest\n\n`;
+    git(['-C', served, 'fast-import', '--quiet'], Buffer.from(commit.repeat(40) + 'done\n'));
+    const base = git(['-C', served, 'rev-parse', `${ref}~39`]).toString().trim();
+    await verify(base);
+    await assert.rejects(verify(base.slice(0, 40)), rejected('git_history_mismatch'));
+  });
+
+  await t.test('migration distinguishes invalid ref bytes from a literal UTF-8 replacement character', async t => {
+    served = join(root, 'byte-refs.git');
+    t.after(() => { served = upstream; });
+    git(['init', '--bare', '--quiet', '--template=', served]);
+    git(['-C', served, 'fetch', '--quiet', '--no-tags', upstream, ref]);
+    // Packed refs preserve arbitrary bytes even on filesystems with Unicode names.
+    const packed = join(served, 'packed-refs');
+    const refs = Buffer.concat([Buffer.from(`${forced} refs/heads/release-`), Buffer.from([0xff]),
+      Buffer.from(`\n${forced} ${ref}\n`)]);
+    writeFileSync(packed, refs);
+    assert.ok(git(['ls-remote', '--heads', served]).includes(0xff));
+    const target = { ...source, branch: 'release-\ufffd' };
+    await assert.rejects(verify(forced, target), rejected('git_branch_missing'));
+    await verify(forced);
+
+    writeFileSync(packed, Buffer.concat([Buffer.from(`${forced} refs/heads/${target.branch}\n`), refs]));
+    await verify(forced, target);
+  });
+
   redirect = true;
   assert.equal(await testGitRepository(source, AbortSignal.timeout(20_000)), undefined);
+  await assert.rejects(verify(forced), rejected('git_remote_unreadable'));
   await assert.rejects(mirror.fetch(forced), error => error instanceof IndexError && error.status === 503 &&
     !error.message.includes(token) && !error.message.includes(authorization) && !error.message.includes(root));
   assert.equal(followed, false);

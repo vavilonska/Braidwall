@@ -6,9 +6,12 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { getRequestListener } from '@hono/node-server';
 import {
-  sshState, type Actor, type CodeBindingResult, type CodeIndexSettings, type CodeLink, type CodeStatus, type NowItem, type Project,
+  sshState, type Actor, type Board, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeLink,
+  type CodeStatus, type Lane, type NowItem, type Project, type WallNode,
 } from '@braidwall/shared';
+import { consumer } from '../../cli/test/consumer.ts';
 import { createIndexer } from '../../indexer/src/service.ts';
+import { startSshFixture } from '../../indexer/test/ssh-fixture.ts';
 import { fixture, listenHttp } from './fixture.ts';
 
 type Headers = Record<string, string>;
@@ -25,7 +28,7 @@ async function ok<T>(request: Promise<Response>): Promise<T> {
 async function denied(request: Promise<Response>, expected = 403) {
   const response = await request;
   assert.equal(response.status, expected, response.url);
-  assert.doesNotMatch(await response.text(), /private-file|example\.invalid|tokenFile|codeRefs|PRIVATE KEY|diagnostic-secret/);
+  assert.doesNotMatch(await response.text(), /private-file|greeting\.ts|greetOverSsh|example\.invalid|tokenFile|codeRefs|PRIVATE KEY|diagnostic-secret/);
 }
 
 async function setup(t: TestContext, intercept?: (response: Response) => Response | Promise<Response>) {
@@ -55,9 +58,9 @@ async function setup(t: TestContext, intercept?: (response: Response) => Respons
     const actor = await ok<{ token: string; actor: Actor }>(write('/auth/enroll', {
       token: grant.token, slug, name: slug, supportsAllProjects: true,
     }, {}));
-    return { headers: { Authorization: `Bearer ${actor.token}` }, id: actor.actor.id };
+    return { headers: { Authorization: `Bearer ${actor.token}` }, id: actor.actor.id, token: actor.token };
   }
-  return { ...f, admin, project, base, code, get, write, enroll };
+  return { ...f, admin, project, base, code, get, write, enroll, whenIdle: indexer.whenIdle };
 }
 
 test('a fixed project needs both live actor privileges for first binding, not merely board or sync access', async t => {
@@ -153,6 +156,110 @@ test('administrator can bind, change and clear without leaking pinned links acro
   assert.equal(unbound.status, 404);
   assert.equal((await unbound.json() as { reason: string }).reason, 'repository_unbound');
   assert.deepEqual(await ok(get(code + '/binding')), { binding: null });
+});
+
+test('an admin can move an SSH repository without losing its indexed history or private milestone links', async t => {
+  const f = await setup(t);
+  const { admin, base, project, code, get, write, whenIdle } = f;
+  const forge = await startSshFixture(f.dir);
+  t.after(() => forge.close());
+  const { origin, remote: oldRemote } = forge;
+  const { version, pollSeconds, workspaceTtlSeconds } = await ok<CodeIndexSettings>(get(settings));
+  await ok(write(settings, { expectedVersion: version, pollSeconds, workspaceTtlSeconds, gitOrigins: [origin] }, admin, 'PATCH'));
+  let state = sshState.parse(await ok(get(sshPath)));
+  const update = async (body: object) => {
+    state = sshState.parse(await ok(write(sshPath, { ...body, expectedVersion: state.version })));
+  };
+  await update({ action: 'trust', origin, fingerprint: forge.fingerprint });
+  await update({ action: 'generate', name: 'Project' });
+  const [exact] = state.keys;
+  forge.authorize(exact.active.publicKey);
+  const mapping = { projectId: project.id, remote: oldRemote, keyId: exact.id };
+  await update({ action: 'map', ...mapping });
+  const { binding } = await ok<CodeBindingResult>(write(code + '/bind', { provider: 'gitea', remote: oldRemote }));
+  assert.ok(binding?.managed);
+  assert.equal(binding.branch, 'main');
+  assert.equal(binding.addressVersion, undefined);
+  const { repositoryId } = binding;
+  async function indexed() {
+    await whenIdle();
+    const status = await ok<CodeStatus>(get(code + '/status'));
+    assert.equal(status.state, 'ready');
+    assert.equal(status.repositoryId, repositoryId);
+    assert.equal(status.branch, 'main');
+    assert.equal(status.revision, forge.revision);
+    return status;
+  }
+  async function refresh() {
+    forge.advance();
+    await ok(write(code + '/sync', { action: 'refresh' }));
+    return indexed();
+  }
+  await indexed();
+  const revision = forge.revision;
+  const codeRefs = [{ path: 'src/greeting.ts', revision }];
+  const { id: laneId } = await ok<Lane>(write(base + '/lanes', { slug: 'main', name: 'Main' }));
+  const node = await ok<WallNode>(write(base + '/nodes', {
+    slug: 'release', title: 'Release', laneId, codeRefs, codeRepositoryId: repositoryId,
+  }));
+  const before = await refresh();
+  assert.deepEqual(before.versions.map(v => v.revision), [forge.revision, revision]);
+
+  // The old URL and deploy key no longer work. HEAD now points at the first commit, not the tracked branch.
+  const remote = forge.move('Workspace');
+  forge.revoke(exact.active.publicKey);
+  forge.setHead('release/next');
+  const actor = await f.enroll('reader', true, true);
+  const migration = { expectedRepositoryId: repositoryId, expectedRevision: forge.revision, remote };
+  const migrate = code + '/migrate';
+  await denied(write(migrate, migration, {}));
+  await denied(write(migrate, migration, actor.headers));
+  await denied(write(migrate, { ...migration, privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----' }), 400);
+  const missing = await write(migrate, migration);
+  assert.equal(missing.status, 422);
+  assert.equal((await missing.json() as { reason: string }).reason, 'ssh_mapping_missing');
+  await update({ action: 'generate', name: 'Organization' });
+  const organization = state.keys.find(key => key.id !== exact.id)!;
+  forge.authorize(organization.active.publicKey);
+  await update({ action: 'setDefault', origin, keyId: organization.id, organizations: ['Workspace'] });
+  await denied(write(migrate, { ...migration, expectedRevision: revision }), 409);
+  const { binding: moved } = await ok<CodeBindingResult>(write(migrate, migration));
+  assert.ok(moved);
+  assert.deepEqual(moved, { ...binding, repository: 'Workspace/project', remote, addressVersion: 1 });
+  assert.deepEqual(await ok(get(code + '/binding')), { binding: moved });
+  assert.deepEqual((await indexed()).versions, before.versions);
+  assert.deepEqual(sshState.parse(await ok(get(sshPath))).mappings, [mapping]);
+
+  const explore = { query: 'greetOverSsh', revision, source: true };
+  const historical = await ok<CodeAnswer>(write(code + '/explore', explore, actor.headers));
+  assert.equal(historical.revision, revision);
+  assert.match(historical.text, /return 1;/);
+  const links = code + '/links?repositoryId=' + repositoryId;
+  assert.deepEqual(await ok<CodeLink[]>(get(links, actor.headers)), [{ target: 'node', id: node.id, refs: codeRefs }]);
+  const cli = consumer(t);
+  const fullBoard = () => cli.ok<Board>(['--project', project.id, 'project', 'board'], {
+    env: { BRAIDWALL_URL: f.origin, BRAIDWALL_TOKEN: actor.token },
+  });
+  assert.deepEqual((await fullBoard()).nodes, [{ ...node, codeRefs }]);
+  const publicBoard = await ok<Board>(get(base + '/board', {}));
+  assert.deepEqual(publicBoard.nodes, [node]);
+  assert.doesNotMatch(JSON.stringify(publicBoard), /codeRefs|greeting\.ts|greetOverSsh/);
+  await denied(get(links, {}));
+  await denied(write(code + '/explore', explore, {}));
+
+  const change = (binding: object | null, expectedAddressVersion?: number) =>
+    write(code + '/binding', { expectedRepositoryId: repositoryId, expectedAddressVersion, binding }, admin, 'PATCH');
+  await denied(write(migrate, { ...migration, remote: oldRemote }), 409);
+  await denied(change(null), 409);
+  await denied(change(local), 409);
+  await refresh();
+  const { binding: replacement } = await ok<CodeBindingResult>(change(local, moved.addressVersion));
+  assert.ok(replacement);
+  assert.notEqual(replacement.repositoryId, repositoryId);
+  await denied(get(links), 409);
+  await denied(write(code + '/explore', explore), 404);
+  assert.deepEqual(await ok(get(code + '/links')), []);
+  assert.deepEqual((await fullBoard()).nodes, [node]);
 });
 
 test('index settings are versioned and a site origin is not a repository URL or credential', async t => {
@@ -261,7 +368,22 @@ test('only recognized indexer reasons for the current operation reach a still-au
     assert.equal(diagnostic.reason, reason);
     assert.doesNotMatch(diagnostic.error, /diagnostic-secret|forge\.example|private-file/);
   }
-  for (reason of ['repository_unbound', '__proto__', 'diagnostic-secret']) {
+  const migrate = () => write(code + '/migrate', {
+    expectedRepositoryId: 'repo-a', expectedRevision: 'a'.repeat(40), remote: 'git@forge.example.invalid:Workspace/repo.git',
+  });
+  const migrationReasons = ['git_history_mismatch', 'git_migration_unavailable'];
+  for (reason of migrationReasons) {
+    const response = await migrate();
+    assert.equal(response.status, 422);
+    const diagnostic = await response.json() as { reason: string; error: string };
+    assert.equal(diagnostic.reason, reason);
+    assert.doesNotMatch(JSON.stringify(diagnostic), /diagnostic-secret|forge\.example|private-file/);
+  }
+  reason = 'diagnostic-secret';
+  const unrecognized = await migrate();
+  assert.equal(unrecognized.status, 422);
+  assert.deepEqual(await unrecognized.json(), { error: 'Code request rejected' });
+  for (reason of ['repository_unbound', '__proto__', 'diagnostic-secret', ...migrationReasons]) {
     const response = await bind();
     assert.equal(response.status, 422);
     assert.deepEqual(await response.json(), { error: 'Code request rejected' });

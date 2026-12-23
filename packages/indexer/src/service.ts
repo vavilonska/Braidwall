@@ -5,17 +5,17 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import {
-  codeBind, codeExplore, codeRebind, codeScope, codeSync, id, mapInput, maxJsonBytes, sshAction, sshResult,
-  type CodeStatus, type CodeSync,
+  codeBind, codeExplore, codeMigrate, codeRebind, codeScope, codeSync, id, mapInput, maxJsonBytes, sshAction, sshResult,
+  type CodeBind, type CodeMigrate, type CodeStatus, type CodeSync,
 } from '@braidwall/shared';
 import { BindingStore, describe, digest, fingerprint, sameSource, type Binding } from './bindings.ts';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
 import { GitMirror, verifyGitea } from './git.ts';
-import { testGitRepository } from './git/ssh.ts';
+import { testGitRepository, verifyGitMigration } from './git/ssh.ts';
 import { GraphStore } from './store.ts';
 import { codeMap, explore } from './query.ts';
 import { Uploads } from './sync.ts';
-import { IndexError, type GraphView } from './model.ts';
+import { IndexError, type GitSource, type GraphView } from './model.ts';
 
 const envelope = z.strictObject({ actorId: id, repositoryId: id.optional(), source: z.boolean(), input: z.object({}).passthrough() });
 const management = envelope.omit({ repositoryId: true }).extend({ source: z.literal(true) });
@@ -41,9 +41,20 @@ function scipArtifacts(dir: string | undefined, revision: string) {
   }
 }
 
+async function resolveBranch(git: GitSource, source: CodeBind, signal: AbortSignal) {
+  const probe = await testGitRepository(git, signal, source.branch);
+  if (!probe) throw new IndexError(422, 'Cannot read Git repository', 'git_remote_unreadable');
+  if (!probe.hasBranches) throw new IndexError(422, 'No Git branches', 'git_empty');
+  if (source.branch && !probe.requestedFound) throw new IndexError(422, 'Branch not found', 'git_branch_missing');
+  const branch = source.branch ?? probe.listing.defaultBranch;
+  if (!branch) throw new IndexError(422, 'No default branch', 'git_default_missing');
+  source.branch = git.branch = branch;
+}
+
 class Repository implements Binding {
-  readonly input: Binding['input'];
-  readonly config: RepositoryConfig;
+  input: Binding['input'];
+  config: RepositoryConfig;
+  migration: Binding['migration'];
   readonly uploads: Uploads;
   private readonly store: GraphStore;
   private readonly writer: Writer;
@@ -61,7 +72,8 @@ class Repository implements Binding {
   private writing = false;
   private retired = false;
 
-  constructor({ config, input }: Binding, root: string, writer: Writer, ttl: number) {
+  constructor({ config, input, migration }: Binding, root: string, writer: Writer, ttl: number) {
+    this.migration = migration;
     this.input = input;
     this.config = config;
     this.writer = writer;
@@ -69,8 +81,10 @@ class Repository implements Binding {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const binding = join(this.dir, 'binding');
     const identity = fingerprint(config);
-    if (!existsSync(binding)) writeFileSync(binding, identity, { flag: 'wx', mode: 0o600 });
-    else if (readFileSync(binding, 'utf8') !== identity) throw new Error('Use a new repositoryId for a different repository');
+    if (!migration && !existsSync(binding)) writeFileSync(binding, identity, { flag: 'wx', mode: 0o600 });
+    else if ((migration && migration.current !== identity) || readFileSync(binding, 'utf8') !== (migration?.original ?? identity)) {
+      throw new Error('Use a new repositoryId for a different repository');
+    }
     this.store = new GraphStore(join(this.dir, 'graph'));
     this.uploads = new Uploads(this.store, ttl);
     this.head = this.store.current()?.revision;
@@ -126,12 +140,43 @@ class Repository implements Binding {
     }
   }
 
+  checkBaseline(expectedRevision: string) {
+    const graph = this.store.current();
+    if (!this.input?.remote || !this.config.git || !graph) {
+      throw new IndexError(422, 'No managed Git index to migrate', 'git_migration_unavailable');
+    }
+    if (this.syncing || graph.revision !== expectedRevision) throw new IndexError(409, 'Index changed or updating');
+    return this.config.git;
+  }
+
+  prepareMove(bindings: BindingStore, { expectedRevision, remote }: CodeMigrate) {
+    const git = this.checkBaseline(expectedRevision);
+    if (git.remote === remote) throw new IndexError(400, 'Repository address is unchanged');
+    const { projectId, repositoryId, provider } = this.config;
+    const next = bindings.prepare(projectId, { provider, remote, branch: git.branch }, { repositoryId });
+    next.migration = {
+      version: (this.migration?.version ?? 0) + 1,
+      original: this.migration?.original ?? fingerprint(this.config), current: fingerprint(next.config),
+    };
+    return next;
+  }
+
+  // Keep the open graph, its historical views and the upload/workspace owner.
+  // Only the transport and the user-visible source have changed.
+  move(next: Binding) {
+    this.config = next.config;
+    this.input = next.input;
+    this.migration = next.migration;
+    this.mirror = undefined;
+    this.refresh();
+  }
+
   // A credential change is not a new repository. Fence an in-flight fetch
   // from the previous transport and retain its last published graph.
   updateCredentials(bindings: BindingStore) {
     const { projectId, repositoryId, git } = this.config;
     if (!git || !this.input || git.remote.startsWith('https://')) return;
-    const next = bindings.prepare(projectId, this.input, repositoryId).config.git!;
+    const next = bindings.prepare(projectId, this.input, { repositoryId, restoring: true }).config.git!;
     if (git.sshKeyFile === next.sshKeyFile && git.knownHostsFile === next.knownHostsFile) return;
     this.config.git = next;
     this.mirror = undefined;
@@ -280,14 +325,15 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
       }
     }
   }
-  const probes = new Map<string, { controller: AbortController; result: Promise<unknown> }>();
-  async function manage(pid: string, action: 'bind' | 'binding' | 'rebind', input: unknown) {
+  const probes = new Map<string, { controller: AbortController; result: Promise<void> }>();
+  async function manage(pid: string, action: 'bind' | 'binding' | 'rebind' | 'migrate', input: unknown) {
     const current = projects.get(pid);
     if (action === 'binding') {
       empty.parse(input);
       return describe(current);
     }
     let next: Binding | undefined;
+    let move: { repository: Repository; revision: string } | undefined;
     if (action === 'bind') {
       const source = codeBind.parse(input);
       if (current) {
@@ -296,39 +342,48 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
       }
       next = bindings.prepare(pid, source);
     } else {
-      const { expectedRepositoryId, binding } = codeRebind.parse(input);
-      if (current?.config.repositoryId !== expectedRepositoryId) throw new IndexError(409, 'Repository changed');
-      if (binding) next = bindings.prepare(pid, binding);
+      const change = action === 'migrate' ? codeMigrate.parse(input) : codeRebind.parse(input);
+      if (current?.config.repositoryId !== change.expectedRepositoryId ||
+          current.migration?.version !== change.expectedAddressVersion) throw new IndexError(409, 'Repository changed');
+      if ('remote' in change) {
+        next = current.prepareMove(bindings, change);
+        move = { repository: current, revision: change.expectedRevision };
+      } else if (change.binding) next = bindings.prepare(pid, change.binding);
     }
     if (next?.config.git) {
       const git = next.config.git;
-      const source = next.input!;
       const settings = bindings.settings;
-      const vault = git.sshKeyFile ? bindings.ssh : undefined;
+      const vault = git.sshKeyFile || move?.repository.config.git?.sshKeyFile ? bindings.ssh : undefined;
       const version = vault?.version;
       if (probes.has(pid) || vault?.busy) throw new IndexError(409, 'Binding or SSH change in progress');
       const controller = new AbortController();
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
-      const result = testGitRepository(git, signal, source.branch);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(move ? 20_000 : 15_000)]);
+      const result = move ? verifyGitMigration(git, move.revision, signal) : resolveBranch(git, next.input!, signal);
       probes.set(pid, { controller, result });
-      try {
-        const probe = await result;
-        // Nothing else may yield between rechecking the policy and exchanging
-        // the live repository. A local bind or unbind can cancel a slow read.
+      const check = () => {
         running();
         if (controller.signal.aborted || projects.get(pid) !== current || bindings.settings !== settings ||
             vault?.busy || vault?.version !== version) throw new IndexError(409, 'Binding or policy changed');
-        if (!probe) throw new IndexError(422, 'Cannot read Git repository', 'git_remote_unreadable');
-        if (!probe.hasBranches) throw new IndexError(422, 'No Git branches', 'git_empty');
-        if (source.branch && !probe.requestedFound) throw new IndexError(422, 'Branch not found', 'git_branch_missing');
-        const branch = source.branch ?? probe.listing.defaultBranch;
-        if (!branch) throw new IndexError(422, 'No default branch', 'git_default_missing');
-        source.branch = git.branch = branch;
+        if (signal.aborted) throw new IndexError(422, 'Cannot verify Git repository', 'git_remote_unreadable');
+      };
+      try {
+        await result;
+      } catch (error) {
+        check();
+        throw error;
       } finally {
         probes.delete(pid);
       }
+      // No yield after the live policy, address and published baseline check.
+      check();
     }
     const result = describe(next);
+    if (move && next) {
+      move.repository.checkBaseline(move.revision);
+      bindings.save(pid, next);
+      move.repository.move(next);
+      return result;
+    }
     const replacement = next && open(next);
     try { bindings.save(pid, next); }
     catch (error) {
@@ -401,8 +456,10 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     }
     const payload = await c.req.json();
     running();
-    if (action === 'bind' || action === 'binding' || action === 'rebind') {
-      return c.json(await manage(pid, action, management.parse(payload).input));
+    if (action === 'bind' || action === 'binding' || action === 'rebind' || action === 'migrate') {
+      const { actorId, input } = management.parse(payload);
+      if (action === 'migrate' && actorId !== 'admin') throw new IndexError(403, 'Administrator required');
+      return c.json(await manage(pid, action, input));
     }
     const repo = repository(pid);
     const result = await repo.request(action, envelope.parse(payload));

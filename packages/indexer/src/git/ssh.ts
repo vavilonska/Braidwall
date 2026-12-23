@@ -103,15 +103,12 @@ export async function discoverHostKeys(origin: string): Promise<(SshHostKey & { 
   return keys;
 }
 
-export async function testGitRepository(source: GitSource, signal: AbortSignal, requested?: string):
-    Promise<{ listing: SshBranches; requestedFound: boolean; hasBranches: boolean } | undefined> {
-  if (signal.aborted) return;
-  const listing: SshBranches = { kind: 'branches', branches: [], truncated: false };
-  let requestedFound = false;
+async function inspectBranches(repo: Repository, source: GitSource, signal: AbortSignal, requested?: string, listing?: SshBranches) {
+  let requestedTip: string | undefined;
   let hasBranches = false;
   let target: string | undefined;
   let head: string | undefined;
-  const ok = await probe(root => new Repository(root).readHeads(source, signal, line => {
+  const ok = await repo.readHeads(source, signal, line => {
     const symbolic = /^ref: refs\/heads\/(.+)\tHEAD$/s.exec(line);
     if (symbolic) {
       target = symbolic[1];
@@ -120,19 +117,51 @@ export async function testGitRepository(source: GitSource, signal: AbortSignal, 
     const ref = /^([a-f0-9]+)\t(?:HEAD|refs\/heads\/(.+))$/s.exec(line);
     if (!ref) return;
     const [, oid, name] = ref;
-    if (listing.truncated && name !== requested && name !== target) return;
+    if (listing?.truncated && name !== requested && name !== target) return;
     if (!revisionId.safeParse(oid).success || /^0+$/.test(oid)) return;
     if (!name) {
       head = oid;
       return;
     }
     hasBranches = true;
+    if (!listing && name !== requested) return;
     if (!sshBranches.shape.branches.element.safeParse(name).success) return;
-    if (name === requested) requestedFound = true;
+    if (name === requested) requestedTip = oid;
+    if (!listing) return;
     // A detached HEAD can share its commit with any number of branches.
     if (name === target && oid === head) listing.defaultBranch = name;
     if (listing.branches.length === 2048) listing.truncated = true;
     else listing.branches.push(name);
-  }));
-  if (ok && !signal.aborted) return { listing, requestedFound, hasBranches };
+  });
+  if (ok && !signal.aborted) return { requestedTip, hasBranches };
+}
+
+export async function testGitRepository(source: GitSource, signal: AbortSignal, requested?: string):
+    Promise<{ listing: SshBranches; requestedFound: boolean; hasBranches: boolean } | undefined> {
+  if (signal.aborted) return;
+  const listing: SshBranches = { kind: 'branches', branches: [], truncated: false };
+  const result = await probe(root => inspectBranches(new Repository(root), source, signal, requested, listing));
+  if (result && !signal.aborted) return { listing, requestedFound: !!result.requestedTip, hasBranches: result.hasBranches };
+}
+
+export async function verifyGitMigration(source: GitSource, expectedRevision: string, signal: AbortSignal): Promise<void> {
+  const unreadable = () => new IndexError(422, 'Cannot read Git repository', 'git_remote_unreadable');
+  if (signal.aborted) throw unreadable();
+  const verified = await probe(async root => {
+    const repo = new Repository(root);
+    const result = await inspectBranches(repo, source, signal, source.branch);
+    if (!result) return;
+    if (!result.hasBranches) throw new IndexError(422, 'No Git branches', 'git_empty');
+    const tip = result.requestedTip;
+    if (!tip) throw new IndexError(422, 'Branch not found', 'git_branch_missing');
+    if (tip === expectedRevision) return true;
+    // A SHA-1 must never be interpreted as an abbreviated SHA-256.
+    if (tip.length !== expectedRevision.length || !revisionId.safeParse(expectedRevision).success) return false;
+    return repo.probeAncestry(source, tip, expectedRevision, signal);
+  }).catch((error: IndexError) => {
+    if (error.status === 503) throw unreadable();
+    throw error;
+  });
+  if (signal.aborted || verified === undefined) throw unreadable();
+  if (!verified) throw new IndexError(422, 'Git branch does not contain the indexed revision', 'git_history_mismatch');
 }

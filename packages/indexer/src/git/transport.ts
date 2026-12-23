@@ -1,15 +1,65 @@
+import { isUtf8 } from 'node:buffer';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, sep } from 'node:path';
-import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { isGitBranch, parseGitRemote, revisionId } from '@braidwall/shared';
 import { IndexError, type GitSource } from '../model.ts';
 
 const execute = promisify(execFile);
 const mirrorRef = 'refs/braidwall/source';
+
+function initBare(tip: string) {
+  return ['init', '--bare', '--quiet', '--template=', `--object-format=${tip.length === 64 ? 'sha256' : 'sha1'}`, '.'];
+}
+
+function fetchBranch(source: GitSource, ...options: string[]) {
+  return ['fetch', '--quiet', ...options, '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance',
+    '--no-write-fetch-head', '--', source.remote, `+refs/heads/${source.branch}:${mirrorRef}`];
+}
+
+// Servers can ignore partial-clone filters. With --keep even small fetches
+// go into objects/pack, including the in-progress pack while Git receives it.
+function withinProbeBudget(directory: string): boolean {
+  let bytes = 0;
+  for (const file of readdirSync(directory)) {
+    // index-pack can rename a temporary file between enumeration and stat.
+    bytes += statSync(join(directory, file), { throwIfNoEntry: false })?.size ?? 0;
+    if (bytes > 64 * 1024 * 1024) return false;
+  }
+  return true;
+}
+
+// Git refnames are bytes. Keep split lines intact and never let an invalid
+// sequence decoded as U+FFFD match a branch containing that literal character.
+function gitLines(onLine: (line: string) => void) {
+  let parts: Buffer[] | undefined;
+  const emit = (bytes: Buffer, start = 0, end = bytes.length) => {
+    if (end > start && bytes[end - 1] === 13) end--;
+    const line = bytes.toString('utf8', start, end);
+    // Only a line containing a replacement character needs the original bytes checked.
+    if (!line.includes('\ufffd') || isUtf8(bytes.subarray(start, end))) onLine(line);
+  };
+  return (chunk: Buffer) => {
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      if (end === -1) {
+        (parts ??= []).push(chunk.subarray(start));
+        return;
+      }
+      if (parts) {
+        if (end > start) parts.push(chunk.subarray(start, end));
+        emit(parts.length === 1 ? parts[0] : Buffer.concat(parts));
+        parts = undefined;
+      } else emit(chunk, start, end);
+      start = end + 1;
+    }
+  };
+}
 
 export function validateGitSource(source: GitSource): void {
   const invalid = () => new IndexError(400, 'Invalid Git source');
@@ -137,33 +187,68 @@ export class Repository {
     }
   }
 
+  async #probe(args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv, onLine?: (line: string) => void) {
+    if (signal.aborted) return false;
+    const { file, argv, options } = this.#command(args, env);
+    const child = spawn(file, argv, {
+      ...options, detached: process.platform !== 'win32', stdio: ['ignore', onLine ? 'pipe' : 'ignore', 'ignore'],
+    });
+    let stopping: Promise<void> | undefined;
+    const abort = () => { stopping ??= stopProbe(child, options.env); };
+    child.stdout?.once('error', abort);
+    if (onLine) child.stdout?.on('data', gitLines(onLine));
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      const [code] = await once(child, 'close');
+      return !stopping && code === 0;
+    } finally {
+      signal.removeEventListener('abort', abort);
+      await stopping;
+    }
+  }
+
   async readHeads(source: GitSource, signal: AbortSignal, onLine: (line: string) => void): Promise<boolean> {
     validateGitSource(source);
-    return this.#withTransport(source, async env => {
-      if (signal.aborted) return false;
-      // Sort HEAD before the heads so even a target beyond the preview limit
-      // can be checked in one pass, regardless of remote advertisement order.
-      const { file, argv, options } = this.#command([
-        'ls-remote', '--symref', '--sort=refname', '--', source.remote, 'HEAD', 'refs/heads/*',
-      ], env);
-      const child = spawn(file, argv, {
-        ...options, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-      lines.on('line', onLine);
-      let stopping: Promise<void> | undefined;
-      const abort = () => { stopping ??= stopProbe(child, options.env); };
-      lines.once('error', abort);
-      signal.addEventListener('abort', abort, { once: true });
+    // Sort HEAD before the heads so even a target beyond the preview limit
+    // can be checked in one pass, regardless of remote advertisement order.
+    return this.#withTransport(source, env => this.#probe([
+      'ls-remote', '--symref', '--sort=refname', '--', source.remote, 'HEAD', 'refs/heads/*',
+    ], signal, env, onLine));
+  }
+
+  /** Only for an empty probe directory, never the project's mirror. A missing
+   * result means we couldn't complete the proof, not that history diverged. */
+  async probeAncestry(source: GitSource, tip: string, expected: string, signal: AbortSignal): Promise<boolean | undefined> {
+    if (!await this.#probe(initBare(tip), signal)) return;
+    const packs = join(this.root, 'objects', 'pack');
+    const limit = new AbortController();
+    const bounded = AbortSignal.any([signal, limit.signal]);
+    const monitor = setInterval(() => {
       try {
-        const [code] = await once(child, 'close');
-        return !stopping && code === 0;
-      } finally {
-        signal.removeEventListener('abort', abort);
-        lines.close();
-        await stopping;
+        if (!withinProbeBudget(packs)) limit.abort();
+      } catch {
+        limit.abort();
       }
-    });
+    }, 100);
+    try {
+      return await this.#withTransport(source, async env => {
+        // Deepen only this branch, usually just once. No local objects or
+        // expected revision participate in negotiation with the new address.
+        for (let depth = 16; depth <= 1_048_576; depth *= 16) {
+          const fetch = fetchBranch(source, '--keep', '--filter=tree:0', `--depth=${depth}`);
+          if (!await this.#probe(fetch, bounded, env) || !withinProbeBudget(packs)) return;
+          let fetched: string | undefined;
+          if (!await this.#probe(['rev-parse', '--verify', `${mirrorRef}^{commit}`], bounded, undefined,
+            line => { fetched = line; }) || fetched !== tip) return;
+          // Both commands run offline, with lazy fetching and replace refs disabled.
+          if (await this.#probe(['merge-base', '--is-ancestor', expected, mirrorRef], bounded)) return true;
+          if (bounded.aborted) return;
+          if (!existsSync(join(this.root, 'shallow'))) return false;
+        }
+      });
+    } finally {
+      clearInterval(monitor);
+    }
   }
 
   async update(source: GitSource, initialized: boolean): Promise<string> {
@@ -173,11 +258,9 @@ export class Repository {
         const listing = await this.git(['ls-remote', '--exit-code', '--heads', '--', source.remote, ref], undefined, env);
         const [head, name] = listing.toString().trimEnd().split('\t');
         if (name !== ref || !revisionId.safeParse(head).success) throw new IndexError(503, 'Git branch unavailable');
-        const format = head.length === 64 ? 'sha256' : 'sha1';
-        await this.git(['init', '--bare', '--quiet', '--template=', `--object-format=${format}`, '.']);
+        await this.git(initBare(head));
       }
-      await this.git(['fetch', '--quiet', '--depth=1', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance',
-        '--no-write-fetch-head', '--', source.remote, `+${ref}:${mirrorRef}`], undefined, env);
+      await this.git(fetchBranch(source, '--depth=1'), undefined, env);
     });
     const head = (await this.git(['rev-parse', '--verify', `${mirrorRef}^{commit}`])).toString().trim();
     return revisionId.parse(head);

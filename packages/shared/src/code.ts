@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, type Identity } from './schema.ts';
+import { id, version, type Identity } from './schema.ts';
 
 // Code requests always use the authenticated project. Only an explicit binding
 // operation accepts a remote; credentials and host paths never come from clients.
@@ -34,7 +34,8 @@ export function bindingDenied(identity: Identity) {
 
 // Only these machine-readable reasons can be translated across the indexer boundary.
 export type IndexReason = 'repository_unbound' | 'git_origin_denied' | 'ssh_host_untrusted' | 'ssh_mapping_missing'
-  | 'git_remote_unreadable' | 'git_branch_missing' | 'git_default_missing' | 'git_empty';
+  | 'git_remote_unreadable' | 'git_branch_missing' | 'git_default_missing' | 'git_empty'
+  | 'git_history_mismatch' | 'git_migration_unavailable';
 
 export function isGitBranch(branch: string): boolean {
   return !!branch && branch !== '@' && branch !== 'HEAD' && !branch.startsWith('-') && !branch.endsWith('.')
@@ -79,10 +80,15 @@ export const codeBind = z.strictObject({
   ? input.remote === undefined && input.branch === undefined
   : input.remote !== undefined && input.repository === undefined);
 export type CodeBind = z.infer<typeof codeBind>;
-export const codeRebind = z.strictObject({ expectedRepositoryId: id, binding: codeBind.nullable() });
+// An address move preserves repositoryId. Older editors without the new
+// address version must not be able to replace or unbind a moved repository.
+const bindingGuard = { expectedRepositoryId: id, expectedAddressVersion: version.optional() };
+export const codeRebind = z.strictObject({ ...bindingGuard, binding: codeBind.nullable() });
+export const codeMigrate = z.strictObject({ ...bindingGuard, expectedRevision: revisionId, remote });
+export type CodeMigrate = z.infer<typeof codeMigrate>;
 export const codeBindingResult = z.strictObject({
   binding: z.strictObject({ repositoryId: id, provider, repository, branch: z.string(), managed: z.boolean(),
-    remote: remote.optional() }).nullable(),
+    remote: remote.optional(), addressVersion: version.optional() }).nullable(),
 });
 export type CodeBindingResult = z.infer<typeof codeBindingResult>;
 export type CodeBindingInfo = NonNullable<CodeBindingResult['binding']>;

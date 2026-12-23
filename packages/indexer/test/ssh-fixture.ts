@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import ssh2, { type ParsedKey } from 'ssh2';
+import ssh2, { type ParsedKey, type Server } from 'ssh2';
+import { generateDeployKey } from '../src/git/ssh.ts';
 
 export async function startSshFixture(root: string) {
-  let host = ssh2.utils.generateKeyPairSync('ed25519');
   const authorized = new Map<string, ParsedKey>();
-  const path = '/team/project.git';
+  let path = '/team/project.git';
   const cwd = mkdtempSync(join(root, 'ssh-forge-'));
   const upstream = join(cwd, 'upstream.git');
   const binary = process.platform === 'win32' ? 'git.exe' : 'git';
@@ -37,7 +36,7 @@ export async function startSshFixture(root: string) {
 
   const uploads = new Set<ChildProcess>();
   let nextRead: (() => void) | undefined;
-  const serve = () => new ssh2.Server({ hostKeys: [host.private] }, client => {
+  const serve = (key: Buffer) => new ssh2.Server({ hostKeys: [key] }, client => {
     // ssh-keyscan opens short-lived sessions, including probes for other host-key algorithms.
     client.on('error', () => client.end());
     client.on('authentication', ctx => {
@@ -74,7 +73,18 @@ export async function startSshFixture(root: string) {
       });
     }));
   });
-  let ssh = serve();
+  let ssh: Server;
+  let fingerprint: string;
+  async function rotateHost() {
+    // ssh2's Ed25519 encoder can drop leading zero bytes. Give the test
+    // server a real OpenSSH key for both initial trust and host rotation.
+    const file = join(cwd, 'host');
+    const material = await generateDeployKey(file);
+    try {
+      ssh = serve(readFileSync(file));
+      fingerprint = material.fingerprint;
+    } finally { rmSync(file, { force: true }); }
+  }
   // Track sockets before the SSH header arrives, so even an incomplete probe cannot delay close().
   const sockets = new Set<Socket>();
   const server = createServer(socket => {
@@ -83,6 +93,7 @@ export async function startSshFixture(root: string) {
     ssh.injectSocket(socket);
   });
   try {
+    await rotateHost();
     git(['init', '--bare', '--quiet', '--template=', '--initial-branch=main', upstream]);
     advance();
     git(['-C', upstream, 'branch', 'release/next']);
@@ -95,15 +106,14 @@ export async function startSshFixture(root: string) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   return {
-    origin: `ssh://127.0.0.1:${address.port}`, remote: `ssh://git@127.0.0.1:${address.port}${path}`,
-    get fingerprint() {
-      return 'SHA256:' + createHash('sha256').update(Buffer.from(host.public.split(' ')[1], 'base64'))
-        .digest('base64').replace(/=+$/, '');
+    origin: `ssh://127.0.0.1:${address.port}`,
+    get remote() { return `ssh://git@127.0.0.1:${address.port}${path}`; },
+    move(owner: string): string {
+      path = `/${owner}/project.git`;
+      return this.remote;
     },
-    rotateHost() {
-      host = ssh2.utils.generateKeyPairSync('ed25519');
-      ssh = serve();
-    },
+    get fingerprint() { return fingerprint; },
+    rotateHost,
     get revision() { return revision; }, advance,
     setHead(branch: string) {
       git(['-C', upstream, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`]);

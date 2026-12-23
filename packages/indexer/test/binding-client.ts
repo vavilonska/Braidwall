@@ -8,12 +8,12 @@ export function startIndexer(config: IndexerConfig, root: string) {
   const { app, close, whenIdle } = createIndexer(config, root, key);
   const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
   async function post<T = unknown>(action: string, input: object = {}, options: {
-    expected?: number; repositoryId?: string; projectId?: string; source?: boolean;
+    expected?: number; actorId?: string; repositoryId?: string; projectId?: string; source?: boolean;
   } = {}) {
-    const { expected = 200, repositoryId, projectId = 'demo', source = true } = options;
-    const route = action === 'settings' ? '/settings' : `/projects/${projectId}/${action}`;
+    const { expected = 200, actorId = 'operator', repositoryId, projectId = 'demo', source = true } = options;
+    const route = action === 'settings' || action === 'ssh' ? `/${action}` : `/projects/${projectId}/${action}`;
     const res = await app.request(route, { method: 'POST', headers,
-      body: JSON.stringify({ actorId: 'operator', repositoryId, source, input }) });
+      body: JSON.stringify({ actorId, repositoryId, source, input }) });
     assert.equal(res.status, expected, `${action} returned ${res.status}`);
     return await res.json() as T;
   }
