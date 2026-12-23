@@ -16,6 +16,7 @@ export interface Client {
   serverUrl: string;
   projectId?: string;
   identity: Identity;
+  readonly publishedKit?: string;
   request<T = unknown>(path: string, method?: Method, body?: object, key?: string): Promise<T>;
   logout?: () => Promise<unknown>;
 }
@@ -44,6 +45,17 @@ export function publicJson(value: unknown) {
   return json;
 }
 
+export class HttpError extends Error {
+  readonly status: number;
+  readonly reason?: string;
+
+  constructor(status: number, message: string, reason?: string) {
+    super(`HTTP ${status} ${message}`);
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
 export async function http<T>(url: string, path: string, method: Method, headers: Record<string, string>, body?: object) {
   const response = await fetch(`${url}/api/v1${path}`, {
     method, headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
@@ -51,9 +63,9 @@ export async function http<T>(url: string, path: string, method: Method, headers
     signal: AbortSignal.timeout(path.endsWith('/code/sync') && body && 'action' in body && body.action === 'finish' ? 155_000 : 20_000),
   });
   if (!response.ok) {
-    const reason = await response.json().catch(() => null) as { error?: string; conflicts?: string[] } | null;
+    const reason = await response.json().catch(() => null) as { error?: string; conflicts?: string[]; reason?: string } | null;
     const conflicts = reason?.conflicts?.length ? `: ${reason.conflicts.join('; ')}` : '';
-    throw new Error(`HTTP ${response.status} ${reason?.error ?? response.statusText}${conflicts}`);
+    throw new HttpError(response.status, `${reason?.error ?? response.statusText}${conflicts}`, reason?.reason);
   }
   return { result: await response.json() as T, headers: response.headers };
 }
@@ -131,6 +143,11 @@ export async function connect(repo: Repository, opts: Options, access: Access): 
   let serverUrl: string;
   const headers: Record<string, string> = {};
   let identity: Identity;
+  let publishedKit: string | undefined;
+  function rememberKit(response: Headers) {
+    const value = response.get('X-Braidwall-Agent-Kit');
+    publishedKit = value && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+  }
   if (opts.admin) {
     if (!access.admin || opts.profile !== undefined) throw new Error(conflict);
     serverUrl = explicitUrl(repo, opts);
@@ -148,7 +165,8 @@ export async function connect(repo: Repository, opts: Options, access: Access): 
     serverUrl = auth.serverUrl;
     headers.Authorization = `Bearer ${auth.token}`;
     if (auth.alias) headers['X-Braidwall-Actor'] = auth.alias;
-    const { result } = await http<Identity>(serverUrl, '/whoami', 'GET', headers);
+    const { result, headers: response } = await http<Identity>(serverUrl, '/whoami', 'GET', headers);
+    rememberKit(response);
     identity = verifyIdentity(result, auth.alias ? 'write_key' : 'actor', auth.actorId, projectId);
     if (auth.alias && !identity.actor!.id.endsWith(`:${auth.alias}`)) throw new Error('Credential alias mismatch.');
     // The enrollment hint can require confirmation, but never grants or denies access.
@@ -159,10 +177,13 @@ export async function connect(repo: Repository, opts: Options, access: Access): 
   }
   const client: Client = {
     serverUrl, projectId, identity,
+    get publishedKit() { return publishedKit; },
     async request<T>(path: string, method: Method = 'GET', body?: object, key?: string) {
       const data = opts.displayName && body ? { ...body, displayName: opts.displayName } : body;
       const auth = key ? { ...headers, 'Idempotency-Key': key } : headers;
-      return (await http<T>(serverUrl, path, method, auth, data)).result;
+      const response = await http<T>(serverUrl, path, method, auth, data);
+      if (path === '/whoami') rememberKit(response.headers);
+      return response.result;
     },
   };
   if (opts.admin) client.logout = () => client.request('/auth/logout', 'POST', {});

@@ -5,7 +5,8 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import {
-  codeBind, codeExplore, codeRebind, codeScope, codeSync, id, mapInput, maxJsonBytes, type CodeStatus, type CodeSync,
+  codeBind, codeExplore, codeRebind, codeScope, codeSync, id, mapInput, maxJsonBytes, sshAction, sshResult,
+  type CodeStatus, type CodeSync,
 } from '@braidwall/shared';
 import { BindingStore, describe, digest, fingerprint, sameSource, type Binding } from './bindings.ts';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
@@ -45,7 +46,8 @@ class Repository implements Binding {
   readonly uploads: Uploads;
   private readonly store: GraphStore;
   private readonly writer: Writer;
-  private readonly mirror?: GitMirror;
+  private readonly dir: string;
+  private mirror?: GitMirror;
   private readonly stats = { queries: 0, hits: 0, tokens: 0, fallbacks: 0, reportedFallbacks: 0 };
   private readonly receipts = new Map<string, string>();
   private readonly deliveries = new Set<string>();
@@ -62,16 +64,16 @@ class Repository implements Binding {
     this.input = input;
     this.config = config;
     this.writer = writer;
-    const dir = join(root, digest(`${config.projectId}\0${config.repositoryId}`));
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const binding = join(dir, 'binding');
+    this.dir = join(root, digest(`${config.projectId}\0${config.repositoryId}`));
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const binding = join(this.dir, 'binding');
     const identity = fingerprint(config);
     if (!existsSync(binding)) writeFileSync(binding, identity, { flag: 'wx', mode: 0o600 });
     else if (readFileSync(binding, 'utf8') !== identity) throw new Error('Use a new repositoryId for a different repository');
-    if (config.git) this.mirror = new GitMirror(join(dir, 'mirror'), config.git);
-    this.store = new GraphStore(join(dir, 'graph'));
+    this.store = new GraphStore(join(this.dir, 'graph'));
     this.uploads = new Uploads(this.store, ttl);
     this.head = this.store.current()?.revision;
+    if (this.store.needsUpgrade) this.refresh();
   }
 
   // A slow pull must not block an administrative correction. Queued jobs lose
@@ -106,11 +108,14 @@ class Repository implements Binding {
     }
   }
 
-  private async update(mirror?: GitMirror) {
+  private async update() {
+    if (this.store.needsUpgrade) await this.store.upgrade();
+    const { git } = this.config;
     const previous = this.store.current();
-    if (!mirror && !previous) return;
-    const next = mirror ? await this.pull(mirror) : { revision: previous!.revision, changes: new Map<string, string>() };
-    if (this.retired) return;
+    if (!git && !previous) return;
+    const next = git ? await this.pull(this.mirror ??= new GitMirror(join(this.dir, 'mirror'), git))
+      : { revision: previous!.revision, changes: new Map<string, string>() };
+    if (this.retired || git !== this.config.git) return;
     this.head = next.revision;
     const artifact = scipArtifacts(this.config.scipDirectory, next.revision);
     if (previous?.revision !== next.revision || (artifact && this.scipFingerprint !== artifact.fingerprint)) {
@@ -120,16 +125,29 @@ class Repository implements Binding {
     }
   }
 
+  // A credential change is not a new repository. Fence an in-flight fetch
+  // from the previous transport and retain its last published graph.
+  updateCredentials(bindings: BindingStore) {
+    const { projectId, repositoryId, git } = this.config;
+    if (!git || !this.input || git.remote.startsWith('https://')) return;
+    const next = bindings.prepare(projectId, this.input, repositoryId).config.git!;
+    if (git.sshKeyFile === next.sshKeyFile && git.knownHostsFile === next.knownHostsFile) return;
+    this.config.git = next;
+    this.mirror = undefined;
+    this.refresh();
+  }
+
   refresh() {
-    const mirror = this.mirror;
-    if (!mirror && !this.config.scipDirectory) throw new IndexError(409, 'Publish this local repository with code sync');
+    if (!this.config.git && !this.config.scipDirectory && !this.store.needsUpgrade) {
+      throw new IndexError(409, 'Publish this local repository with code sync');
+    }
     if (this.queued || this.retired || this.writer.stopping) return;
     this.queued = true;
     void this.write(async () => {
       this.queued = false;
       this.syncing = true;
       try {
-        await this.update(mirror);
+        await this.update();
         this.error = undefined;
       } finally { this.syncing = false; }
     }).catch(error => {
@@ -183,8 +201,8 @@ class Repository implements Binding {
       case 'refresh': this.refresh(); return { queued: true };
       case 'plan':
         if (input.repositoryId !== this.config.repositoryId) throw new IndexError(409, 'Repository changed');
-        if (!input.workspace && this.mirror) throw new IndexError(403, 'Git mirrors only accept workspace changes');
-        if (Boolean(this.mirror) !== (input.deleted !== undefined)) throw new IndexError(400, 'Invalid repository deletion policy');
+        if (!input.workspace && this.config.git) throw new IndexError(403, 'Git mirrors only accept workspace changes');
+        if (Boolean(this.config.git) !== (input.deleted !== undefined)) throw new IndexError(400, 'Invalid repository deletion policy');
         return this.uploads.plan(actor, input);
       case 'upload': return this.uploads.upload(actor, input);
       case 'finish': return this.write(async () => {
@@ -251,7 +269,7 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
   }
   function repository(pid: string) {
     const repo = projects.get(pid);
-    if (!repo) throw new IndexError(404, 'No code index configured for this project');
+    if (!repo) throw new IndexError(404, 'Project is not bound to a repository', 'repository_unbound');
     return repo;
   }
   function manage(pid: string, action: 'bind' | 'binding' | 'rebind', input: unknown) {
@@ -297,7 +315,7 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
   }
   const app = new Hono();
   app.onError((error, c) => {
-    if (error instanceof IndexError) return c.json({ error: error.message }, error.status);
+    if (error instanceof IndexError) return c.json({ error: error.message, reason: error.reason }, error.status);
     if (error instanceof z.ZodError || error instanceof SyntaxError) return c.json({ error: 'Invalid index request' }, 400);
     return c.json({ error: 'Index operation failed' }, 503);
   });
@@ -321,6 +339,18 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
       for (const repo of projects.values()) repo.uploads.setTtl(settings.workspaceTtlSeconds * 1000);
     }
     return c.json(settings);
+  });
+  app.post('/ssh', bodyLimit({ maxSize: 64 * 1024 }), async c => {
+    const { actorId, input } = management.parse(await c.req.json());
+    running();
+    if (actorId !== 'admin') throw new IndexError(403, 'Administrator required');
+    if (!Object.keys(input).length) return c.json(bindings.ssh.state);
+    const action = sshAction.parse(input);
+    const result = await bindings.ssh.run(action, target => projects.get(target.projectId)?.input?.remote === target.remote);
+    if (result.kind === 'state' && ['map', 'trust', 'activateRotation'].includes(action.action)) {
+      for (const repo of projects.values()) repo.updateCredentials(bindings);
+    }
+    return c.json(sshResult.parse(result));
   });
   app.post('/projects/:pid/:action', bodyLimit({ maxSize: maxJsonBytes + 1024 }), async c => {
     const { action } = c.req.param();
@@ -347,7 +377,7 @@ export function createIndexer(config: IndexerConfig, root: string, key: string) 
     writer.stopping = true;
     clearInterval(timer);
     clearInterval(gc);
-    await writer.idle;
+    await Promise.all([writer.idle, bindings.ssh.idle()]);
     dispose();
   }
   return { app, whenIdle: () => writer.idle, close: () => closing ??= shutdown() };

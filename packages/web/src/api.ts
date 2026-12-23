@@ -3,11 +3,13 @@ import type { Identity } from '@braidwall/shared';
 export class ApiError extends Error {
   readonly status: number;
   readonly conflicts: string[];
+  readonly reason?: string;
 
-  constructor(status: number, message: string, conflicts: string[] = []) {
+  constructor(status: number, message: string, conflicts: string[] = [], reason?: string) {
     super(message);
     this.status = status;
     this.conflicts = conflicts;
+    this.reason = reason;
   }
 }
 
@@ -41,8 +43,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
       current.invalidate();
     }
     const data = response.headers.get('content-type')?.includes('application/json')
-      ? await response.json() as { error?: string; conflicts?: string[] } : null;
-    throw new ApiError(response.status, data?.error || `请求失败 (${response.status})`, data?.conflicts);
+      ? await response.json() as { error?: string; conflicts?: string[]; reason?: string } : null;
+    throw new ApiError(response.status, data?.error || `请求失败 (${response.status})`, data?.conflicts, data?.reason);
   }
   return await response.json() as T;
 }

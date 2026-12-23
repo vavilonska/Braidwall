@@ -1,0 +1,47 @@
+.adm-ssh > section + section {
+  border-top: 1px solid var(--line);
+  margin-top: 15px;
+  padding-top: 15px;
+}
+.adm-ssh h3 { font-size: 17px; }
+.adm-ssh .subtle { color: var(--accent); min-width: 104px; }
+.adm-ssh .adm-list { max-height: min(300px, 45dvh); overflow: auto; }
+.adm-ssh .ssh-row, .ssh-fingerprint, .ssh-test {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 15px;
+}
+.adm-ssh .ssh-row { padding: 7px 10px 7px 14px; }
+.adm-ssh .ssh-row + .ssh-row { border-top: 1px solid var(--line); }
+.ssh-name { text-align: start; max-width: 40%; gap: 4px; }
+.ssh-name svg { color: var(--muted); }
+.ssh-name:hover { color: var(--accent); }
+.ssh-links { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; }
+.ssh-links button, .ssh-hint button { color: var(--accent); padding: 5px 10px; min-width: 58px; }
+.ssh-links button:enabled:hover, .ssh-hint button:enabled:hover { background: var(--soft); }
+.ssh-origin { flex: 0 1 auto; max-width: 62%; }
+.adm-root .ssh-ok { color: var(--success); font-size: 13px; }
+.adm-ssh select { text-overflow: ellipsis; }
+.adm-ssh .ssh-remote { font-family: var(--mono); }
+.ssh-hint { color: var(--secondary); font-size: 13px; }
+.ssh-test .adm-actions { margin-left: auto; padding: 0; }
+.ssh-test button.primary { min-width: 104px; }
+.ssh-test > :is(span, details) { min-width: 0; flex: 1 1 185px; }
+.ssh-test details[open] { flex-basis: 100%; }
+.ssh-test summary { padding-block: 7px; }
+.ssh-mappings h4 { margin-bottom: 5px; font-size: 15px; }
+.ssh-mappings .ssh-row { padding-inline: 0; }
+.ssh-mappings .adm-grow { flex-basis: 210px; }
+.adm-ssh > .adm-actions { margin-top: 12px; }
+.ssh-dialog :is(code, textarea), .ssh-mappings code { overflow-wrap: anywhere; white-space: pre-wrap; }
+.ssh-fingerprint { justify-content: space-between; padding-top: 10px; border-top: 1px solid var(--line); }
+.ssh-fingerprint button { margin-left: auto; }
+@media (max-width: 500px) {
+  .adm-ssh .ssh-row { gap: 2px 10px; }
+  .ssh-name, .ssh-origin { max-width: 100%; }
+  .ssh-row .ssh-links { flex-basis: 100%; justify-content: flex-end; }
+  .ssh-row .adm-info:not(code), .ssh-row .ssh-ok { margin-left: auto; }
+  .ssh-test .adm-actions { width: 100%; }
+  .ssh-test .adm-actions button { flex: 1; }
+}

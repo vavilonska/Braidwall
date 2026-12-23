@@ -67,8 +67,10 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
         if (roots.length > 2) truncated = true;
         for (const node of roots.slice(0, 2)) {
           const text = graph.source(node.path);
-          const last = node.kind === 'file' ? node.line + 2 : Math.min(node.end, node.line + 2);
-          let excerpt = '', start = 0;
+          const limit = node.line + (input.sourceLines ?? 3) - 1;
+          const last = node.kind === 'file' ? limit : Math.min(node.end, limit);
+          const heading = `#${numbers.get(node.id)} 源码片段`;
+          let start = 0, shown = false;
           for (let line = 1; text && line <= last && start < text.length; line++) {
             const end = text.indexOf('\n', start);
             if (line >= node.line) {
@@ -76,12 +78,13 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
               const cut = stop > start + 240;
               if (cut) truncated = true;
               const content = text.slice(start, Math.min(stop, start + 240)).toWellFormed().trimEnd();
-              excerpt += `\n${line} | ${content}${cut ? '…' : ''}`;
+              yield `${shown ? '' : heading + '\n'}${line} | ${content}${cut ? '…' : ''}`;
+              shown = true;
             }
             if (end < 0) break;
             start = end + 1;
           }
-          yield `#${numbers.get(node.id)} 源码片段${excerpt || '不可用，请按行号在本地查看。'}`;
+          if (!shown) yield `${heading}不可用，请按行号在本地查看。`;
         }
       }
     }

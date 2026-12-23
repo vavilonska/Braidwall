@@ -10,7 +10,7 @@ import { Requests, useRequests } from './admin/Requests.tsx';
 import { Snapshots } from './admin/Snapshots.tsx';
 import { SiteAccess } from './admin/SiteAccess.tsx';
 import { IndexSettings } from './admin/IndexSettings.tsx';
-import { RepositoryManager } from './code/Binding.tsx';
+import { RepositoryManager, useRepositoryChanges } from './code/Binding.tsx';
 
 const groups = [
   ['看板内容', ['项目', '泳道', '节点', 'NOW']],
@@ -35,6 +35,7 @@ export function AdminDrawer({ board, projects, refresh, onBindingChanged, onClos
     { project: board?.project.id, target: start },
   );
   const inbox = useRequests(refresh);
+  useRepositoryChanges(board?.project.id, onBindingChanged);
   const pending = inbox.inbox?.requests.filter(request => request.status === 'pending').length ?? 0;
   const count = pending > 0 ? <b aria-label={pending + ' 条待审'}>{pending}</b> : null;
   const pane = useRef<HTMLElement>(null);
@@ -72,7 +73,7 @@ export function AdminDrawer({ board, projects, refresh, onBindingChanged, onClos
       case '申请': return <Requests projects={projects} {...inbox}/>;
       case '授权': return <Grants projects={projects} current={board?.project.id}/>;
       case '站点访问': return <SiteAccess/>;
-      case '索引设置': return <IndexSettings/>;
+      case '索引设置': return <IndexSettings projects={projects.filter(project => !project.archived)} current={board?.project.id}/>;
       case '密码': return <Password/>;
     }
     if (!board) return <p className="adm-empty">请先创建项目，或在看板中选择一个未归档的项目。</p>;
@@ -83,7 +84,7 @@ export function AdminDrawer({ board, projects, refresh, onBindingChanged, onClos
       case '节点': return <Nodes board={board} initial={record?.section === '节点' ? record.item : undefined}
         startNew={record?.section === '节点' && record.create}/>;
       case 'NOW': return <Runs board={board} initial={record?.section === 'NOW' ? record.item : undefined}/>;
-      case '仓库': return <RepositoryManager project={board.project} onChanged={onBindingChanged}/>;
+      case '仓库': return <RepositoryManager project={board.project}/>;
       case '快照': return <Snapshots board={board}/>;
     }
   }

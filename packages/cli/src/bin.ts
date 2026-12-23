@@ -11,7 +11,7 @@ import { now, promotion } from './commands/now.ts';
 import { board, projectWrites } from './commands/project.ts';
 import { request } from './commands/request.ts';
 import { snapshot } from './commands/snapshot.ts';
-import { whoami } from './commands/whoami.ts';
+import { kitVersion, whoami } from './commands/whoami.ts';
 import { serve } from './mcp.ts';
 import type { Operation } from './operations.ts';
 import { repository } from './repository.ts';
@@ -22,6 +22,7 @@ function once(value: string, previous?: string) {
 }
 
 const cli = new Command('braidwall')
+  .version(kitVersion)
   .configureOutput({ outputError: (text, write) => write(message(new Error(text))) })
   .description('Braidwall CLI. Use an explicit profile or BRAIDWALL_URL + BRAIDWALL_TOKEN (+ BRAIDWALL_ACTOR for write keys).')
   .option('--profile <name>', 'exact local profile name', once)
@@ -79,7 +80,7 @@ function addField(command: Command, field: string) {
     case 'id': case 'runId': case 'idempotencyKey': return;
     case 'unlinkChildren': command.option(flag, 'explicitly detach downstream references'); return;
     case 'source': command.option(flag, 'include authorized excerpts'); return;
-    case 'budget': case 'depth':
+    case 'budget': case 'depth': case 'sourceLines':
     case 'expectedVersion': case 'nodeVersion': case 'staleAfterSec':
       command.option(`${flag} <integer>`, field, Number); return;
     case 'actors': case 'parents':
@@ -144,17 +145,31 @@ for (const [name, op] of Object.entries(codeOperations())) register(code, name, 
 code.command('bind').description('Bind an approved source to an unbound base. Requires explicit --project ID; never uploads files.')
   .requiredOption('--provider <local|git|gitea>', 'explicit source type; never inferred from the checkout', once)
   .option('--repository <name>', 'local only: display label, not a path (default: local)', once)
-  .option('--remote <https-url>', 'git/gitea only: approved HTTPS repository URL without credentials (required)', once)
+  .option('--remote <url>', 'git/gitea: exact approved HTTPS or SSH fetch URL without credentials', once)
+  .option('--from-origin', 'git/gitea: confirm this trusted checkout and use its single fetch origin instead of --remote')
   .option('--branch <name>', 'git/gitea only: branch to index (default: main)', once)
   .allowExcessArguments(false)
   .addHelpText('after', `\nRequires an enrolled Actor with both allProjects and canCreateProjects, or --admin --url.
+For git/gitea choose --remote or --from-origin. Examples:
+  --remote https://forge.example/team/notes.git
+  --remote ssh://git@forge.example:2222/team/notes.git  (git@ optional)
+  --remote git@forge.example:team/notes.git             (port 22)
+Use --from-origin only after reviewing the raw URL in .git/config. It ignores
+includes, URL rewrites, push URLs and branch settings. It never changes origin.
+On HTTP 422 follow the reported prerequisite: origin approval in Index Settings,
+independent host fingerprint verification, or a tested deploy key mapping for
+this project and exact remote in SSH Credentials. Never supply keys or paths.
 Git sources trigger a server pull. Local uploads require separate review and code sync approval.
 Only an administrator can replace or remove an existing binding in the web interface.`)
-  .action(async fields => {
+  .action(async ({ fromOrigin, ...fields }) => {
     const opts = options();
     if (!opts.project) throw new Error('Code binding requires an explicit --project ID.');
-    const client = await connect(repository(), opts, { target: 'write', admin: 'allowed' });
-    try { print(await bindCode.execute(client, fields)); }
+    if (fromOrigin && (fields.remote !== undefined || !['git', 'gitea'].includes(fields.provider))) {
+      throw new Error('Use --from-origin only with --provider git or gitea and without --remote.');
+    }
+    const repo = repository();
+    const client = await connect(repo, opts, { target: 'write', admin: 'allowed' });
+    try { print(await bindCode.execute(client, fields, fromOrigin ? repo.root : undefined)); }
     finally { await client.logout?.(); }
   });
 code.command('sync').description('Preview a local source upload; never runs from MCP.')

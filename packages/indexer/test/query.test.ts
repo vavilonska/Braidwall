@@ -161,6 +161,12 @@ test('source permission gates metadata search as well as output, and excerpts re
   assert.doesNotMatch(info.text, /body-only/);
   const excerpt = explore(graph, { query: 'parseItem', source: true }, true);
   assert.match(excerpt.text, /4 \| .*body-only/);
+  assert.doesNotMatch(excerpt.text, /6 \| \}/);
+  const expanded = { query: 'parseItem', source: true, sourceLines: 40 };
+  const body = explore(graph, expanded, true);
+  assert.match(body.text, /6 \| \}/);
+  assert.doesNotMatch(body.text, /outside-range/);
+  assert.doesNotMatch(explore(graph, expanded, false).text, /源码片段|body-only/);
   assert.doesNotMatch(excerpt.text, /outside-range/);
 });
 
@@ -172,6 +178,8 @@ test('Chinese and English questions give directed call sites, focus ids and evid
   assert.match(upstream.text, /#2 run src\/cli\/run\.ts:2 .*\n#2:L4 → #1 calls \[ast\]/);
   assert.doesNotMatch(upstream.text, /src\/store\/write\.ts|main\.ts|test\/check\.ts/);
   const downstream = explore(graph, { query: 'What does parseItem call?' }, false);
+  assert.equal(downstream.outcome, 'hit');
+  assert.match(downstream.text, /calls \[name\]/);
   assert.match(downstream.text, /write src\/store\/write\.ts:1/);
   assert.doesNotMatch(downstream.text, /src\/cli\/run\.ts/);
   const impact = explore(graph, { query: '修改这个函数影响哪些地方？', symbol: 's:parse' }, false);
@@ -195,6 +203,29 @@ test('chain queries obey the requested order, each waypoint, and the depth bound
   assert.doesNotMatch(via.text, /src\/model\/parse\.ts/);
 });
 
+test('an endpoint pin narrows the query without reordering or supplying a missing destination', () => {
+  const graph = repository();
+  const pinned = { symbol: 's:parse', query: 'launch -> parseItem' };
+  assert.equal(explore(graph, pinned, false).outcome, 'hit');
+  assert.equal(explore(graph, { ...pinned, query: 'launch -> missing' }, false).outcome, 'miss');
+  const scoped = explore(graph, { query: 'parseItem parse.ts' }, false);
+  assert.equal(scoped.outcome, 'hit');
+  assert.match(scoped.text, /#1 parseItem .*symbol=s:parse/);
+});
+
+test('name-only paths remain navigation candidates, not confirmed chains', () => {
+  const graph = repository();
+  const candidate = explore(graph, { query: 'parseItem write', mode: 'explore' }, false);
+  assert.equal(candidate.outcome, 'unconfirmed');
+  assert.match(candidate.text, /候选.*未确认/);
+  assert.match(candidate.text, /calls \[name\]/);
+  const supported = explore(graph, { query: 'run write', depth: 2 }, false);
+  assert.equal(supported.outcome, 'hit');
+  assert.match(supported.text, /symbol=s:write/);
+  assert.match(supported.text, /other src\/model\/other\.ts/);
+  assert.doesNotMatch(supported.text, /calls \[name\]/);
+});
+
 test('precise requires matching SCIP edges, not just a SCIP definition or a shorter name-based route', () => {
   const graph = repository();
   const input = { query: 'who calls parseItem?', mode: 'precise' as const };
@@ -207,9 +238,10 @@ test('precise requires matching SCIP edges, not just a SCIP definition or a shor
     { source: 's:run', target: 's:parse', kind: 'calls', line: 4, evidence: 'scip' },
     { source: 's:launch', target: 's:parse', kind: 'calls', line: 2, evidence: 'name' },
   ] };
-  const direct = explore(compiled, { query: 'launch -> parseItem' }, false);
-  assert.match(direct.text, /calls \[name\]/);
-  assert.doesNotMatch(direct.text, /src\/cli\/run\.ts/);
+  const preferred = explore(compiled, { query: 'launch -> parseItem' }, false);
+  assert.equal(preferred.outcome, 'hit');
+  assert.match(preferred.text, /src\/cli\/run\.ts/);
+  assert.doesNotMatch(preferred.text, /calls \[name\]/);
   const verified = explore(compiled, { query: 'launch -> parseItem', mode: 'precise', workspace: 'w' }, false);
   assert.equal(verified.outcome, 'hit');
   assert.equal(verified.workspace, 'w');

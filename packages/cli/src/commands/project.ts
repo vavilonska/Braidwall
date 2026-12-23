@@ -1,20 +1,50 @@
 import { z } from 'zod';
-import { id, projectFields, slug, version } from '@braidwall/shared';
-import { project, type Client } from '../client.ts';
+import { id, projectFields, slug, version, type Board, type CodeLink, type NowItem, type WallNode } from '@braidwall/shared';
+import { HttpError, project, type Client } from '../client.ts';
 import { mutation, idempotencyKey, type Operation } from '../operations.ts';
+
+async function fullBoard(client: Client, projectId: string) {
+  const base = `/projects/${projectId}`;
+  const wall = await client.request<Board>(`${base}/board`);
+  if (wall.project.id !== projectId) throw new Error('Board project mismatch.');
+  if (client.identity.role !== 'actor' && client.identity.role !== 'admin') return wall;
+  if (!wall.now.length && !wall.nodes.length) return wall;
+
+  // Resolve the live binding and scope on every full read, never from an earlier MCP call.
+  let links: CodeLink[];
+  try {
+    links = await client.request<CodeLink[]>(`${base}/code/links`);
+  } catch (error) {
+    if (error instanceof HttpError && (error.status === 404 || error.status === 503)) return wall;
+    throw error;
+  }
+  if (!links.length) return wall;
+
+  const refs = { run: new Map<string, CodeLink['refs']>(), node: new Map<string, CodeLink['refs']>() };
+  for (const link of links) refs[link.target].set(link.id, link.refs);
+  const linked = <T extends NowItem | WallNode>(item: T) => {
+    const codeRefs = 'runId' in item ? refs.run.get(item.runId) : refs.node.get(item.id);
+    return codeRefs ? { ...item, codeRefs } : item;
+  };
+  return {
+    ...wall,
+    now: refs.run.size ? wall.now.map(linked) : wall.now,
+    nodes: refs.node.size ? wall.nodes.map(linked) : wall.nodes,
+  };
+}
 
 export const boardInput = z.strictObject({ full: z.boolean().optional(), slug: slug.optional(), target: id.optional() });
 export function board(client: Client, args: unknown) {
   const options = boardInput.parse(args);
-  const url = `/projects/${project(client)}/board`;
+  const projectId = project(client);
   if (options.full) {
     if (options.slug || options.target) throw new Error('Board filters require summary mode.');
-    return client.request(url);
+    return fullBoard(client, projectId);
   }
   const params = new URLSearchParams({ summary: '1' });
   if (options.slug) params.set('slug', options.slug);
   if (options.target) params.set('target', options.target);
-  return client.request(`${url}?${params}`);
+  return client.request(`/projects/${projectId}/board?${params}`);
 }
 
 const input = projectFields.partial().required({ slug: true, name: true }).extend({ idempotencyKey });

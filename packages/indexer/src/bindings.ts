@@ -3,11 +3,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  codeBind, codeBindingResult, codeIndexSettings, codeSettingsUpdate, id, type CodeBind, type CodeIndexSettings,
+  codeBind, codeBindingResult, codeIndexSettings, codeSettingsUpdate, id, parseGitRemote, type CodeBind, type CodeIndexSettings,
 } from '@braidwall/shared';
 import type { IndexerConfig, RepositoryConfig } from './config.ts';
 import { validateGitSource } from './git.ts';
 import { IndexError } from './model.ts';
+import { SshVault } from './ssh-vault.ts';
 
 const defaultOrigins = ['https://github.com', 'https://gitlab.com', 'https://bitbucket.org', 'https://gitea.com'];
 export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -34,11 +35,6 @@ export function sameSource(current: CodeBind, next: CodeBind) {
     (current.branch ?? 'main') === (next.branch ?? 'main') && (current.repository ?? 'local') === (next.repository ?? 'local');
 }
 
-// The slash is part of the comparison: no subdomains, extra ports or host aliases.
-function trusted(remote: string, settings: CodeIndexSettings) {
-  return settings.gitOrigins.some(origin => remote.startsWith(`${origin}/`));
-}
-
 /** The process owning the live repositories also holds the SQLite exclusive
  * lock. Each change is one durable statement, with no await between checking
  * the active generation, committing metadata and exchanging the live handle. */
@@ -46,6 +42,7 @@ export class BindingStore {
   private readonly db: DatabaseSync;
   private readonly config: IndexerConfig;
   private readonly operators = new Map<string, string>();
+  readonly ssh: SshVault;
   settings: CodeIndexSettings;
 
   constructor(root: string, config: IndexerConfig) {
@@ -68,6 +65,8 @@ export class BindingStore {
       this.settings = codeIndexSettings.parse(saved ? JSON.parse(String(saved.value)) : {
         version: 1, pollSeconds: config.pollSeconds, workspaceTtlSeconds: config.workspaceTtlSeconds, gitOrigins: defaultOrigins,
       });
+      this.ssh = new SshVault(root, this.db, () => this.settings.gitOrigins,
+        ({ projectId, remote }) => !!this.configured(projectId, remote));
     } catch (error) {
       this.db.close();
       throw error;
@@ -93,23 +92,39 @@ export class BindingStore {
     for (const pid of superseded) this.db.prepare('DELETE FROM bindings WHERE projectId=?').run(pid);
   }
 
-  prepare(projectId: string, input: CodeBind, repositoryId: string = randomUUID()): Binding {
+  private configured(projectId: string, remote: string) {
+    return this.config.bindingCredentials?.find(entry => entry.projectId === projectId && entry.remote === remote);
+  }
+
+  prepare(projectId: string, input: CodeBind, restoredId?: string): Binding {
+    const repositoryId = restoredId ?? randomUUID();
     const { provider } = input;
     if (provider === 'local') {
       return { input, config: { projectId, repositoryId, provider, repository: input.repository ?? 'local' } };
     }
     const remote = input.remote!;
-    if (!trusted(remote, this.settings)) throw new IndexError(422, 'Git origin not allowed');
-    const credentials = this.config.bindingCredentials?.find(c => c.projectId === projectId && c.remote === remote);
+    const { origin, path, ssh } = parseGitRemote(remote)!;
+    if (!this.settings.gitOrigins.includes(origin)) throw new IndexError(422, 'Git origin not allowed', 'git_origin_denied');
+    const credentials = this.configured(projectId, remote) ?? (ssh ? this.ssh.credentials({ projectId, remote }) : undefined);
     const git = {
       remote, branch: input.branch ?? 'main', username: credentials?.username,
       tokenFile: credentials?.tokenFile, caFile: credentials?.caFile,
+      sshKeyFile: credentials?.sshKeyFile, knownHostsFile: credentials?.knownHostsFile,
     };
-    validateGitSource(git);
-    const webUrl = remote.replace(/\.git$/, '');
-    const parts = webUrl.split('/');
+    // A removed mapping must not block other projects at startup. The existing
+    // binding stays a Git source and fails closed when its mirror opens.
+    if (ssh && !credentials) {
+      if (!restoredId) {
+        if (!this.ssh.state.hosts.some(host => host.origin === origin)) {
+          throw new IndexError(422, 'SSH host not trusted', 'ssh_host_untrusted');
+        }
+        throw new IndexError(422, 'SSH deployment key mapping missing', 'ssh_mapping_missing');
+      }
+    } else validateGitSource(git);
+    const webUrl = ssh ? undefined : remote.replace(/\.git$/, '');
+    const parts = path.replace(/\.git$/, '').split('/');
     if (['', '.', '..'].includes(parts.at(-1)!)) throw new IndexError(400, 'Invalid repository name');
-    const repository = parts.slice(provider === 'gitea' ? -2 : 3).join('/');
+    const repository = (provider === 'gitea' ? parts.slice(-2) : parts).join('/');
     return { input, config: { projectId, repositoryId, provider, repository, git, webUrl } };
   }
 
@@ -123,8 +138,11 @@ export class BindingStore {
     const { expectedVersion, ...values } = codeSettingsUpdate.parse(input);
     if (expectedVersion !== this.settings.version) throw new IndexError(409, 'Index settings changed');
     const next = codeIndexSettings.parse({ ...values, version: expectedVersion + 1 });
+    this.ssh.checkOrigins(next.gitOrigins);
     for (const { input } of active) {
-      if (input?.remote && !trusted(input.remote, next)) throw new IndexError(409, 'Git origin in use');
+      if (input?.remote && !next.gitOrigins.includes(parseGitRemote(input.remote)!.origin)) {
+        throw new IndexError(409, 'Git origin in use');
+      }
     }
     this.db.prepare('INSERT OR REPLACE INTO settings(id,value) VALUES(1,?)').run(JSON.stringify(next));
     this.settings = next;

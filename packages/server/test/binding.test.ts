@@ -5,12 +5,15 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { getRequestListener } from '@hono/node-server';
-import type { Actor, CodeBindingResult, CodeIndexSettings, CodeLink, CodeStatus, NowItem, Project } from '@braidwall/shared';
+import {
+  sshState, type Actor, type CodeBindingResult, type CodeIndexSettings, type CodeLink, type CodeStatus, type NowItem, type Project,
+} from '@braidwall/shared';
 import { createIndexer } from '../../indexer/src/service.ts';
 import { fixture, listenHttp } from './fixture.ts';
 
 type Headers = Record<string, string>;
 const settings = '/admin/code/settings';
+const sshPath = '/admin/code/ssh';
 const local = { provider: 'local', repository: 'notes' };
 
 async function ok<T>(request: Promise<Response>): Promise<T> {
@@ -22,16 +25,16 @@ async function ok<T>(request: Promise<Response>): Promise<T> {
 async function denied(request: Promise<Response>, expected = 403) {
   const response = await request;
   assert.equal(response.status, expected, response.url);
-  assert.doesNotMatch(await response.text(), /private-file|example\.invalid|tokenFile|codeRefs/);
+  assert.doesNotMatch(await response.text(), /private-file|example\.invalid|tokenFile|codeRefs|PRIVATE KEY|diagnostic-secret/);
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, intercept?: (response: Response) => Response | Promise<Response>) {
   const peer = createServer();
   const { origin: indexerUrl } = await listenHttp(peer);
   const indexerKey = randomUUID();
   const f = await fixture({ open: true, indexerUrl, indexerKey });
   const indexer = createIndexer({ repositories: [], pollSeconds: 300, workspaceTtlSeconds: 600 }, join(f.dir, 'index'), indexerKey);
-  peer.on('request', getRequestListener(indexer.app.fetch));
+  peer.on('request', getRequestListener(intercept ? async request => intercept(await indexer.app.fetch(request)) : indexer.app.fetch));
   t.after(async () => {
     const closed = once(peer, 'close');
     peer.close(); peer.closeAllConnections();
@@ -71,9 +74,20 @@ test('a fixed project needs both live actor privileges for first binding, not me
   const tvHeaders = { Cookie: paired.headers.get('set-cookie')!.split(';')[0], Origin: f.origin,
     'X-Braidwall-CSRF': (await paired.json() as { csrf: string }).csrf };
   const key = { Authorization: `Bearer ${alias.token}`, 'X-Braidwall-Actor': 'full' };
-  for (const auth of [{}, await f.login('viewer'), tvHeaders, key, member.headers, global.headers, creator.headers]) {
+  const restricted = [{}, await f.login('viewer'), tvHeaders, key, member.headers, global.headers, creator.headers];
+  for (const [actor, missing, granted] of [[global, 'canCreateProjects', 'allProjects'], [creator, 'allProjects', 'canCreateProjects']] as const) {
+    const response = await bind(actor.headers);
+    assert.equal(response.status, 403);
+    const { error } = await response.json() as { error: string };
+    assert.ok(error.includes(missing) && !error.includes(granted));
+  }
+  for (const auth of restricted) {
     await denied(bind(auth));
     await denied(get(code + '/binding', auth));
+  }
+  for (const auth of [...restricted, full.headers]) {
+    await denied(get(sshPath, auth));
+    await denied(write(sshPath, { action: 'generate', expectedVersion: 1, name: 'deploy' }, auth));
   }
   await denied(bind({ Cookie: admin.Cookie }));
   await denied(get(code + '/binding', full.headers));
@@ -83,6 +97,14 @@ test('a fixed project needs both live actor privileges for first binding, not me
   await denied(write(code + '/bind', { ...local, projectId: 'other' }, full.headers), 400);
   await denied(write(code + '/bind', { ...local, repositoryId: 'old' }, full.headers), 400);
   await denied(write(code + '/bind', { provider: 'git', remote: 'https://example.invalid/a/b.git' }, full.headers), 422);
+  const ssh = { provider: 'gitea', remote: 'ssh://git@forge.example.invalid:2222/team/notes.git' };
+  await denied(write(code + '/bind', ssh, global.headers));
+  await denied(write(code + '/bind', { ...ssh, knownHostsFile: 'private-file' }, full.headers), 400);
+  const blocked = await write(code + '/bind', ssh, full.headers);
+  assert.equal(blocked.status, 422);
+  const failure = await blocked.json() as { reason: string; error: string };
+  assert.equal(failure.reason, 'git_origin_denied');
+  assert.doesNotMatch(failure.error, /forge\.example|deploy key|trust/i);
   assert.deepEqual(await ok(get(code + '/binding')), { binding: null });
   const profile = (version: number, change: object) => ok(write('/actors/' + full.id, { expectedVersion: version, ...change }, admin, 'PATCH'));
   await profile(1, { canCreateProjects: false });
@@ -124,22 +146,125 @@ test('administrator can bind, change and clear without leaking pinned links acro
   }, admin, 'PATCH'), 409);
   assert.deepEqual(await ok(links(replacement.repositoryId)), []);
   assert.deepEqual(await ok(change(replacement.repositoryId, null)), { binding: null });
-  await denied(get(code + '/status'), 404);
+  const unbound = await get(code + '/status');
+  assert.equal(unbound.status, 404);
+  assert.equal((await unbound.json() as { reason: string }).reason, 'repository_unbound');
   assert.deepEqual(await ok(get(code + '/binding')), { binding: null });
 });
 
 test('index settings are versioned and a site origin is not a repository URL or credential', async t => {
-  const { admin, get, write } = await setup(t);
+  const { admin, get, write, code } = await setup(t);
   const current = await ok<CodeIndexSettings>(get(settings));
-  const update = { expectedVersion: current.version, pollSeconds: 90, workspaceTtlSeconds: 3600, gitOrigins: ['https://git.example.invalid'] };
+  const update = { expectedVersion: current.version, pollSeconds: 90, workspaceTtlSeconds: 3600,
+    gitOrigins: ['https://git.example.invalid', 'ssh://git.example.invalid:2222'] };
   const save = (body: object) => write(settings, body, admin, 'PATCH');
-  for (const bad of ['http://example.invalid', 'https://user@example.invalid', 'https://example.invalid/path']) {
+  for (const bad of ['http://example.invalid', 'https://user@example.invalid', 'https://example.invalid/path',
+    'ssh://git@example.invalid:2222', 'ssh://example.invalid:65536', 'ssh://example.invalid/org/repo', 'git@example.invalid:org/repo']) {
     await denied(save({ ...update, gitOrigins: [bad] }), 400);
   }
+  await denied(save({ ...update, gitOrigins: ['ssh://example.invalid', 'ssh://example.invalid:22'] }), 400);
   await denied(save({ ...update, pollSeconds: 29 }), 400);
   const saved = await ok<CodeIndexSettings>(save(update));
   assert.equal(saved.pollSeconds, 90);
   assert.deepEqual(saved.gitOrigins, update.gitOrigins);
   await denied(save({ ...update, gitOrigins: [] }), 409);
   assert.deepEqual(await ok(get(settings)), saved);
+  const bind = await write(code + '/bind', { provider: 'git', remote: 'ssh://git@git.example.invalid:2222/a/b.git' });
+  assert.equal(bind.status, 422);
+  assert.equal((await bind.json() as { reason: string }).reason, 'ssh_host_untrusted');
+});
+
+test('SSH administration exposes only public keys and checks live projects before probing', async t => {
+  const { get, write, admin, project, base } = await setup(t);
+  const initial = sshState.parse(await ok(get(sshPath)));
+  const generate = { action: 'generate', name: 'deploy', expectedVersion: initial.version };
+  await denied(write(sshPath, generate, { Cookie: admin.Cookie, Origin: admin.Origin }));
+  await denied(get(sshPath + '?keyId=other'), 400);
+  await denied(write(sshPath, { ...generate, privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----' }), 400);
+  await denied(write(sshPath, { ...generate, keyFile: 'private-file' }), 400);
+  await denied(write(sshPath, { ...generate, name: 'x'.repeat(64 * 1024) }), 413);
+  const saved = sshState.parse(await ok(write(sshPath, generate)));
+  assert.equal(saved.keys[0].name, generate.name);
+  assert.match(saved.keys[0].active.publicKey, /^ssh-ed25519 /);
+  assert.deepEqual(await ok(get(sshPath)), saved);
+  await denied(write(sshPath, generate), 409);
+  const target = { projectId: project.id, remote: 'ssh://git@forge.example.invalid:2222/team/notes.git' };
+  const probe = { ...target, expectedVersion: saved.version, keyId: saved.keys[0].id };
+  assert.deepEqual(await ok(write(sshPath, { ...probe, action: 'test' })), { kind: 'failure', reason: 'notApproved' });
+  await ok(write(base, { expectedVersion: project.version }, admin, 'DELETE'));
+  for (const action of ['test', 'map']) {
+    await denied(write(sshPath, { ...probe, action }), 404);
+    await denied(write(sshPath, { ...probe, action, projectId: randomUUID() }), 404);
+  }
+  // A stale version reaches the indexer even when the project is no longer active.
+  await denied(write(sshPath, { ...target, action: 'unmap', expectedVersion: initial.version }), 409);
+});
+
+test('SSH gateway rejects upstream diagnostics, mismatched results and access lost during a request', async t => {
+  let reply: (response: Response) => Response | Promise<Response> = response => response;
+  const { get, write, admin, project, base } = await setup(t, response => reply(response));
+  const state = sshState.parse(await ok(get(sshPath)));
+  const remote = 'ssh://git@forge.example.invalid:2222/team/notes.git';
+  const probe = { action: 'test', expectedVersion: state.version, projectId: project.id, keyId: randomUUID(), remote };
+  reply = () => Response.json({ ...state, privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----' });
+  await denied(get(sshPath), 503);
+  reply = () => Response.json({ kind: 'failure', reason: 'connection', detail: 'diagnostic-secret' });
+  await denied(write(sshPath, probe), 503);
+  reply = () => Response.json({ kind: 'failure', reason: 'connection' });
+  await denied(get(sshPath), 503);
+  reply = () => Response.json(state);
+  await denied(write(sshPath, probe), 503);
+  reply = () => Response.json({ kind: 'fingerprints', origin: 'ssh://other.example.invalid',
+    fingerprints: [{ algorithm: 'ssh-ed25519', fingerprint: 'SHA256:' + 'A'.repeat(43) }] });
+  await denied(write(sshPath, { action: 'discover', origin: 'ssh://forge.example.invalid', expectedVersion: state.version }), 503);
+  reply = () => new Response('diagnostic-secret', { status: 500 });
+  await denied(get(sshPath), 503);
+  reply = async () => {
+    await ok(write(base, { expectedVersion: project.version }, admin, 'DELETE'));
+    return Response.json({ kind: 'branches', branches: ['main'], truncated: false });
+  };
+  await denied(write(sshPath, probe), 404);
+  reply = async response => {
+    await ok(write('/auth/logout', {}));
+    return response;
+  };
+  await denied(get(sshPath), 401);
+});
+
+test('only recognized indexer reasons for the current operation reach a still-authorized caller', async t => {
+  let reason = 'ssh_mapping_missing';
+  let status = 422;
+  let revoke: (() => Promise<unknown>) | undefined;
+  const { get, write, code, admin, enroll } = await setup(t, async () => {
+    await revoke?.();
+    return Response.json({ reason, error: 'diagnostic-secret' }, { status });
+  });
+  const actor = await enroll('test-binder', true, true);
+  const bind = () => write(code + '/bind', { provider: 'git', remote: 'git@forge.example.invalid:org/repo.git' }, actor.headers);
+  const missing = await bind();
+  assert.equal(missing.status, 422);
+  const body = await missing.json() as { reason: string; error: string };
+  assert.equal(body.reason, reason);
+  assert.doesNotMatch(body.error, /diagnostic-secret|forge\.example|Git origin|verify the host/i);
+  for (reason of ['repository_unbound', '__proto__', 'diagnostic-secret']) {
+    const response = await bind();
+    assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), { error: 'Code request rejected' });
+  }
+  status = 404;
+  reason = 'ssh_mapping_missing';
+  const unknown = await get(code + '/status', actor.headers);
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: 'Code resource not found' });
+  status = 422;
+  revoke = () => ok(write('/actors/' + actor.id, { expectedVersion: 1, canCreateProjects: false }, admin, 'PATCH'));
+  await denied(bind(), 403);
+});
+
+test('SSH administration is unavailable without an indexer', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const headers = await f.login();
+  await denied(f.request(sshPath, { headers }), 404);
+  await denied(f.request(sshPath, { headers, body: { action: 'generate', name: 'deploy', expectedVersion: 1 } }), 404);
 });

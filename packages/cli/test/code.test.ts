@@ -7,8 +7,12 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { getRequestListener } from '@hono/node-server';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
-import type { Actor, CodeAnswer, CodeBindingResult, CodeMap, CodeStatus, Lane, ManagedActor, NowItem, Project, WallNode } from '@braidwall/shared';
+import {
+  sshState, type Actor, type Board, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeMap, type CodeStatus,
+  type Lane, type ManagedActor, type NowItem, type Project, type WallNode,
+} from '@braidwall/shared';
 import { createIndexer } from '../../indexer/src/service.ts';
+import { startSshFixture } from '../../indexer/test/ssh-fixture.ts';
 import { fixture, listenHttp } from '../../server/test/fixture.ts';
 import { consumer } from './consumer.ts';
 
@@ -37,7 +41,7 @@ async function indexed(t: TestContext) {
     await indexer.close();
     await f.close();
   });
-  return { f, admin, project, base, cli: consumer(t) };
+  return { f, admin, adminHeaders, project, base, cli: consumer(t), whenIdle: indexer.whenIdle };
 }
 
 test('binding needs explicit project and live full grants; workspace MCP binds only its base', async t => {
@@ -50,9 +54,13 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
   const { actor } = await cli.ok<{ actor: Actor }>(['enroll', '--url', f.origin, ...profile, '--slug', 'binder', '--name', 'Binder'], { stdin: token });
   const flags = [...profile, '--project', target.id];
   const local = ['code', 'bind', '--provider', 'local'];
+  const ssh = 'ssh://git@forge.example:2222/team/notes.git';
+  const scp = 'git@forge.example:team/notes.git';
+  const secret = 'ssh://git:private@forge.example:2222/team/notes.git';
   await cli.ok([...flags, 'link']);
-  assert.match(await cli.reject([...flags, 'code', 'status']), /HTTP 404/);
+  assert.match(await cli.reject([...flags, 'code', 'status']), /HTTP 404.*not bound/i);
   await cli.reject([...flags, ...local]);
+  assert.match(await cli.reject([...flags, 'code', 'bind', '--provider', 'git', '--from-origin']), /allProjects.*canCreateProjects/);
   const grant = async (allProjects: boolean, canCreateProjects: boolean) => {
     const current = (await admin<ManagedActor[]>('/actors')).find(item => item.id === actor.id)!;
     await admin(`/actors/${actor.id}`, {
@@ -67,6 +75,7 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
     await grant(true, false);
     assert.equal(await listed(), false);
     assert.ok((await call(source)).isError);
+    assert.match((await call({ provider: 'git', remote: ssh })).content[0].text, /canCreateProjects/);
     await grant(true, true);
     assert.ok(await listed());
     await grant(false, true);
@@ -77,12 +86,20 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
       { repository: '../other' }, { token: 'private' }, { actorId: actor.id }, { remote: 'https://example.invalid/a/b' }]) {
       assert.ok((await call({ ...source, ...extra })).isError);
     }
-    const unsafe = await call({ provider: 'git', remote: 'https://user:private@example.invalid/a/b' });
-    assert.ok(unsafe.isError);
-    assert.doesNotMatch(unsafe.content[0].text, /private/);
-    const git = await call({ provider: 'gitea', remote: 'https://example.invalid/a/b' });
-    assert.ok(git.isError);
-    assert.match(git.content[0].text, /HTTP 422/);
+    for (const remote of ['https://user:private@example.invalid/a/b', secret]) {
+      const unsafe = await call({ provider: 'git', remote });
+      assert.ok(unsafe.isError);
+      assert.doesNotMatch(unsafe.content[0].text, /private|HTTP \d{3}/);
+    }
+    const injected = await call({ provider: 'git', remote: ssh, fromOrigin: true });
+    assert.ok(injected.isError);
+    assert.doesNotMatch(injected.content[0].text, /HTTP \d{3}/);
+    for (const remote of ['https://example.invalid/a/b', ssh, scp, 'ssh://forge.example/team/notes.git']) {
+      const git = await call({ provider: 'gitea', remote });
+      assert.ok(git.isError);
+      assert.match(git.content[0].text, /HTTP 422.*Git origin/i);
+      assert.doesNotMatch(git.content[0].text, /deploy key/i);
+    }
     for (const name of ['code_rebind', 'code_unbind', 'code_sync']) assert.ok((await call(source, name)).isError);
     assert.equal((await binding(target.id)).binding, null);
     const created = await call(source);
@@ -106,7 +123,9 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
   mkdirSync(directory);
   const bind = [...second, 'code', 'bind'];
   mkdirSync(join(directory, '.git'));
-  writeFileSync(join(directory, '.git', 'config'), '[remote "origin"]\n  url = https://example.invalid/a/b\n');
+  const config = join(directory, '.git', 'config');
+  const origin = `[remote "origin"]\n  url = "${ssh}"\n  pushurl = ${secret}\n`;
+  writeFileSync(config, origin);
   await cli.ok([...second, 'link'], { directory });
   assert.equal((await binding(other.id)).binding, null);
   assert.doesNotMatch(await cli.reject([...bind, '--provider', 'git'], { directory }), /HTTP \d{3}/);
@@ -114,6 +133,19 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
   await cli.reject([...bind, '--provider', 'local', '--project', target.id], { directory });
   assert.match(await cli.reject([...bind, '--provider', 'git', '--remote', 'https://example.invalid/a/b', '--branch', 'feature/test'],
     { directory }), /HTTP 422/);
+  const git = [...bind, '--provider', 'gitea'];
+  for (const args of [['--remote', ssh], ['--remote', scp], ['--from-origin']]) {
+    const error = await cli.reject([...git, ...args], { directory });
+    assert.match(error, /HTTP 422.*Git origin/i);
+    assert.doesNotMatch(error, /deploy key|private|forge\.example/i);
+  }
+  for (const args of [[...git, '--remote', secret], [...git, '--remote', ssh, '--from-origin'], [...second, ...local, '--from-origin']]) {
+    assert.doesNotMatch(await cli.reject(args, { directory }), /private|HTTP \d{3}/);
+  }
+  for (const contents of [origin + `  url = ${scp}\n`, `[remote "origin"]\n  url = ${secret}\n`, '[remote "private"\n']) {
+    writeFileSync(config, contents);
+    assert.doesNotMatch(await cli.reject([...git, '--from-origin'], { directory }), /private|forge\.example|HTTP \d{3}/);
+  }
   assert.equal((await binding(other.id)).binding, null);
   const created = await cli.ok<CodeBindingResult>([...second, ...local, '--repository', 'Second'], { directory });
   assert.equal(created.binding?.repository, 'Second');
@@ -122,6 +154,88 @@ test('binding needs explicit project and live full grants; workspace MCP binds o
   const replay = await cli.ok<CodeBindingResult>(['--admin', '--url', f.origin, '--project', other.id, ...local, '--repository', 'Second'],
     { directory, env: { BRAIDWALL_ADMIN_PASSWORD: f.adminPassword } });
   assert.deepEqual(replay, created);
+});
+
+test('a fully authorized MCP can use only the SSH mapping approved by the administrator', async t => {
+  const { f, admin, adminHeaders, cli, whenIdle } = await indexed(t);
+  const forge = await startSshFixture(f.dir);
+  t.after(() => forge.close());
+  const project = await admin<Project>('/projects', { slug: 'ssh-target', name: 'SSH target' });
+  const other = await admin<Project>('/projects', { slug: 'ssh-other', name: 'Other' });
+  const settingsPath = '/admin/code/settings';
+  const { version, pollSeconds, workspaceTtlSeconds } = await admin<CodeIndexSettings>(settingsPath);
+  await admin(settingsPath, { expectedVersion: version, pollSeconds, workspaceTtlSeconds, gitOrigins: [forge.origin] }, 'PATCH');
+  const path = '/admin/code/ssh';
+  let state = sshState.parse(await admin(path));
+  const update = async (body: object) => {
+    state = sshState.parse(await admin(path, { ...body, expectedVersion: state.version }));
+  };
+  await update({ action: 'generate', name: 'Deploy' });
+  const [{ id: keyId, active }] = state.keys;
+  forge.authorize(active.publicKey);
+  const untrusted = await f.request(`/projects/${project.id}/code/bind`, {
+    headers: adminHeaders, body: { provider: 'gitea', remote: forge.remote },
+  });
+  assert.equal(untrusted.status, 422);
+  assert.equal((await untrusted.json() as { reason: string }).reason, 'ssh_host_untrusted');
+  await update({ action: 'trust', origin: forge.origin, fingerprint: forge.fingerprint });
+  await update({ action: 'map', projectId: project.id, remote: forge.remote, keyId });
+  assert.deepEqual(await admin(`/projects/${project.id}/code/binding`), { binding: null });
+  const { token } = await admin<{ token: string }>('/tokens', { kind: 'join', allProjects: true, canCreateProjects: true, projects: [] });
+  const profile = ['--profile', 'reader'];
+  await cli.ok(['enroll', '--url', f.origin, ...profile, '--slug', 'reader', '--name', 'Reader'], { stdin: token });
+  const unmapped = await cli.reject([...profile, '--project', other.id, 'code', 'bind', '--provider', 'gitea',
+    '--remote', forge.remote]);
+  assert.match(unmapped, /HTTP 422.*deploy key/i);
+  assert.doesNotMatch(unmapped, /Git origin|verify the SSH host/i);
+  await cli.mcp<Reply>([...profile, '--project', project.id], async rpc => {
+    const bind = (extra: object = {}) => rpc('tools/call', { name: 'code_bind',
+      arguments: { provider: 'gitea', remote: forge.remote, ...extra } });
+    assert.ok((await bind({ keyId })).isError);
+    const result = await bind();
+    assert.ok(!result.isError, result.content[0].text);
+    const response = JSON.parse(result.content[0].text) as CodeBindingResult;
+    assert.equal(response.binding?.remote, forge.remote);
+    for (const value of [keyId, active.publicKey, active.fingerprint, forge.fingerprint]) assert.ok(!result.content[0].text.includes(value));
+    await whenIdle();
+    const status = await rpc('tools/call', { name: 'code_status', arguments: {} });
+    assert.equal(JSON.parse(status.content[0].text).revision, forge.revision);
+  });
+});
+
+test('full boards work without a binding and never reuse links after a repository change', async t => {
+  const { f, admin, cli } = await indexed(t);
+  const project = await admin<Project>('/projects', { slug: 'changes', name: 'Changes' });
+  const base = `/projects/${project.id}`;
+  const run = await admin<NowItem>(`${base}/now/start`, { slug: 'active', title: 'Active' });
+  const flags = ['--project', project.id];
+  const adminArgs = ['--admin', '--url', f.origin, ...flags, 'project', 'board'];
+  const credentials = { env: { BRAIDWALL_ADMIN_PASSWORD: f.adminPassword } };
+  assert.deepEqual((await cli.ok<Board>(adminArgs, credentials)).now, [run]);
+
+  const { token } = await admin<{ token: string }>('/tokens', { kind: 'join', projects: [project.id] });
+  const profile = ['--profile', 'reader'];
+  await cli.ok(['enroll', '--url', f.origin, ...profile, '--slug', 'reader', '--name', 'Reader'], { stdin: token });
+  await cli.mcp<Reply>([...profile, ...flags, '--workspace', 'edit'], async rpc => {
+    const current = async () => {
+      const reply = await rpc('tools/call', { name: 'board', arguments: { full: true } });
+      assert.ok(!reply.isError, reply.content[0].text);
+      return JSON.parse(reply.content[0].text) as Board;
+    };
+    assert.deepEqual((await current()).now, [run]);
+    const { binding } = await admin<CodeBindingResult>(`${base}/code/bind`, { provider: 'local' });
+    assert.ok(binding);
+    const codeRefs = [{ path: 'private.ts', revision: 'a'.repeat(64) }];
+    const other = await admin<NowItem>(`${base}/now/start`, { slug: 'other', title: 'Other', codeRefs });
+    for (const board of [await cli.ok<Board>(adminArgs, credentials), await current()]) {
+      assert.deepEqual(board.now.find(item => item.runId === run.runId), run);
+      assert.deepEqual(board.now.find(item => item.runId === other.runId), { ...other, codeRefs });
+    }
+    await admin(`${base}/code/binding`, {
+      expectedRepositoryId: binding.repositoryId, binding: { provider: 'local', repository: 'replacement' },
+    }, 'PATCH');
+    assert.deepEqual((await current()).now.find(item => item.runId === other.runId), other);
+  });
 });
 
 test('standalone CLI → authenticated gateway → real graph → same MCP for discovery, work and handoff', async t => {
@@ -203,15 +317,33 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     const {stats} = await call<CodeStatus>('code_status');
     assert.equal(stats.reportedFallbacks,1);
     assert.ok(stats.tokens >= full.tokens + flow.tokens + quick.tokens);
-    const run = await call<NowItem>('now_start',{slug:'test-change', title:'Test change',laneId:lane.id,
-      codeRefs:[{path,revision,symbol:publish.id}]});
+    const codeRefs = [{path,revision,symbol:publish.id}];
+    const run = await call<NowItem>('now_start',{slug:'test-change', title:'Test change',laneId:lane.id,codeRefs});
+    assert.deepEqual((await call<Board>('board',{full:true})).now, [{...run,codeRefs}]);
+    assert.ok(!JSON.stringify(await call('board')).includes(path));
     const {node} = await call<{node:WallNode}>('now_finish',{runId:run.runId,expectedVersion:run.version,
       promote:{slug:'result',laneId:lane.id,status:'done'}});
     const summary = await call<{nodes:{id:string}[]}>('board',{target:node.id});
     assert.equal(summary.nodes[0].id,node.id);
     assert.ok(!('actors' in summary));
-    const wall = await call<object>('board',{full:true});
-    assert.ok('actors' in wall && !JSON.stringify(wall).includes(path));
+    assert.ok(!JSON.stringify(summary).includes(path));
+    assert.ok((await raw('board',{full:true,target:node.id})).isError);
+    const wall = await call<Board>('board',{full:true});
+    assert.deepEqual(wall.nodes,[{...node,codeRefs}]);
+    assert.deepEqual(wall.now,[]);
+    const command = [...flags,'project','board'];
+    const read = await cli.run(command,directory);
+    assert.equal(read.code,0,read.stderr);
+    assert.ok(!read.stderr.includes(path));
+    assert.deepEqual(JSON.parse(read.stdout).nodes,wall.nodes);
+    const key = await admin<{token:string}>('/tokens',{kind:'write_key',projects:[project.id]});
+    const alias = await cli.ok<Board>(['--project',project.id,'project','board'],{
+      env:{BRAIDWALL_URL:f.origin,BRAIDWALL_TOKEN:key.token,BRAIDWALL_ACTOR:'worker'},
+    });
+    assert.deepEqual(alias.nodes,[node]);
+    const filtered = await cli.ok([...command,'--slug',node.slug],directory);
+    const publicViews = [alias,filtered,await admin(`${base}/board`),await admin(`${base}/snapshot`)];
+    assert.ok(!JSON.stringify(publicViews).includes(path));
     const links = await admin<{id:string;refs:{symbol:string}[]}[]>(`${base}/code/links`);
     assert.equal(links.find(link => link.id === node.id)?.refs[0].symbol,publish.id);
     const current = (await admin<ManagedActor[]>('/actors')).find(item => item.id === actor.id);
@@ -221,6 +353,9 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     const removed = await setProjects(current.profileVersion,[]);
     assert.match(await cli.reject([...sync,'--allow-upload'],directory),/scope/i);
     assert.ok((await raw('board')).isError);
+    const deniedBoard = await raw('board',{full:true});
+    assert.ok(deniedBoard.isError);
+    assert.ok(!deniedBoard.content[0].text.includes(path));
     assert.ok((await raw('code_status')).isError);
     assert.ok((await raw('code_explore',{query:'publishNote'})).isError);
     const denied = await raw('code_explore',{query:'saveNote',source:true});
@@ -229,6 +364,7 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
 
     await setProjects(removed.profileVersion,[project.id]);
     assert.ok(!(await raw('board')).isError);
+    assert.deepEqual((await call<Board>('board',{full:true})).nodes,wall.nodes);
     assert.deepEqual((await call<CodeStatus>('code_status')).permissions,empty.permissions);
     const result = await call<CodeAnswer>('code_explore',{query:'saveNote'});
     assert.ok(!result.text.includes('private_body_marker'));

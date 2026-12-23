@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { CodeAnswer, CodeStatus, SyncPlan, SyncResult } from '@braidwall/shared';
 import { loadConfig } from '../src/config.ts';
 import { createIndexer } from '../src/service.ts';
@@ -35,6 +36,58 @@ test('an explicit empty repository list starts without granting access or invent
   } finally {
     await indexer.close();
   }
+});
+
+test('restart repairs cached Python references on unchanged local revisions without replacing identities or history', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bw-python-edition-'));
+  const dir = join(root, hash('demo\0notes'), 'graph');
+  const key = randomBytes(32).toString('hex');
+  const open = () => createIndexer({ repositories: [{ projectId:'demo', repositoryId:'notes', repository:'Notes', provider:'local' }],
+    pollSeconds:300, workspaceTtlSeconds:300 }, root, key);
+  const store = new GraphStore(dir);
+  const a = hash('a'), b = hash('b');
+  const first = await store.index(a, new Map([
+    ['pkg/entry.py', 'from . import methods\nhandlers = [methods.run]\n'],
+    ['pkg/methods.py', 'def run():\n    return 42\n'],
+  ]));
+  const symbol = first.byName.get('run')![0].id;
+  const latest = await store.index(b, new Map([['tick.ts', main]]));
+  store.close();
+  // Emulate the old extraction that had no Python function-object sites.
+  const db = new DatabaseSync(join(dir, 'graph.sqlite'));
+  db.exec(`PRAGMA user_version=0; UPDATE files SET analysis=json_set(analysis,'$.refs',json('[]')) WHERE path='pkg/entry.py'`);
+  db.close();
+  let site = open();
+  t.after(async () => { await site.close(); rmSync(root, { recursive:true, force:true }); });
+  const explore = async (revision: string) => {
+    await site.whenIdle();
+    const response = await site.app.request('/projects/demo/explore', {
+      method:'POST', headers:{ Authorization:`Bearer ${key}`, 'Content-Type':'application/json' },
+      body:JSON.stringify({ actorId:'reader', repositoryId:'notes', source:true,
+        input:{ revision, mode:'explore', query:'pkg/entry.py:2 -> pkg/methods.py:1', depth:1 } }),
+    });
+    assert.equal(response.status, 200);
+    const answer = await response.json() as CodeAnswer;
+    assert.equal(answer.revision, revision);
+    assert.equal(answer.outcome, 'hit', answer.text);
+    assert.ok(answer.text.includes(`symbol=${symbol}`));
+    assert.match(answer.text, /:L2 → #2 references \[ast\]/);
+  };
+  await explore(a);
+  await explore(b);
+  await site.close();
+  const reopened = new GraphStore(dir);
+  const edition = reopened.current()!;
+  assert.ok(edition.indexedAt > latest.indexedAt);
+  assert.equal(edition.source('tick.ts'), main);
+  assert.deepEqual(reopened.versions().map(v => v.revision), [b, a]);
+  reopened.close();
+  site = open();
+  await explore(a);
+  await site.close();
+  const again = new GraphStore(dir);
+  assert.equal(again.current()?.indexedAt, edition.indexedAt);
+  again.close();
 });
 
 test('only a complete owner-bound upload advances the tree; overlays cannot overwrite each other or survive a new base', async t => {

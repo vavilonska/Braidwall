@@ -1,32 +1,56 @@
 import type { Context, Hono } from 'hono';
 import {
-  canBindCode, codeBind, codeBindingResult, codeExplore, codeIndexSettings, codePermission, codeRebind,
-  codeSettingsUpdate, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes, workspaceId, type CodeSync,
+  bindingDenied, canBindCode, codeBind, codeBindingResult, codeExplore, codeIndexSettings, codePermission, codeRebind,
+  codeSettingsUpdate, codeSync, id, isCodeFile, mapInput, maxCodeFileBytes, maxJsonBytes, sshAction, sshResult, sshState,
+  workspaceId, type CodeSync, type IndexReason, type SshAction,
 } from '@braidwall/shared';
 import { currentPrincipal } from './auth/middleware.ts';
 import { minuteBuckets, sourceIp } from './auth/rate-limit.ts';
 import { jsonBody, signedBody } from './body.ts';
-import { fail, type Env, type Services } from './core.ts';
+import { fail, RequestError, type Env, type Services } from './core.ts';
 import { codeActor, codeLinks } from './domain/code.ts';
 import { accessible, consistentRead } from './domain/store.ts';
 
 const root = '/projects/:pid/code';
-type Management = 'bind' | 'binding' | 'rebind' | 'settings';
+type Management = 'bind' | 'binding' | 'rebind' | 'settings' | 'ssh';
 type Operation = 'status' | 'map' | 'explore' | 'sync' | 'hook' | Management;
+const sitePaths: Partial<Record<Operation, string>> = { settings: '/settings', ssh: '/ssh' };
 const failures: Record<number, string> = {
   400: 'Invalid code request', 401: 'Authentication failed', 403: 'Code access denied', 404: 'Code resource not found',
   409: 'Code state changed; refresh status', 413: 'Code size limit exceeded', 422: 'Code request rejected', 429: 'Too many requests',
 };
+
+const diagnostics: Record<IndexReason, string> = {
+  repository_unbound: 'Project is not bound to a repository. Confirm the approved source before binding.',
+  git_origin_denied: 'Git origin not approved. Ask an administrator to check the scheme, host and port in Index Settings.',
+  ssh_host_untrusted: 'SSH host not trusted. Ask an administrator to independently verify the host fingerprint in SSH Credentials.',
+  ssh_mapping_missing: 'No SSH deploy key mapping for this project and exact remote. Ask an administrator to test and save it in SSH Credentials.',
+};
+
+async function diagnostic(response: Response, operation: Operation) {
+  const binding = operation === 'bind' || operation === 'rebind';
+  if (!(binding && response.status === 422 || operation === 'status' && response.status === 404)) return;
+  const body = await jsonBody(response, 1024).catch(error => {
+    if (!(error instanceof RequestError)) throw error;
+    return undefined;
+  });
+  const reason = body?.reason;
+  if (typeof reason !== 'string' || !Object.hasOwn(diagnostics, reason)) return;
+  if ((reason === 'repository_unbound') !== (operation === 'status')) return;
+  return new RequestError(response.status, diagnostics[reason as IndexReason], undefined, reason);
+}
 
 // Neither the caller's credentials nor any server-provided redirect, headers,
 // diagnostic text, or non-JSON response may cross this boundary.
 async function post(services: Services, pid: string, operation: Operation, body: string | Buffer<ArrayBuffer>,
   headers: Record<string, string> = {}, timeout = 30_000) {
   const { indexerUrl, indexerKey } = services.config;
-  if (!indexerUrl || !indexerKey) fail(404, 'Code resource not found');
+  if (!indexerUrl || !indexerKey) {
+    throw new RequestError(404, 'Code indexer is not configured. Ask an administrator to enable the code service.', undefined, 'indexer_disabled');
+  }
   let response: Response;
   try {
-    const path = operation === 'settings' ? '/settings' : `/projects/${encodeURIComponent(pid)}/${operation}`;
+    const path = sitePaths[operation] ?? `/projects/${encodeURIComponent(pid)}/${operation}`;
     response = await fetch(indexerUrl + path, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout), body,
       headers: { ...headers, 'Content-Type': 'application/json', Authorization: `Bearer ${indexerKey}` },
@@ -35,7 +59,9 @@ async function post(services: Services, pid: string, operation: Operation, body:
     fail(503, 'Indexer unavailable');
   }
   if (!response.ok) {
-    void response.body?.cancel();
+    const error = await diagnostic(response, operation);
+    if (!response.bodyUsed) void response.body?.cancel();
+    if (error) throw error;
     const message = failures[response.status];
     if (message && (response.status !== 401 || operation === 'hook')) fail(response.status, message);
     fail(503, 'Indexer unavailable');
@@ -81,9 +107,8 @@ export function registerCodeIngress(app: Hono<Env>, services: Services) {
     if (typeof queued !== 'boolean') fail(503, 'Invalid indexer response');
     return c.json({ queued });
   });
-  for (const path of [`${root}/:operation`, '/admin/code/settings']) {
+  for (const path of [`${root}/:operation`, '/admin/code/settings', '/admin/code/ssh']) {
     app.use(path, async (c, next) => {
-      if (!config.indexerUrl) fail(404, 'Code resource not found');
       sources(c, sourceIp(c, config.trustProxy), 600);
       c.set('bodyLimit', c.req.param('operation') === 'sync' ? maxJsonBytes - 1 : 64 * 1024);
       await next();
@@ -100,11 +125,14 @@ function subject(c: Context<Env>, services: Services, pid: string) {
 
 // The project determines access; the live repository identifies the index and its links.
 export async function resolveRepository(c: Context<Env>, services: Services, pid: string, workspace?: string) {
-  const { db, config } = services;
-  if (!config.indexerUrl) fail(404, 'Code resource not found');
+  const { db } = services;
   const actorId = consistentRead(db, () => subject(c, services, pid));
   services.limit(c, 'code', actorId);
-  const report = await post(services, pid, 'status', JSON.stringify({ actorId, source: true, input: { workspace } }));
+  const report = await post(services, pid, 'status', JSON.stringify({ actorId, source: true, input: { workspace } }))
+    .catch(error => {
+      consistentRead(db, () => subject(c, services, pid));
+      throw error;
+    });
   const repositoryId = id.safeParse(report.repositoryId);
   if (!repositoryId.success) fail(503, 'Invalid indexer response');
   const expected = c.req.query('repositoryId');
@@ -129,24 +157,45 @@ function checkSync(input: CodeSync, repositoryId: string) {
   }
 }
 
+function publicSshResult(data: Record<string, unknown>, action?: SshAction) {
+  const result = (action ? sshResult : sshState).safeParse(data);
+  if (!result.success) fail(503, 'Invalid indexer response');
+  const value = result.data;
+  if (!action || value.kind === 'failure') return value;
+  const matches = action.action === 'discover' ? value.kind === 'fingerprints' && value.origin === action.origin
+    : action.action === 'test' ? value.kind === 'branches' : value.kind === 'state';
+  if (!matches) fail(503, 'Invalid indexer response');
+  return value;
+}
+
 // Binding cannot require an existing repository. Only the initial bind is
 // delegated to fully authorized actors; changing a source is an admin action.
 async function manage(c: Context<Env>, services: Services, operation: Management) {
-  const pid = operation === 'settings' ? '' : id.parse(c.req.param('pid'));
+  const pid = sitePaths[operation] ? '' : id.parse(c.req.param('pid'));
   const authorize = () => consistentRead(services.db, () => {
     const p = currentPrincipal(c, services);
-    if (operation === 'bind' ? !canBindCode(p) : p.role !== 'admin') fail(403, 'Repository management denied');
+    if (operation === 'bind') {
+      if (!canBindCode(p)) fail(403, bindingDenied(p));
+    } else if (p.role !== 'admin') fail(403, 'Repository management requires an administrator.');
     if (pid) accessible(services, p, pid);
     return codeActor(p);
   });
   const actorId = authorize();
   services.limit(c, 'code', actorId);
   const body = c.get('body');
+  if (operation === 'ssh' && (c.req.url.includes('?') || (c.req.method !== 'POST' && 'expectedVersion' in body))) {
+    fail(400, 'Unexpected SSH parameters');
+  }
+  const action = operation === 'ssh' && c.req.method === 'POST' ? sshAction.parse(body) : undefined;
+  // Removing a stale mapping must still work after the project is archived or removed.
+  const target = action?.action === 'test' || action?.action === 'map' ? action.projectId : undefined;
+  if (target) active(services, target);
   const input = operation === 'bind' ? codeBind.parse(body)
     : operation === 'rebind' ? codeRebind.parse(body)
-    : operation === 'settings' && c.req.method === 'PATCH' ? codeSettingsUpdate.parse(body) : {};
-  const data = await post(services, pid, operation, JSON.stringify({ actorId, source: true, input }));
-  authorize();
+    : operation === 'settings' && c.req.method === 'PATCH' ? codeSettingsUpdate.parse(body) : action ?? {};
+  const data = await post(services, pid, operation, JSON.stringify({ actorId, source: true, input })).finally(authorize);
+  if (target) active(services, target);
+  if (operation === 'ssh') return c.json(publicSshResult(data, action));
   const result = (operation === 'settings' ? codeIndexSettings : codeBindingResult).safeParse(data);
   if (!result.success) fail(503, 'Invalid indexer response');
   return c.json(result.data);
@@ -158,6 +207,7 @@ export function registerCode(app: Hono<Env>, services: Services) {
   app.get(`${root}/binding`, c => manage(c, services, 'binding'));
   app.patch(`${root}/binding`, c => manage(c, services, 'rebind'));
   app.on(['GET', 'PATCH'], '/admin/code/settings', c => manage(c, services, 'settings'));
+  app.on(['GET', 'POST'], '/admin/code/ssh', c => manage(c, services, 'ssh'));
   for (const operation of ['status', 'links'] as const) {
     app.get(`${root}/${operation}`, async c => {
       const pid = id.parse(c.req.param('pid'));

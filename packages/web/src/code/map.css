@@ -168,6 +168,7 @@
   font:14px/1.8 var(--mono);margin:10px 0 0;padding:12px 14px;border:1px solid var(--map-hair);border-radius:8px;
   color:var(--accent);background:color-mix(in srgb,var(--rail) 58%,transparent);white-space:pre-wrap;
 }
+.map-source-actions {display:flex;align-items:center;flex-wrap:wrap;gap:10px;font-size:13px;position:sticky;top:0;background:var(--paper);}
 .map-counts {display:flex;flex-wrap:wrap;justify-content:space-around;gap:9px;text-align:center;}
 .map-counts dt {font:12px var(--font);color:var(--muted);}
 .map-counts dd {font-size:17px;}

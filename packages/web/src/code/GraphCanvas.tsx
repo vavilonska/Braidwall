@@ -67,7 +67,6 @@ export function GraphCanvas({ map, view, selected, activity, inspect, expand }: 
   const camera = useRef<Camera | null>(null);
   const marker = useId();
   const [size, resize] = useState({ width:0, height:0 });
-  const measured = useRef(false);
   const [hovered, highlight] = useState<string>();
   const relation = view === 'calls' || view === 'impact';
   const layout = useMemo(() => graphLayout(map, view, size.width, size.height), [map, view, size]);
@@ -75,18 +74,18 @@ export function GraphCanvas({ map, view, selected, activity, inspect, expand }: 
     const box = viewport.current!;
     const control = installCamera(box, stage.current!, readout.current!, live.current!, 'graph');
     camera.current = control;
-    const observer = new ResizeObserver(([{ contentRect }]) => {
-      if (contentRect.width && contentRect.height) resize({ width:contentRect.width, height:contentRect.height });
-    });
+    function measure() {
+      const { clientWidth:width, clientHeight:height } = box;
+      if (width && height) resize(old => old.width === width && old.height === height ? old : { width, height });
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(box);
     return () => { observer.disconnect(); control.dispose(); camera.current = null; };
   }, []);
   useLayoutEffect(() => {
-    // A keyboard jump can focus a card before the first ResizeObserver delivery.
-    // Recenter once at the measured size, then respect manual panning and zoom.
-    camera.current?.layout(!measured.current);
-    if (size.width) measured.current = true;
-  }, [layout, size.width]);
+    camera.current?.layout();
+  }, [layout]);
   return <div className="map-canvas">
     <div className="viewport map-viewport" role="region" tabIndex={0} ref={viewport}
       aria-label="代码图谱。方向键平移，加减键缩放，Home 适配，End 定位中心。Tab 选择，回车查看，Shift 加回车展开。">

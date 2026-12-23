@@ -1,11 +1,12 @@
 import { hash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { ExtractionResult, Language, Node } from '@google-cloud/spannercg/dist/types.js';
-import { detectLanguage, isGrammarLoaded, loadGrammarsForLanguages } from '@google-cloud/spannercg/dist/extraction/grammars.js';
+import { detectLanguage, getParser, isGrammarLoaded, loadGrammarsForLanguages } from '@google-cloud/spannercg/dist/extraction/grammars.js';
 import { extractFromSource, TreeSitterExtractor } from '@google-cloud/spannercg/dist/extraction/tree-sitter.js';
 import { extractImportMappings, extractReExports } from '@google-cloud/spannercg/dist/resolution/import-resolver.js';
+import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { IndexError, type Changes } from '../model.ts';
-import type { Catalog, Delta, Unit } from './catalog.ts';
+import type { Catalog, Delta, PythonTarget, Unit } from './catalog.ts';
 
 const extraExtensions: Record<string, Language> = {
   '.pyi': 'python', '.c++': 'cpp', '.h++': 'cpp', '.hh': 'cpp',
@@ -17,7 +18,7 @@ const custom: Partial<Record<Language, true>> = { ...components, cfml: true, cfs
 // web-tree-sitter shares a WASM runtime between repositories. The SDK loads
 // sequentially within a call; do so across concurrent calls as well.
 let loading = Promise.resolve();
-async function prepare(languages: Set<Language>) {
+export async function prepare(languages: Set<Language>) {
   if (!languages.size) return;
   if ([...languages].some(l => components[l])) {
     languages.add('typescript');
@@ -147,6 +148,142 @@ function bindLocal(file: Unit, result: ExtractionResult, assign: (node: Node) =>
   }
 }
 
+interface PythonScope {
+  owner: Node;
+  parent?: PythonScope;
+  end: number;
+  // A string is an annotated/constructed receiver type; null shadows outer names.
+  names: Map<string, PythonTarget | string | null>;
+}
+
+function pythonIdentifier(expr: SyntaxNode | null) {
+  let root = expr;
+  while (root?.type === 'attribute') root = root.childForFieldName('object');
+  if (expr && root?.type === 'identifier') return expr.text.replace(/\s+/g, '');
+}
+
+function pythonName(scope: PythonScope | undefined, name: string, typeOnly = false): PythonTarget | undefined {
+  const local = scope;
+  for (; scope; scope = scope.parent) {
+    // A method's bare identifiers do not close over the class namespace.
+    if (scope !== local && scope.owner.kind === 'class') continue;
+    // An unaliased `import pkg.mod` binds the whole prefix of pkg.mod.run.
+    for (let key = name; key; key = key.slice(0, Math.max(0, key.lastIndexOf('.')))) {
+      const binding = scope.names.get(key);
+      if (binding === undefined) continue;
+      if (binding === null) return;
+      const suffix = name.slice(key.length + 1).replaceAll('.', '::');
+      if (typeof binding === 'string' && (typeOnly || !suffix)) return;
+      const base = typeof binding === 'string' ? pythonName(scope, binding, true) : binding;
+      if (!base || !suffix) return base;
+      const member = base.member ? `${base.member}::${suffix}` : suffix;
+      return { ...base, member, method: typeof binding === 'string' || member.includes('::') };
+    }
+  }
+}
+
+// The SDK drops self/complex receivers, doesn't walk Python initializers for
+// calls and only captures self attributes as callbacks. Its tree is private
+// and released on extract. Recover these sites once per changed Python file,
+// reusing declaration ids and keeping syntactic calls for SCIP even if unbound.
+export function extractPython(file: Unit, text: string): void {
+  const tree = getParser('python')?.parse(text);
+  if (!tree) throw new IndexError(422, 'Code extraction failed');
+  try {
+    file.imports = [];
+    file.refs = file.refs.filter(r => r.referenceKind !== 'calls' && r.referenceKind !== 'function_ref' && r.referenceKind !== 'imports');
+    const declarations = new Map<string, Node>();
+    for (const n of file.nodes) declarations.set(`${n.startLine}:${n.startColumn}:${n.name}`, n);
+    const declaration = (node: SyntaxNode, name: string) =>
+      declarations.get(`${node.startPosition.row + 1}:${node.startPosition.column}:${name}`);
+    let scope: PythonScope = { owner: file.nodes[0], names: new Map(), end: text.length };
+    const sites: { scope: PythonScope; name: string; call: boolean; line: number; column: number }[] = [];
+    const bind = (name: string, target: PythonTarget | string | null) =>
+      scope.names.set(name, scope.names.has(name) ? null : target);
+    const capture = (expr: SyntaxNode | null, call = false) => {
+      while (expr?.type === 'parenthesized_expression') expr = expr.firstNamedChild;
+      if (expr?.type !== 'identifier' && expr?.type !== 'attribute') return;
+      const leaf = expr.childForFieldName('attribute') ?? expr;
+      const name = pythonIdentifier(expr);
+      const line = leaf.startPosition.row + 1, column = leaf.startPosition.column;
+      if (name) sites.push({ scope, name, call, line, column });
+      // A computed receiver is not a dotted name. Keep only the syntactic
+      // call token for SCIP, never the source of the whole expression.
+      else if (call) file.refs.push({ fromNodeId: scope.owner.id, referenceKind: 'calls', referenceName: leaf.text, line, column });
+    };
+    const nodes = tree.rootNode.descendantsOfType([
+      'function_definition', 'class_definition', 'lambda', 'import_statement', 'import_from_statement',
+      'assignment', 'for_statement', 'for_in_clause', 'as_pattern', 'named_expression',
+      'call', 'argument_list', 'pair', 'keyword_argument', 'list', 'tuple', 'set', 'return_statement',
+    ]);
+    for (const node of nodes) {
+      if (!node) continue;
+      while (scope.parent && node.startIndex >= scope.end) scope = scope.parent;
+      const kind = node.type;
+      if (kind === 'function_definition' || kind === 'class_definition' || kind === 'lambda') {
+        const name = node.childForFieldName('name')?.text;
+        const owner = name && declaration(node, name);
+        if (name && owner) bind(name, { member: owner.qualifiedName });
+        const parent = scope;
+        scope = { owner: owner || parent.owner, end: node.endIndex, parent, names: new Map() };
+        const params = node.childForFieldName('parameters');
+        for (const param of params?.namedChildren ?? []) {
+          if (!param) continue;
+          const id = param.type === 'identifier' ? param : param.childForFieldName('name') ?? param.firstNamedChild;
+          if (id?.type !== 'identifier') continue;
+          const self = owner && owner.kind === 'method' && !owner.isStatic && param.id === params?.firstNamedChild?.id &&
+            (id.text === 'self' || id.text === 'cls');
+          bind(id.text, self ? { member: parent.owner.qualifiedName, method: true } : param.childForFieldName('type')?.text ?? null);
+        }
+      } else if (kind === 'import_statement' || kind === 'import_from_statement') {
+        const from = node.childForFieldName('module_name')?.text;
+        const emit = (source: string, at: SyntaxNode, imported?: string) => {
+          const owner = declaration(node, source) ?? scope.owner;
+          file.refs.push({ fromNodeId: owner.id, referenceKind: 'imports', referenceName: imported ?? source,
+            line: at.startPosition.row + 1, column: at.startPosition.column, python: { source, imported, member: '' } });
+        };
+        if (from) emit(from, node);
+        for (const item of node.childrenForFieldName('name')) {
+          if (!item) continue;
+          const original = (item.childForFieldName('name') ?? item).text;
+          const localName = item.childForFieldName('alias')?.text ?? original;
+          const source = from ?? original;
+          const imported = from ? original : undefined;
+          bind(localName, { source, imported, member: '' });
+          file.imports.push({ source, localName, exportedName: imported ?? '*', isDefault: false, isNamespace: !from });
+          emit(source, item, imported);
+        }
+      } else if (kind === 'assignment') {
+        const left = node.childForFieldName('left');
+        const right = node.childForFieldName('right');
+        if (left?.type === 'identifier') {
+          const type = right?.type === 'call' ? pythonIdentifier(right.childForFieldName('function')) : node.childForFieldName('type')?.text;
+          bind(left.text, type ?? null);
+          const owner = declaration(node, left.text);
+          if (owner) scope = { owner, end: node.endIndex, parent: scope, names: new Map() };
+        }
+        capture(right);
+      } else if (kind === 'call') capture(node.childForFieldName('function'), true);
+      else if (kind === 'pair' || kind === 'keyword_argument') capture(node.childForFieldName('value'));
+      else if (kind === 'for_statement' || kind === 'for_in_clause' || kind === 'as_pattern' || kind === 'named_expression') {
+        const target = node.childForFieldName('left') ?? node.childForFieldName('alias') ?? node.childForFieldName('name');
+        if (target) bind(target.text, null);
+      } else {
+        for (const child of node.namedChildren) capture(child);
+      }
+    }
+    // Resolve after collecting declarations: a function can call a later def,
+    // and a parameter or local assignment can hide a module-level import.
+    for (const { scope, name, call, line, column } of sites) {
+      const python = pythonName(scope, name);
+      if (python || call) file.refs.push({ fromNodeId: scope.owner.id, referenceName: name,
+        referenceKind: call ? 'calls' : 'function_ref', line, column, python });
+    }
+  } finally {
+    tree.delete();
+  }
+}
+
 export async function extract(base: Catalog | undefined, changes: Changes) {
   const edits: Delta<Unit> = new Map();
   const texts = new Map<string, string>();
@@ -169,10 +306,14 @@ export async function extract(base: Catalog | undefined, changes: Changes) {
     const unit = edits.get(path)!;
     const result = parse(path, text, unit.language);
     parsed.set(path, result);
-    unit.imports = extractImportMappings(path, text, unit.language);
+    if (unit.language !== 'python') unit.imports = extractImportMappings(path, text, unit.language);
     unit.reexports = extractReExports(text, unit.language);
   }
   const assign = identify(base, parsed, edits);
-  for (const [path, result] of parsed) bindLocal(edits.get(path)!, result, assign);
+  for (const [path, result] of parsed) {
+    const file = edits.get(path)!;
+    bindLocal(file, result, assign);
+    if (file.language === 'python') extractPython(file, texts.get(path)!);
+  }
   return { edits, texts };
 }

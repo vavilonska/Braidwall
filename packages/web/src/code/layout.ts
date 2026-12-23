@@ -126,16 +126,23 @@ export function graphList(map: CodeMap, view: GraphView | 'symbols') {
 export function graphLayout(map: CodeMap, view: GraphView | 'symbols', width: number, height: number) {
   const { groups, loose, root, edges, outgoing } = layers(map, view);
 
-  const gap = Math.min(86, Math.max(48, Math.round(width * .097)));
-  const w = Math.min(214, Math.max(152, Math.floor((width - 60 - 2 * gap) / 3)));
-  const h = Math.min(82, Math.max(68, Math.round(height * .135)));
+  // A plain file/symbol grid needs neither edge gutters nor a heading track.
+  const grid = !groups.size;
+  const gap = grid ? 16 : Math.min(86, Math.max(48, Math.round(width * .097)));
+  const inset = grid ? 16 : 30;
+  const available = width - 2 * inset + gap;
+  const slots = grid ? Math.max(1, Math.min(4, loose.length, Math.floor(available / (152 + gap)))) : 3;
+  const w = Math.min(214, Math.max(152, Math.floor(available / slots) - gap));
   const levels = [...groups.keys()].sort((a, b) => a - b);
   const maxRows = Math.max(0, ...[...groups.values()].map(column => column.length));
-  const cols = Math.min(4, loose.length, Math.max(1, Math.floor((width - 60 + gap) / (w + gap))));
+  const cols = Math.min(4, loose.length, Math.max(1, Math.floor(available / (w + gap))));
   const rows = cols ? Math.ceil(loose.length / cols) : 0;
-  const stageWidth = Math.max(levels.length, cols) * (w + gap) - gap + 60;
+  const stageWidth = Math.max(levels.length, cols) * (w + gap) - gap + 2 * inset;
   const track = root ? 55 : 16;
-  const top = root ? 68 : 26;
+  const top = root ? 68 : grid ? 14 : 26;
+  const rowGap = grid ? 14 : 26;
+  const normalHeight = Math.min(82, Math.max(68, Math.round(height * .135)));
+  const h = grid && rows ? Math.min(normalHeight, Math.max(58, Math.floor((height - top - 6) / rows) - rowGap)) : normalHeight;
   const span = Math.max(maxRows * (h + 30), maxRows && Math.min(502, height - top - 12));
   const boxes = new Map<string, Box>();
   const headings: { x: number; text: string }[] = [];
@@ -149,12 +156,12 @@ export function graphLayout(map: CodeMap, view: GraphView | 'symbols', width: nu
     });
   }
   loose.forEach((node, i) => {
-    boxes.set(node.id, { node, x:left(i % cols, cols), y:top + span + Math.floor(i / cols) * (h + 26), width:w, height:h });
+    boxes.set(node.id, { node, x:left(i % cols, cols), y:top + span + Math.floor(i / cols) * (h + rowGap), width:w, height:h });
   });
   const paths = edges.map(edge => {
     const a = boxes.get(edge.source)!, b = boxes.get(edge.target)!;
     const paired = outgoing.get(edge.target)!.has(edge.source);
     return { edge, d:route(a, b, gap, paired, track + (a.x > b.x ? -5 : 0)) };
   });
-  return { boxes, headings, paths, cardWidth:w, width:stageWidth, height:top + span + rows * (h + 26) + 6 };
+  return { boxes, headings, paths, cardWidth:w, width:stageWidth, height:top + span + rows * (h + rowGap) + 6 };
 }

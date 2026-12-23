@@ -27,7 +27,7 @@ export function initializeCode(db: DatabaseSync, create: boolean) {
 export function codeActor(p: Principal): string {
   if (p.role === 'admin') return 'admin';
   if (p.role === 'actor' && p.actor?.origin === 'actor' && !p.actor.revoked) return p.actor.id;
-  fail(403, 'Code access denied');
+  fail(403, 'Code access requires an enrolled actor in the project scope or an administrator; viewer and Write Key identities cannot access code.');
 }
 
 export type LinkUpdate = { repositoryId: string; refs: CodeRef[] };

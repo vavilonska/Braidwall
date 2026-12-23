@@ -44,6 +44,8 @@ test('only credential-free HTTPS or pinned SSH URLs and literal branch names are
   const ssh = { remote: 'ssh://[::1]:2222/forge/team/project.git', branch, username: 'git',
     sshKeyFile: join(tmpdir(), 'key file'), knownHostsFile: join(tmpdir(), 'known hosts') };
   validateGitSource(ssh);
+  validateGitSource({ ...ssh, remote: 'ssh://git@forge:2222/team/project.git' });
+  validateGitSource({ ...ssh, remote: 'git@forge:team/project.git' });
   for (const remote of ['ext::helper command', 'file:///tmp/repo.git', '/some/path', 'git@example:repo',
     'http://127.0.0.1/repo', 'git://example/repo', 'https://user:pass@example/repo', 'https://@example/repo',
     'https://example/repo?token=abc', 'https://example/../repo', 'https://example/%2e%2e/repo',
@@ -54,7 +56,9 @@ test('only credential-free HTTPS or pinned SSH URLs and literal branch names are
     assert.throws(() => validateGitSource({ ...https, branch }), { status: 400 });
   }
   for (const source of [
-    { ...ssh, remote: 'ssh://git@example/repo' }, { ...ssh, remote: 'ssh://-oProxyCommand/repo' },
+    { ...ssh, remote: 'ssh://git:password@example/repo' }, { ...ssh, remote: 'ssh://-oProxyCommand/repo' },
+    { ...ssh, remote: 'git@forge:team/project.git', username: 'other' },
+    { ...ssh, remote: 'ssh://git@forge:2222/team/project.git', username: 'other' },
     { ...ssh, knownHostsFile: undefined }, { ...ssh, sshKeyFile: 'relative/key' },
     { ...ssh, sshKeyFile: ssh.sshKeyFile + '\nProxyCommand command' }, { ...ssh, username: '-F' },
     { ...ssh, tokenFile: ssh.sshKeyFile }, { ...https, username: 'reader' }, { ...https, tokenFile: ssh.sshKeyFile },

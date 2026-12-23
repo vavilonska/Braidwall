@@ -63,8 +63,7 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
   function latestView() {
     const fit = fitZoom();
     if (graph) {
-      // A multi-hop graph can be far larger than the viewport. Start at the
-      // queried symbol at reading size; leave the full extent to explicit Fit.
+      // Explicitly locating the centre trades the overview for reading size.
       const root = stage.querySelector<HTMLElement>('[data-map-root]');
       const z = Math.max(.85, fit);
       const dx = width - stageWidth * z, dy = height - stageHeight * z;
@@ -109,7 +108,7 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     if (width <= 20 || height <= 20 || !stageWidth || !stageHeight) return;
     laneWidth = headers[0]?.offsetWidth ?? 0;
     rulerHeight = ruler?.offsetHeight ?? 0;
-    paint(followLatest ? latestView() : bounded(view.x, view.y, view.z));
+    paint(followLatest ? (graph ? fitView() : latestView()) : bounded(view.x, view.y, view.z));
   }
 
   function stop() {
@@ -147,17 +146,20 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
     return Math.min(1, (width - 20) / stageWidth, (height - 12) / stageHeight);
   }
 
+  function fitView() {
+    const z = fitZoom();
+    return bounded((width - stageWidth * z) / 2, graph ? (height - stageHeight * z) / 2 : 0, z);
+  }
+
   function fit() {
     if (pointers.size) return;
-    followLatest = false;
-    const z = fitZoom();
-    move(bounded((width - stageWidth * z) / 2, graph ? (height - stageHeight * z) / 2 : 0, z),
-      360, graph ? '全览代码地图' : '全览所有路线');
+    followLatest = graph;
+    move(fitView(), 360, graph ? '全览代码地图' : '全览所有路线');
   }
 
   function latest() {
     if (pointers.size) return;
-    followLatest = true;
+    followLatest = !graph;
     move(latestView(), 330, graph ? '已定位图谱中心' : '已定位最新日期');
   }
 
@@ -317,9 +319,12 @@ export function installCamera(viewport: HTMLElement, stage: HTMLElement, readout
   viewport.addEventListener('focusin', event => {
     const el = event.target as HTMLElement;
     if (pointers.size || !el.matches('button:focus-visible')) return;
+    // A jump focuses a card as the graph loads. Its fitted overview already
+    // reveals every card; later keyboard navigation should respect manual zoom.
+    if (graph && followLatest) return;
     // overflow:clip prevents the browser scrolling the transformed stage behind
     // our back. Instead reveal a keyboard-focused card clear of both pinned axes.
-    const z = Math.min(Math.max(view.z, 0.85), (width - 20) / (laneWidth + el.offsetWidth), (height - 20) / (rulerHeight + el.offsetHeight));
+    const z = graph ? view.z : Math.min(Math.max(view.z, 0.85), (width - 20) / (laneWidth + el.offsetWidth), (height - 20) / (rulerHeight + el.offsetHeight));
     const left = el.offsetLeft * z;
     const top = (el.offsetTop + (graph ? 0 : (el.offsetParent as HTMLElement).offsetTop + rulerHeight)) * z;
     const x = Math.max(laneWidth * z + 8 - left, Math.min(view.x, width - 8 - left - el.offsetWidth * z));

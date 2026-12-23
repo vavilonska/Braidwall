@@ -9,8 +9,7 @@ const git = z.strictObject({
   remote: z.string().min(1), branch: z.string().min(1), sshKeyFile: file, knownHostsFile: file,
   username: z.string().min(1).optional(), tokenFile: file, caFile: file,
 });
-const credentials = git.pick({ username: true, tokenFile: true, caFile: true })
-  .extend({ projectId: id, remote: codeBind.shape.remote.unwrap() });
+const credentials = git.omit({ branch: true }).extend({ projectId: id, remote: codeBind.shape.remote.unwrap() });
 const webUrl = z.url().refine(value => {
   const url = new URL(value);
   return !url.username && !url.password && !url.search && !url.hash &&
@@ -30,7 +29,13 @@ const config = z.strictObject({
 export type RepositoryConfig = z.infer<typeof repo>;
 export type IndexerConfig = z.infer<typeof config>;
 
-/** Operator-controlled sources and optional, exact HTTPS credential mappings. */
+function resolveTransport(path: string, source: z.infer<typeof git> | z.infer<typeof credentials>) {
+  for (const key of ['sshKeyFile', 'knownHostsFile', 'tokenFile', 'caFile'] as const) {
+    if (source[key]) source[key] = resolve(dirname(path), source[key]);
+  }
+}
+
+/** Operator-controlled sources and optional per-project, exact-remote credential mappings. */
 export function loadConfig(path: string): IndexerConfig {
   const data = config.parse(JSON.parse(readFileSync(path, 'utf8')));
   const projects = new Set<string>();
@@ -38,8 +43,9 @@ export function loadConfig(path: string): IndexerConfig {
     if (projects.has(r.projectId)) throw new Error('Duplicate project binding');
     projects.add(r.projectId);
     if ((r.provider === 'local') === Boolean(r.git)) throw new Error('Invalid repository source');
-    if (r.provider === 'gitea' && (!r.webUrl || !/^[^/\s]+\/[^/\s]+$/.test(r.repository))) {
-      throw new Error('Gitea requires owner/repository and a web URL');
+    if (r.provider === 'gitea' && (!/^[^/\s]+\/[^/\s]+$/.test(r.repository) ||
+        (!r.webUrl && r.git!.remote.startsWith('https://')))) {
+      throw new Error('Gitea requires owner/repository and a web URL for HTTPS');
     }
     if (r.webhookSecretFile) {
       if (r.provider !== 'gitea') throw new Error('Only Gitea accepts push notifications');
@@ -47,9 +53,7 @@ export function loadConfig(path: string): IndexerConfig {
     }
     if (r.scipDirectory) r.scipDirectory = resolve(dirname(path), r.scipDirectory);
     if (r.git) {
-      for (const key of ['sshKeyFile', 'knownHostsFile', 'tokenFile', 'caFile'] as const) {
-        if (r.git[key]) r.git[key] = resolve(dirname(path), r.git[key]);
-      }
+      resolveTransport(path, r.git);
       validateGitSource(r.git);
     }
   }
@@ -58,9 +62,7 @@ export function loadConfig(path: string): IndexerConfig {
     const key = `${entry.projectId}\0${entry.remote}`;
     if (mappings.has(key)) throw new Error('Duplicate binding credentials');
     mappings.add(key);
-    for (const field of ['tokenFile', 'caFile'] as const) {
-      if (entry[field]) entry[field] = resolve(dirname(path), entry[field]);
-    }
+    resolveTransport(path, entry);
     validateGitSource({ ...entry, branch: 'main' });
   }
   return data;

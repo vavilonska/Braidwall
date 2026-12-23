@@ -4,7 +4,7 @@ import { duration, type Board, type Identity, type NowItem, type Project, type W
 import { AdminDrawer, type EditorTarget, type Manage } from './AdminDrawer.tsx';
 import type { Camera } from './canvas/camera.ts';
 import { ServerClock, useToday } from './clock.tsx';
-import { CodeMapView, type MapRoute } from './code/CodeMapView.tsx';
+import { CodeMapView, home as mapHome, type MapRoute } from './code/CodeMapView.tsx';
 import { LinkedCode, useCodeLinks } from './code/Links.tsx';
 import { FilterTools, Header, initialFilters, ViewSwitch, type Filters, type View } from './Header.tsx';
 import { useLiveBoard } from './live.ts';
@@ -84,6 +84,64 @@ function Empty({ board, manage, reset }: Pick<BoardProps, 'board' | 'manage'> & 
   </div>;
 }
 
+type Page = Exclude<View, 'map'> | MapRoute;
+
+function sameStop(from: Page, to: Page) {
+  // Switching between ordinary board views does not add history entries.
+  if (typeof from === 'string' || typeof to === 'string') return typeof from === typeof to;
+  if (from.view !== to.view || from.revision !== to.revision || (from.depth ?? 1) !== (to.depth ?? 1)) return false;
+  // A double click inspects a neighbour before expanding it. Keep one stop.
+  if (to.symbol && !to.inspected && from.inspected?.id === to.symbol) return true;
+  return from.directory === to.directory && from.file === to.file && from.symbol === to.symbol &&
+    (from.inspected?.id ?? from.symbol) === (to.inspected?.id ?? to.symbol);
+}
+
+function useMapRoute(view: View, chooseView: BoardProps['chooseView'], admin: boolean, setDetail: (value: null) => void) {
+  const [route, setRoute] = useState(mapHome);
+  if (view !== 'map' && route !== mapHome) setRoute(mapHome);
+  const page = view === 'map' ? route : view;
+  // Only an opaque cursor goes into browser history. Paths, symbols and pins
+  // live in this project board and disappear on project/session/binding changes.
+  const [trail] = useState(() => ({ id:'', index:0, pages:[page] }));
+  const navigate = useCallback((next: MapRoute, reset = false) => {
+    if (reset) {
+      trail.id = '';
+      trail.index = 0;
+      trail.pages = [next];
+    }
+    setRoute(next);
+  }, [trail]);
+  useLayoutEffect(() => {
+    const current = trail.pages[trail.index];
+    if (!admin || current === page) return;
+    if (sameStop(current, page)) {
+      trail.pages[trail.index] = page;
+      return;
+    }
+    if (!trail.id) {
+      trail.id = crypto.getRandomValues(new Uint32Array(2)).join('-');
+      history.replaceState({ ...history.state, bwMap:trail.id, bwStep:0 }, '');
+    }
+    trail.pages.length = ++trail.index;
+    trail.pages.push(page);
+    history.pushState({ ...history.state, bwMap:trail.id, bwStep:trail.index }, '');
+  }, [admin, page, trail]);
+  useEffect(() => {
+    if (!admin) return;
+    function restore({ state }: PopStateEvent) {
+      if (!trail.id || state?.bwMap !== trail.id) return;
+      trail.index = state.bwStep;
+      const target = trail.pages[trail.index];
+      setDetail(null);
+      setRoute(typeof target === 'string' ? mapHome : target);
+      chooseView(typeof target === 'string' ? target : 'map');
+    }
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, [admin, chooseView, setDetail, trail]);
+  return { route, navigate };
+}
+
 function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, filter, activeCount, manage }: BoardProps) {
   const today = useToday();
   const tv = view === 'tv', feed = view === 'feed', map = view === 'map' && !!manage;
@@ -98,8 +156,7 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
     }
   }, [tv]);
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [route, navigate] = useState<MapRoute>();
-  if (!map && route) navigate(undefined);
+  const { route, navigate } = useMapRoute(view, chooseView, !!manage, setDetail);
   const { nodes, lanes, runs } = useMemo(() => map ? { nodes: [], lanes: [], runs: [] }
     : filterBoard(board, filters, today), [map, board, filters, today]);
   const openNode = useCallback((node: WallNode) => setDetail({ nodeId: node.id }), []);

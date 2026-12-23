@@ -4,7 +4,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { CodeEdge, CodeSymbol, CodeVersion } from '@braidwall/shared';
 import { IndexError, type Changes, type GraphView } from './model.ts';
 import { catalog, layer, type Delta, type Unit } from './store/catalog.ts';
-import { extract } from './store/extract.ts';
+import { extract, extractPython, prepare } from './store/extract.ts';
 import { resolveGraph, type Snapshot } from './store/resolve.ts';
 import { compileEvidence, type Proof } from './store/scip.ts';
 
@@ -21,6 +21,7 @@ export class GraphStore {
   private head?: GraphView;
   private historical?: GraphView;
   private generation = 0;
+  private legacy = false;
 
   constructor(root: string) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -45,6 +46,9 @@ export class GraphStore {
       if (latest) {
         this.generation = Number(latest.seq);
         this.head = this.load(latest as unknown as Revision);
+        this.legacy = this.db.prepare('PRAGMA user_version').get()!.user_version === 0;
+      } else {
+        this.db.exec('PRAGMA user_version=1');
       }
     } catch (error) {
       this.db.close();
@@ -53,6 +57,43 @@ export class GraphStore {
   }
 
   current(): GraphView | undefined { return this.head; }
+
+  get needsUpgrade() { return this.legacy; }
+
+  // Older indexes cached Python references without receiver/import information.
+  // Repair each retained file interval once, even on an unchanged Git head or a
+  // local-only publication. Keep symbol identities, source and compiler proofs.
+  async upgrade() {
+    if (!this.legacy) return;
+    const rows = this.db.prepare(`SELECT rowid FROM files WHERE json_extract(analysis, '$.language')='python'`).all();
+    if (rows.length) await prepare(new Set(['python']));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const latest = this.db.prepare('SELECT * FROM revisions ORDER BY seq DESC LIMIT 1').get();
+      if (latest?.seq !== this.generation) throw new IndexError(409, 'Code index changed during upgrade');
+      let head = this.head;
+      if (rows.length) {
+        const read = this.db.prepare('SELECT analysis, body FROM files WHERE rowid=?');
+        const save = this.db.prepare('UPDATE files SET analysis=? WHERE rowid=?');
+        for (const { rowid } of rows) {
+          const row = read.get(rowid)!;
+          const unit: Unit = JSON.parse(String(row.analysis));
+          extractPython(unit, utf8.decode(row.body as Uint8Array));
+          save.run(JSON.stringify(unit), rowid);
+        }
+        // A paged map must not splice two editions of the same revision.
+        this.db.exec('UPDATE revisions SET indexedAt=indexedAt+1');
+        head = this.load({ ...latest, indexedAt: Number(latest.indexedAt) + 1 } as unknown as Revision);
+      }
+      this.db.exec('PRAGMA user_version=1; COMMIT');
+      this.head = head;
+      this.historical = undefined;
+      this.legacy = false;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
 
   versions(): CodeVersion[] {
     return this.db.prepare('SELECT revision, indexedAt FROM revisions ORDER BY seq DESC LIMIT 10').all()

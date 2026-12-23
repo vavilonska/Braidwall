@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { Hono } from 'hono';
 import type { CodeAnswer, CodeBindingResult, CodeIndexSettings, CodeStatus, SyncPlan, SyncResult } from '@braidwall/shared';
+import { BindingStore, describe } from '../src/bindings.ts';
 import { loadConfig } from '../src/config.ts';
 import { startIndexer } from './binding-client.ts';
 
@@ -42,7 +43,7 @@ test('managed local bindings survive restart without staged uploads; CAS replace
   assert.deepEqual(await site.post('binding'), { binding: null });
   for (const input of [
     { ...local, repository: '/home/operator/source' }, { ...local, path: 'repo' },
-    { provider: 'git', remote: 'ssh://forge/org/project' },
+    { provider: 'git', remote: 'ssh://git@forge/org/project', sshKeyFile: 'key' },
     { provider: 'git', remote: 'https://me:password@github.com/team/repo' },
     { provider: 'git', remote: 'https://github.com/team/project', tokenFile: 'token' },
     { provider: 'git', remote: 'https://github.com/team/project', branch: '../private' },
@@ -50,6 +51,7 @@ test('managed local bindings survive restart without staged uploads; CAS replace
   for (const host of ['github.com.evil.test', 'github.com:8443', '127.0.0.1']) {
     await site.post('bind', { provider: 'git', remote: `https://${host}/org/project` }, { expected: 422 });
   }
+  await site.post('bind', { provider: 'git', remote: 'ssh://forge/org/project' }, { expected: 422 });
   const [created, replay] = await Promise.all([
     site.post<CodeBindingResult>('bind', local), site.post('bind', { ...local, repository: 'local' }),
   ]);
@@ -140,4 +142,69 @@ test('operator sources are read-only; explicit takeovers and tombstones respect 
   writeFileSync(file, original);
   site = startIndexer(loadConfig(file), root);
   assert.deepEqual(await site.post('binding'), initial);
+});
+
+test('SSH binding requires a separate approved origin and the exact project and repository, even after restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'bw-ssh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'repositories.json');
+  const root = join(dir, 'index');
+  const remote = 'ssh://git@forge.example:2222/group/team/notes.git';
+  const scp = 'git@forge.example:team/notes.git';
+  const mapping = { projectId: 'demo', remote, sshKeyFile: 'notes.key', knownHostsFile: 'known_hosts' };
+  for (const invalid of [{ knownHostsFile: undefined }, { sshKeyFile: undefined }, { tokenFile: 'token' },
+    { caFile: 'cert' }, { username: 'another' }, { remote: 'https://forge.example/team/notes.git' }]) {
+    writeFileSync(file, JSON.stringify({ repositories: [], bindingCredentials: [{ ...mapping, ...invalid }] }));
+    assert.throws(() => loadConfig(file));
+  }
+  const { projectId, ...transport } = mapping;
+  writeFileSync(file, JSON.stringify({
+    repositories: [{ projectId: 'static', repositoryId: 'notes', provider: 'gitea', repository: 'team/notes',
+      git: { ...transport, branch: 'main' } }],
+    bindingCredentials: [mapping, { ...mapping, remote: scp }],
+  }));
+  const loaded = loadConfig(file);
+  assert.equal(loaded.repositories[0].git?.sshKeyFile, join(dir, 'notes.key'));
+  const store = new BindingStore(root, loaded);
+  const input = { provider: 'gitea', remote, branch: 'release/next' } as const;
+  let repositoryId: string;
+  try {
+    const settings = { pollSeconds: 300, workspaceTtlSeconds: 600 };
+    const approve = (gitOrigins: string[]) => store.update({ ...settings, expectedVersion: store.settings.version, gitOrigins }, []);
+    approve(['https://forge.example:2222', 'ssh://forge.example:2223']);
+    assert.throws(() => store.prepare(projectId, input), { status: 422 });
+    approve(['ssh://forge.example:2222']);
+    assert.throws(() => store.prepare('another', input), { status: 422 });
+    assert.throws(() => store.prepare(projectId, { ...input, remote: remote.replace('notes', 'other') }), { status: 422 });
+    assert.throws(() => store.prepare(projectId, { ...input, remote: scp }), { status: 422 });
+    approve(['ssh://forge.example:2222', 'ssh://forge.example:22']);
+    const relative = store.prepare(projectId, { provider: 'git', remote: scp });
+    assert.equal(relative.config.git?.remote, scp);
+    assert.equal(relative.config.repository, 'team/notes');
+    const binding = store.prepare(projectId, input);
+    repositoryId = binding.config.repositoryId;
+    assert.equal(binding.config.git?.knownHostsFile, join(dir, 'known_hosts'));
+    assert.equal(binding.config.git?.sshKeyFile, join(dir, 'notes.key'));
+    assert.equal(binding.config.webUrl, undefined);
+    assert.deepEqual(describe(binding).binding, { ...input, repositoryId, repository: 'team/notes', managed: true });
+    assert.throws(() => store.update({ ...settings, expectedVersion: store.settings.version,
+      gitOrigins: ['ssh://forge.example'] }, [binding]), { status: 409 });
+    store.save(projectId, binding);
+  } finally { store.close(); }
+  const stored = readFileSync(join(root, 'bindings.sqlite'));
+  for (const privateValue of ['notes.key', 'known_hosts', 'sshKeyFile', 'knownHostsFile']) assert.ok(!stored.includes(privateValue));
+  // Losing the mapping must not fall back to ambient keys, accept local base
+  // uploads or leave the administrator unable to repair the binding.
+  const site = startIndexer(config, root);
+  try {
+    await site.whenIdle();
+    const status = await site.post<CodeStatus>('status');
+    assert.equal(status.repositoryId, repositoryId);
+    assert.equal(status.state, 'error');
+    assert.equal(status.branch, input.branch);
+    await site.post('sync', { action: 'plan', repositoryId, files: [] }, { repositoryId, expected: 403 });
+    await site.post('rebind', { expectedRepositoryId: repositoryId, binding: null });
+    await site.post('bind', input, { expected: 422 });
+    assert.deepEqual(await site.post('binding'), { binding: null });
+  } finally { await site.close(); }
 });

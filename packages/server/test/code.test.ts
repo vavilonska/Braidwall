@@ -120,7 +120,9 @@ test('no implicit endpoint or credentials, no public HTTP or credential-bearing 
   t.after(f.close);
   const headers = await f.login();
   const { id } = await json<Project>(f.request('/projects', { headers, body: { slug: 'bare', name: 'Bare' } }));
-  await denied(f.request(`/projects/${id}/code/status`, { headers }), 404);
+  const disabled = await f.request(`/projects/${id}/code/status`, { headers });
+  assert.equal(disabled.status, 404);
+  assert.equal((await disabled.json() as { reason: string }).reason, 'indexer_disabled');
   await denied(f.request(`/projects/${id}/now/start`, { headers, body: { slug: 'x', title: 'X', codeRefs: [first] } }), 404);
   const board = boardSchema.parse(await json(f.request(`/projects/${id}/board`)));
   assert.deepEqual(board.now, []);
@@ -183,6 +185,9 @@ test('map, explicit source excerpts and sync share the enrolled project identity
   const run = (input: object) => json<{ text: string }>(write(code + '/explore', input, actor));
   assert.equal((await run(explore)).text, 'result');
   assert.equal((await run({ ...explore, source: true })).text, 'body');
+  assert.equal((await run({ ...explore, source: true, sourceLines: 40 })).text, 'body');
+  assert.equal((await run({ ...explore, sourceLines: 40 })).text, 'result');
+  for (const sourceLines of [0, 41, 2.5]) await denied(write(code + '/explore', { ...explore, source: true, sourceLines }, actor), 400);
   const sync = (input: object) => write(code + '/sync', input, actor);
   await denied(sync({ action: 'plan', repositoryId: 'old', files: [] }), 409);
   await denied(sync({ action: 'plan', repositoryId: 'repo-a', files: [{ path: 'dist/vendor.ts', hash: revision }] }), 400);

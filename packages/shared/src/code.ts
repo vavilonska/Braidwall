@@ -24,6 +24,17 @@ export function canBindCode(identity: Identity): boolean {
     && !identity.actor.revoked && identity.allProjects === true && identity.canCreateProjects === true);
 }
 
+export function bindingDenied(identity: Identity) {
+  if (identity.role !== 'actor' || identity.actor?.origin !== 'actor' || identity.actor.revoked) {
+    return 'Code binding requires an enrolled actor with allProjects and canCreateProjects, or an administrator.';
+  }
+  const missing = (['allProjects', 'canCreateProjects'] as const).filter(flag => !identity[flag]);
+  return `Code binding requires the missing grant${missing.length > 1 ? 's' : ''}: ${missing.join(' and ')}.`;
+}
+
+// Only these machine-readable reasons can be translated across the indexer boundary.
+export type IndexReason = 'repository_unbound' | 'git_origin_denied' | 'ssh_host_untrusted' | 'ssh_mapping_missing';
+
 export function isGitBranch(branch: string): boolean {
   return !!branch && branch !== '@' && branch !== 'HEAD' && !branch.startsWith('-') && !branch.endsWith('.')
     && !/[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{/.test(branch)
@@ -32,11 +43,30 @@ export function isGitBranch(branch: string): boolean {
 
 const credential = /bw_(?:act|join|key|tv|poll|claim)_|(?:gh[pousr]_|github_pat_|glpat-)[a-z0-9_-]{12,}/i;
 const provider = z.enum(['local', 'git', 'gitea']);
-const gitOrigin = z.string().max(260).regex(/^https:\/\/[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[1-9]\d{0,4})?$/)
-  .refine(value => URL.parse(value)?.origin === value);
-const remote = z.string().trim().max(512)
-  .regex(/^https:\/\/[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[1-9]\d{0,4})?\/(?:[\p{L}\p{M}\p{N}._-]+\/)+[\p{L}\p{M}\p{N}._-]+$/u)
-  .refine(value => URL.canParse(value) && !credential.test(value) && !value.split('/').some(part => part === '.' || part === '..'));
+// Parse the original Git spelling before URL normalization can hide escapes,
+// dot segments or userinfo. SCP paths are relative: never rewrite them for Git.
+const gitAddress = /^(https:\/\/|ssh:\/\/(?:git@)?)(\[[\da-fA-F:.]+\]|[a-zA-Z0-9][a-zA-Z0-9._-]*)(:[1-9]\d{0,4})?\/([\p{L}\p{M}\p{N}._/-]+?)\/?$/u;
+export function parseGitRemote(remote: string) {
+  const scp = remote.startsWith('git@');
+  const address = scp ? remote.replace(/^git@(\[[\da-fA-F:.]+\]|[\w.-]+):/, 'ssh://git@$1/') : remote;
+  const match = gitAddress.exec(address);
+  if (!match || !URL.canParse(address)) return;
+  const [, prefix, host, port = '', path] = match;
+  if ((scp && path.startsWith('-')) || path.split('/').some(p => !p || p === '.' || p === '..')) return;
+  const ssh = prefix !== 'https://';
+  const origin = ssh ? `ssh://${host.toLowerCase()}${port === ':22' ? '' : port}` : `https://${host}${port}`;
+  return { ssh, origin, path, gitUser: prefix.endsWith('git@') };
+}
+
+const gitOrigin = z.string().max(260)
+  .regex(/^(?:https:\/\/[a-z0-9][a-z0-9.-]*|ssh:\/\/(?:[a-z0-9][a-z0-9.-]*|\[[\da-f:.]+\]))(?::[1-9]\d{0,4})?$/)
+  .refine(value => value.startsWith('ssh://') ? URL.canParse(value) : URL.parse(value)?.origin === value)
+  .overwrite(value => value.startsWith('ssh://') ? value.replace(/:22$/, '') : value);
+const remote = z.string().trim().max(512).refine(value => {
+  const parsed = parseGitRemote(value);
+  return !!parsed && !value.endsWith('/') && parsed.path.includes('/') && !credential.test(value)
+    && (parsed.ssh || /^https:\/\/[a-zA-Z0-9][a-zA-Z0-9.-]*(?::\d+)?\//.test(value));
+}).describe('HTTPS URL, ssh://git@host[:port]/owner/repo.git or git@host:owner/repo.git; no secrets.');
 const branch = z.string().min(1).max(255).refine(value => isGitBranch(value) && !credential.test(value));
 const repository = z.string().trim().min(1).max(180);
 
@@ -75,6 +105,7 @@ export const codeScope = z.strictObject({ revision: revisionId.optional(), works
 export const codeExplore = codeScope.extend({
   query: z.string().trim().min(1).max(1024), mode: z.enum(codeModes).optional(),
   budget: z.int().min(128).max(8192).optional(), source: z.boolean().optional(),
+  sourceLines: z.int().min(1).max(40).optional().describe('With source:true, show up to this many lines per definition (default 3).'),
   symbol: symbolId.optional(), depth: z.int().min(1).max(4).optional(),
   fallbackFor: z.string().regex(/^[a-zA-Z0-9_-]{16}$/).optional(),
 });

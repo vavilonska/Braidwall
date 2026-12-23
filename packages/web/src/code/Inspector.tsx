@@ -35,24 +35,40 @@ function SourceExcerpt({ projectId, repositoryId, revision, node }: {
   projectId: string; repositoryId: string; revision: string; node: CodeSymbol;
 }) {
   const [open, setOpen] = useState(false);
-  const [answer, setAnswer] = useState<string>();
+  const [expanded, setExpanded] = useState(false);
+  const [preview, setPreview] = useState<string>();
+  const [context, setContext] = useState<string>();
+  const answer = expanded ? context : preview;
   const [error, setError] = useState<number>();
   useEffect(() => {
     if (!open || answer !== undefined) return;
     const controller = new AbortController();
     const path = `/projects/${projectId}/code/explore?repositoryId=${encodeURIComponent(repositoryId)}`;
     readAdmin<CodeAnswer>(path, controller.signal, {
-      query: node.path, symbol: node.id, revision, source: true, mode: 'quick', budget: 2048,
+      query: node.path, symbol: node.id, revision, source: true, mode: 'quick', budget: 8192,
+      sourceLines: expanded ? 40 : 3,
     }).then(result => {
-      if (!controller.signal.aborted) setAnswer(result.text);
+      if (controller.signal.aborted) return;
+      if (result.revision !== revision) setError(409);
+      else if (result.outcome === 'miss') setError(404);
+      else if (expanded) setContext(result.text);
+      else setPreview(result.text);
     }, reason => {
       if (!controller.signal.aborted) setError(reason instanceof ApiError ? reason.status : 0);
     });
     return () => controller.abort();
-  }, [open, answer, projectId, repositoryId, revision, node.id, node.path]);
+  }, [open, expanded, answer, projectId, repositoryId, revision, node.id, node.path]);
   return <>
-    <button type="button" className="subtle" onClick={() => { setError(undefined); setOpen(true); }}>查看源码片段</button>
+    <button type="button" className="subtle" onClick={() => {
+      setError(undefined); setExpanded(false); setOpen(true);
+    }}>查看源码片段</button>
     {open && <Modal title="源码片段" onClose={() => setOpen(false)}>
+      {(node.kind === 'file' || node.end >= node.line + 3) && <div className="map-source-actions">
+        <button type="button" className="subtle" aria-expanded={expanded} onClick={() => {
+          setError(undefined); setExpanded(!expanded);
+        }}>{expanded ? '收起定义上下文' : '展开定义上下文'}</button>
+        {expanded && node.end >= node.line + 40 && <span className="muted">仅显示定义前 40 行</span>}
+      </div>}
       {error !== undefined ? <p role="alert">{failureText(error)}</p>
         : answer === undefined ? <p role="status">正在读取…</p> : <pre>{answer}</pre>}
     </Modal>}
@@ -74,8 +90,8 @@ export function Inspector({ board, status, revision, indexedAt, map, node, scope
         <code>{node.path}:{node.line}</code>
         {node.signature && <pre>{node.signature}</pre>}
         {node.doc && <p>{node.doc}</p>}
-        <SourceExcerpt key={`${status.repositoryId}/${revision}/${node.id}`} projectId={board.project.id}
-          repositoryId={status.repositoryId} revision={revision} node={node}/>
+        {status.permissions.includes('code.source') && <SourceExcerpt key={`${status.repositoryId}/${revision}/${indexedAt}/${node.id}`}
+          projectId={board.project.id} repositoryId={status.repositoryId} revision={revision} node={node}/>}
         {node.evidence === 'name' && <p className="muted">仅按名称匹配，请在源码中核对。</p>}
         {map && node.id !== map.root && <button type="button" className="subtle" onClick={() => expand(node)}>
           以此符号展开<ChevronRight size={14} aria-hidden/></button>}

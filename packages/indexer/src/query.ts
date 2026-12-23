@@ -138,26 +138,30 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
   if (!roots.length) {
     coverage = '未命中，请提供符号名或仓库相对路径';
     outcome = 'miss';
+  } else if (plan.chain && plan.ambiguous) {
+    coverage = '端点缺失或同名，请按 symbol 或路径消歧';
+    outcome = 'miss';
   } else if (plan.expand) {
     const relation = traversal.relation === 'calls' ? '调用' : traversal.relation === 'imports' ? '导入' : '引用';
-    const direction = { incoming: '上游', outgoing: '下游', both: '上下游' }[traversal.direction];
     if (plan.chain) {
-      coverage = `最短${relation}链（每段 ≤${traversal.depth} 跳）`;
-      if (plan.ambiguous || plan.endpoints < 2) {
-        coverage += '：端点缺失或同名，请按 symbol 或路径消歧';
-        outcome = 'miss';
-      } else {
-        for (let i = 1; i < plan.endpoints; i++) {
-          const path = shortest(graph, roots[i - 1], roots[i], traversal);
-          if (path) edges.push(...path);
-          else {
-            coverage += `：#${i} 与 #${i + 1} 未找到链路`;
-            outcome = 'miss';
-            break;
-          }
+      let issue = '';
+      for (let i = 1; i < plan.endpoints; i++) {
+        const path = shortest(graph, roots[i - 1], roots[i], traversal);
+        if (path) edges.push(...path);
+        else {
+          issue = `：#${i} 与 #${i + 1} 未找到链路`;
+          outcome = 'miss';
+          break;
         }
       }
+      const candidate = edges.some(edge => edge.evidence === 'name');
+      coverage = `${candidate ? '候选' : '最短'}${relation}链（每段 ≤${traversal.depth} 跳）${issue}`;
+      if (candidate && outcome === 'hit') {
+        outcome = 'unconfirmed';
+        coverage += '；含仅按名称推断的关系，未确认，请用本地 LSP 核对。';
+      }
     } else {
+      const direction = { incoming: '上游', outgoing: '下游', both: '上下游' }[traversal.direction];
       coverage = `${plan.impact ? '逆向影响' : direction + relation} ≤${traversal.depth} 跳`;
       const page = neighborhood(graph, roots, traversal, 0, 24);
       edges = page.edges;
@@ -178,6 +182,6 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
   } else if (outcome === 'miss') {
     coverage += '；请用本地 LSP 或只查相关文件行段。';
   } else if (plan.ambiguous) coverage += '；候选结果，请按 symbol 缩小范围。';
-  if (edges.some(edge => edge.evidence === 'name')) coverage += '；name 仅按名称推断。';
+  if (!plan.chain && edges.some(edge => edge.evidence === 'name')) coverage += '；name 仅按名称推断。';
   return answer(graph, input, allowSource, { mode, roots, coverage, edges, outcome, truncated });
 }

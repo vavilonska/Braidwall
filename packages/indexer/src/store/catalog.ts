@@ -2,6 +2,15 @@ import type { CodeEdge, CodeSymbol } from '@braidwall/shared';
 import type { Language, Node, UnresolvedReference } from '@google-cloud/spannercg/dist/types.js';
 import type { ImportMapping, ReExport } from '@google-cloud/spannercg/dist/resolution/types.js';
 
+// A lexically bound Python name. `from . import util as u; u.run` retains
+// source ".", imported "util", member "run", not just the alias or leaf.
+export interface PythonTarget {
+  source?: string;
+  imported?: string;
+  member: string;
+  method?: boolean;
+}
+
 // The only persisted graph data is the per-file extraction, including unresolved
 // sites. Resolution is derived: an unchanged caller may acquire or lose targets.
 export interface Unit {
@@ -9,7 +18,7 @@ export interface Unit {
   language: Language;
   nodes: Node[];
   local: CodeEdge[];
-  refs: UnresolvedReference[];
+  refs: (UnresolvedReference & { python?: PythonTarget })[];
   imports: ImportMapping[];
   reexports: ReExport[];
 }

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
@@ -29,7 +30,7 @@ export function createApp(config: Config, withSeed = false) {
   });
   app.onError((e, c) => {
     if (e instanceof RequestError) {
-      return c.json({ error: e.message, conflicts: e.conflicts }, e.status as 400);
+      return c.json({ error: e.message, conflicts: e.conflicts, reason: e.reason }, e.status as 400);
     }
     if (e instanceof z.ZodError) {
       const first = e.issues[0];
@@ -50,6 +51,12 @@ export function createApp(config: Config, withSeed = false) {
   });
 
   const api = new Hono<Env>();
+  const manifest = 'packages/server/dist/agent-kit/SHA256SUMS';
+  const kit = existsSync(manifest) && /^([a-f0-9]{64})  braidwall\.mjs$/m.exec(readFileSync(manifest, 'utf8'))?.[1];
+  if (kit) api.use('/whoami', async (c, next) => {
+    c.header('X-Braidwall-Agent-Kit', kit);
+    await next();
+  });
   registerMachineRequests(api, services, jsonBody);
   registerCodeIngress(api, services);
   api.use('*', async (c, next) => {

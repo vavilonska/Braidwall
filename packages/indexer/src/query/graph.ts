@@ -44,7 +44,9 @@ interface Hop {
   parent?: Hop;
 }
 
-function* directed(graph: GraphView, roots: CodeSymbol[], options: Traversal, side: 'incoming' | 'outgoing') {
+interface PathFilter { skippedNames: boolean }
+
+function* directed(graph: GraphView, roots: CodeSymbol[], options: Traversal, side: 'incoming' | 'outgoing', filter?: PathFilter) {
   const index = adjacency(graph)[side];
   const seen = new Set(roots.map(node => node.id));
   const queue = roots.map<Hop>(node => ({ node, depth: 0 }));
@@ -56,6 +58,10 @@ function* directed(graph: GraphView, roots: CodeSymbol[], options: Traversal, si
       if (options.precise && edge.evidence !== 'scip') continue;
       if (options.relation === 'calls' && edge.kind !== 'calls' && edge.kind !== 'instantiates') continue;
       if (options.relation === 'imports' && edge.kind !== 'imports' && edge.kind !== 'exports') continue;
+      if (filter && edge.evidence === 'name') {
+        filter.skippedNames = true;
+        continue;
+      }
       const id = side === 'incoming' ? edge.source : edge.target;
       const node = graph.nodes.get(id);
       if (!node) continue;
@@ -71,12 +77,12 @@ function* directed(graph: GraphView, roots: CodeSymbol[], options: Traversal, si
 
 // Keep separate frontiers: a caller's other callees are not upstream of the root.
 // Interleave both directions at each level so a hub can't crowd out the other side.
-function* walk(graph: GraphView, roots: CodeSymbol[], options: Traversal) {
+function* walk(graph: GraphView, roots: CodeSymbol[], options: Traversal, filter?: PathFilter) {
   if (options.direction !== 'both') {
-    yield* directed(graph, roots, options, options.direction);
+    yield* directed(graph, roots, options, options.direction, filter);
     return;
   }
-  const up = directed(graph, roots, options, 'incoming'), down = directed(graph, roots, options, 'outgoing');
+  const up = directed(graph, roots, options, 'incoming', filter), down = directed(graph, roots, options, 'outgoing', filter);
   let a = up.next(), b = down.next();
   while (!a.done || !b.done) {
     if (!a.done && (b.done || a.value.depth <= b.value.depth)) {
@@ -130,10 +136,17 @@ export function neighborhood(graph: GraphView, roots: CodeSymbol[], options: Tra
 }
 
 export function shortest(graph: GraphView, start: CodeSymbol, end: CodeSymbol, options: Traversal): CodeEdge[] | undefined {
-  for (const hop of walk(graph, [start], options)) {
-    if (hop.node.id !== end.id) continue;
-    const path = [hop.edge];
-    for (let previous = hop.parent; previous.edge; previous = previous.parent!) path.push(previous.edge);
-    return hop.edge.target === end.id ? path.reverse() : path;
+  const roots = [start];
+  function route(filter?: PathFilter) {
+    for (const hop of walk(graph, roots, options, filter)) {
+      if (hop.node.id !== end.id) continue;
+      const path = [hop.edge];
+      for (let previous = hop.parent; previous.edge; previous = previous.parent!) path.push(previous.edge);
+      return hop.edge.target === end.id ? path.reverse() : path;
+    }
   }
+  // Filter before enqueueing: a speculative shortcut must not mark an
+  // intermediate node visited before a longer, supported route reaches it.
+  const filter = { skippedNames: false };
+  return route(filter) ?? (filter.skippedNames ? route() : undefined);
 }

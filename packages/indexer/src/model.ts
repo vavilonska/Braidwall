@@ -1,4 +1,4 @@
-import type { CodeEdge, CodeSymbol, CodeVersion } from '@braidwall/shared';
+import type { CodeEdge, CodeSymbol, CodeVersion, IndexReason } from '@braidwall/shared';
 
 export type Changes = ReadonlyMap<string, string | null>;
 
@@ -24,8 +24,10 @@ export interface GitSource {
 
 export class IndexError extends Error {
   readonly status: 400 | 403 | 404 | 409 | 413 | 422 | 503;
-  constructor(status: IndexError['status'], message: string) {
+  readonly reason?: IndexReason;
+  constructor(status: IndexError['status'], message: string, reason?: IndexReason) {
     super(message);
     this.status = status;
+    this.reason = reason;
   }
 }

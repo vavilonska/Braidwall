@@ -362,7 +362,12 @@ test('v1 credentials follow live grants, independent creation rights and tighten
     assert.ok(tools.every(tool => /^(whoami|board|code_explore|code_status|code_bind|lane_.+|node_.+|now_.+)$/.test(tool)));
     const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: args });
     const own = await call('whoami');
-    assert.deepEqual(JSON.parse(own.content[0].text), { role: 'actor', actor, projectId: unlimited.id });
+    const identity = JSON.parse(own.content[0].text);
+    assert.deepEqual(identity.actor, actor);
+    assert.equal(identity.role, 'actor');
+    assert.equal(identity.projectId, unlimited.id);
+    assert.equal(identity.allProjects, true);
+    assert.equal(identity.canCreateProjects, true);
     assert.equal(JSON.parse((await call('board')).content[0].text).project.id, unlimited.id);
     const fields = { slug: 'via-mcp', name: 'MCP', idempotencyKey: randomUUID() };
     for (const override of [{ projectId: initial.id }, { serverUrl: f.origin }, { profile: 'dynamic' }, { token: 'forged' }]) {

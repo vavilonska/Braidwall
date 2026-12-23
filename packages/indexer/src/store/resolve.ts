@@ -4,7 +4,7 @@ import type { Node } from '@google-cloud/spannercg/dist/types.js';
 import type { ImportMapping, ResolutionContext, UnresolvedRef } from '@google-cloud/spannercg/dist/resolution/types.js';
 import { resolveImportPath, resolveJvmImport, resolveViaImport } from '@google-cloud/spannercg/dist/resolution/import-resolver.js';
 import { matchFunctionRef, matchMethodCall, sameLanguageFamily } from '@google-cloud/spannercg/dist/resolution/name-matcher.js';
-import { layer, type Catalog, type Delta, type Unit } from './catalog.ts';
+import { layer, type Catalog, type Delta, type PythonTarget, type Unit } from './catalog.ts';
 
 interface Links {
   edges: CodeEdge[];
@@ -92,7 +92,7 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
   for (const mapping of file.imports) {
     const { target, source } = module(mapping.source);
     imports.push(source === mapping.source ? mapping : { ...mapping, source });
-    if (target && !modules.has(mapping.source)) {
+    if (target && file.language !== 'python' && !modules.has(mapping.source)) {
       add({ source: file.nodes[0].id, target: graph.units.get(target)!.nodes[0].id, kind: 'imports', evidence: 'name' });
     }
   }
@@ -103,6 +103,35 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
       isDefault: exp.originalName === 'default', isNamespace: false, source });
   }
   const bindings = new Map(imports.map(imp => [imp.localName, imp]));
+
+  function pythonTarget({ source, imported, member, method }: PythonTarget) {
+    let target = source ? module(source).target : path;
+    // The module lookup already records positive and negative path reads.
+    // Never use an unrelated file's sole matching leaf as receiver evidence.
+    function declared(qualified: string) {
+      if (!target) return;
+      if (!qualified) return read(target)?.nodes[0];
+      const leaf = qualified.slice(qualified.lastIndexOf(':') + 1);
+      let found: Node | undefined;
+      for (const n of graph.byName.get(leaf) ?? []) {
+        if (n.filePath !== target || n.qualifiedName !== qualified || n.kind === 'import' || n.kind === 'file') continue;
+        if (found) return null;
+        found = n;
+      }
+      return found;
+    }
+    if (source && imported) {
+      const symbol = declared(imported);
+      if (symbol !== undefined) {
+        if (!member) return symbol;
+        return symbol?.kind === 'class' ? declared(`${imported}::${member}`) : undefined;
+      }
+      // `from . import sub as s` names a submodule by its original name.
+      target = module(source + (source.endsWith('.') ? '' : '.') + imported).target;
+    }
+    const hit = declared(member);
+    return method && hit?.kind !== 'method' ? undefined : hit;
+  }
 
   function lookup(ref: UnresolvedRef): Node | undefined {
     const name = ref.referenceName;
@@ -129,6 +158,7 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
       const hit = matchFunctionRef(ref, context);
       return hit ? graph.byId.get(hit.targetNodeId) : undefined;
     }
+    if (file.language === 'python' && name.includes('.')) return undefined;
     if (name.includes('.') || name.includes('::')) {
       const hit = matchMethodCall(ref, context);
       if (hit) return graph.byId.get(hit.targetNodeId);
@@ -144,6 +174,22 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
   }
 
   for (const site of file.refs) {
+    if (file.language === 'python' && (site.referenceKind === 'calls' || site.referenceKind === 'function_ref' ||
+        site.referenceKind === 'imports')) {
+      const target = site.python && pythonTarget(site.python);
+      if (!target) continue;
+      let source = site.fromNodeId;
+      if (site.referenceKind === 'imports') {
+        if (graph.byId.get(source)?.kind === 'import') {
+          if (target.kind === 'file') add({ source, target: target.id, kind: 'imports', line: site.line, evidence: 'ast' });
+          source = file.nodes[0].id;
+        }
+      } else if (target.kind !== 'function' && target.kind !== 'method' && target.kind !== 'class') continue;
+      const kind = site.referenceKind === 'function_ref' ? 'references'
+        : site.referenceKind === 'calls' && target.kind === 'class' ? 'instantiates' : site.referenceKind;
+      add({ source, target: target.id, kind, line: site.line, evidence: 'ast' });
+      continue;
+    }
     const ref: UnresolvedRef = { ...site, filePath: path, language: file.language };
     if (site.referenceKind === 'imports' && (site.referenceName.startsWith('.') || modules.has(site.referenceName))) {
       const { target } = module(site.referenceName);

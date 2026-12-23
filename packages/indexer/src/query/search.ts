@@ -3,37 +3,56 @@ import type { GraphView } from '../model.ts';
 import type { Traversal } from './graph.ts';
 
 const maxRoots = 8;
-const filler = new Set(('a an and are at between by can class code definition defined does do file files find for from function how i in is it '
-  + 'me method of on or please show signature symbol symbols that the this to what when where which who why with '
+const filler = new Set(('an and are at between by can class code definition defined does do file files find for from function how in is it '
+  + 'me method of on or please show signature symbol symbols that the this to what when where which who why with explain describe '
   + 'call calls called caller callers callee callees calling chain path shortest flow upstream downstream references reference refs uses used using '
-  + 'import imports depends dependencies impact affected affects change changing rename precise exact verify all').split(' '));
+  + 'import imports depends dependencies impact affected affects change changing rename precise exact verify all '
+  + 'incoming outgoing referenced invoke invokes invoked invoking use usage usages').split(' '));
+const position = /:L?(-?\d+)(?::\d+)?$/i;
+
+// Compact queries specify endpoints before lookup. A missing name must not
+// become prose just because the other endpoint resolved.
+function endpoint(graph: GraphView, word: string) {
+  if (position.test(word) || /^`[^`]+`$|^"[^"]+"$/.test(word)) return true;
+  // A bare filename can qualify a symbol; a position always stands on its own.
+  if (word.includes('.') && graph.byName.get(word)?.some(({ id }) => graph.nodes.get(id)?.kind === 'file')) return false;
+  return /^[\p{L}_$][\p{L}\p{M}\p{N}_$]*(?:(?:\.|::?)[\p{L}\p{M}\p{N}_$]+)*$/u.test(word)
+    && !/\p{Script=Han}/u.test(word) && !filler.has(word.toLowerCase());
+}
 
 interface Mention {
   value: string;
   key: string;
   line?: number;
+  exactPath?: boolean;
   score: number;
   hits: CodeSymbol[];
 }
 
-function mentions(query: string): Mention[] {
+function mentions(graph: GraphView, query: string): { words: Mention[]; required: number } {
+  if (graph.files.has(query)) {
+    return { words: [{ value: query, key: query.toLowerCase(), score: 0, hits: [] }], required: 1 };
+  }
   const declaration = /^(?:(?:export|async|function|def|fn|public|static)\s+)*([\p{L}_$][\p{L}\p{N}_$.]*)\s*\([^()]*\)(?:\s*:[^;]+)?;?$/u.exec(query);
   const filename = /^[^\s`"#?？<>→←]+\.[\p{L}\p{N}]+(?::L?\d+(?::\d+)?)?$/u.test(query);
   const path = query.split(/\s*(?:->|=>|→|<-|←)\s*/);
-  const direct = path.length > 1 && path.every(part => !/\s/.test(part));
-  const words = direct ? path : filename ? [query] : (declaration?.[1] ?? query).replace(/->|=>|<-/g, ' ').replace(/([\p{Script=Han}]+)/gu, ' $1 ')
+  const parts = path.length === 1 && !declaration && !filename && /\s/.test(query)
+    ? query.match(/`[^`]+`|"[^"]+"|\S+/gu) : null;
+  const direct = path.length > 1 && path.every(part => !/\s/.test(part)) ? path
+    : parts && parts.length > 1 && parts.every(word => endpoint(graph, word)) ? parts : undefined;
+  const words = direct ?? (filename ? [query] : (declaration?.[1] ?? query).replace(/->|=>|<-/g, ' ').replace(/([\p{Script=Han}]+)/gu, ' $1 ')
     .replace(/如何|为什么|哪里|在哪|怎样|怎么|哪些|什么|哪个|函数|方法|符号|文件|定位|查找|签名|注释|代码|定义|入口|调用[者方链]?|引用|使用|修改|变更|影响|依赖|最短|路径|上游|下游|精确|确认|重命名|所有|请问|流程|逻辑|实现|[的谁了从到和被是]/g, ' ')
-    .match(/`[^`]+`|"[^"]+"|[\p{L}\p{M}\p{N}_$@.:/-]+/gu) ?? [];
+    .match(/`[^`]+`|"[^"]+"|[\p{L}\p{M}\p{N}_$@.:/-]+/gu) ?? []);
   const results = new Map<string, Mention>();
   for (const word of words) {
     const raw = word.replace(/^[`"]|[`"]$|[.:]+$/g, '').replace(/^\.\//, '');
-    if (!raw || (!direct && words.length > 1 && word === raw && raw.length > 1 && filler.has(raw.toLowerCase()))) continue;
-    const position = /:L?(\d+)(?::\d+)?$/i.exec(raw);
-    const value = position ? raw.slice(0, position.index) : raw;
-    const key = value.toLowerCase();
-    if (!results.has(key)) results.set(key, { value, key, line: position ? Number(position[1]) : undefined, score: 0, hits: [] });
+    if (!raw || results.has(raw) || (!direct && words.length > 1 && word === raw && filler.has(raw.toLowerCase()))) continue;
+    const at = position.exec(raw);
+    const value = at ? raw.slice(0, at.index) : raw;
+    results.set(raw, { value, key: value.toLowerCase(), line: at ? Number(at[1]) : undefined,
+      exactPath: !!at && graph.files.has(value), score: 0, hits: [] });
   }
-  return [...results.values()];
+  return { words: [...results.values()], required: direct?.length ?? path.length };
 }
 
 interface Matches {
@@ -75,30 +94,29 @@ function* named(graph: GraphView, terms: Mention[]) {
   }
 }
 
-function locate(graph: GraphView, input: CodeExplore, allowSource: boolean, pair: boolean, precise: boolean): Matches {
+function locate(graph: GraphView, input: CodeExplore, words: Mention[], allowSource: boolean, pair: boolean, precise: boolean): Matches {
   const roots: CodeSymbol[] = [];
   const pinned = graph.nodes.get(input.symbol ?? input.query);
-  if (pinned) roots.push(pinned);
   if ((pinned && !pair) || (input.symbol && !pinned)) {
+    if (pinned) roots.push(pinned);
     return { roots, endpoints: roots.length, ambiguous: false, truncated: false };
   }
-  const words: Mention[] = graph.files.has(input.query)
-    ? [{ value: input.query, key: input.query.toLowerCase(), score: 0, hits: [] }] : mentions(input.query);
   if (!words.length) return { roots, endpoints: roots.length, ambiguous: false, truncated: false };
   const terms = words.slice(0, 16);
   let truncated = words.length > terms.length;
   // Plain exact names outrank suffix and case-folded matches. File positions,
   // qualified names and free text still need the wider search.
-  const exact = terms.every(term => !term.line && /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(term.value) && graph.byName.has(term.value));
+  const exact = terms.every(term => term.line === undefined && /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(term.value) && graph.byName.has(term.value));
   for (const node of exact ? named(graph, terms) : graph.nodes.values()) {
     const name = node.name.toLowerCase(), path = node.path.toLowerCase();
     for (const term of terms) {
       let score = 0;
-      if (node.id === term.value) score = 100;
-      else if (path === term.key || path.endsWith('/' + term.key)) {
-        if (node.kind === 'file' && (!term.line || term.line <= node.end)) score = path === term.key ? 60 : 50;
-        else if (term.line && node.line <= term.line && node.end >= term.line) score = 65 + 1 / (node.end - node.line + 1);
-      } else if (node.kind !== 'file') {
+      if (term.line === undefined && node.id === term.value) score = 100;
+      else if (term.exactPath ? node.path === term.value : path === term.key || path.endsWith('/' + term.key)) {
+        if (term.line !== undefined && (term.line < node.line || term.line > node.end)) continue;
+        if (node.kind === 'file') score = path === term.key ? 60 : 50;
+        else if (term.line !== undefined) score = 65 + 1 / (node.end - node.line + 1);
+      } else if (term.line === undefined && node.kind !== 'file') {
         if (name === term.key) score = node.name === term.value ? 40 : 35;
         else if (name.endsWith('.' + term.key) || term.key.endsWith('.' + name) || term.key.endsWith('::' + name)) score = 30;
       }
@@ -115,7 +133,11 @@ function locate(graph: GraphView, input: CodeExplore, allowSource: boolean, pair
   }
   let groups = terms.filter(term => term.hits.length);
   if (pinned) {
-    for (const group of groups) if (group.hits.includes(pinned)) group.hits = [pinned];
+    // A pin disambiguates a requested endpoint; it doesn't add a waypoint
+    // or move the destination to the front of a directed query.
+    const selected = groups.find(term => term.hits.includes(pinned));
+    if (!selected) return { roots: [pinned], endpoints: 0, ambiguous: true, truncated };
+    selected.hits = [pinned];
   }
   for (const group of groups) {
     if (group.line && group.hits[0].kind === 'file') {
@@ -134,17 +156,16 @@ function locate(graph: GraphView, input: CodeExplore, allowSource: boolean, pair
     }
   }
   // Reserve room for every endpoint before filling in same-name alternatives.
-  for (const term of groups) {
-    if (!roots.includes(term.hits[0])) roots.push(term.hits[0]);
+  function include(node: CodeSymbol) {
+    if (!roots.some(other => other.id === node.id)) roots.push(node);
   }
+  for (const term of groups) include(term.hits[0]);
   const endpoints = roots.length;
   // A missing identifier isn't a request for other names sharing its prefix.
   const descriptive = terms.length > 1 || /[\/\p{Script=Han}]/u.test(terms[0].key);
-  if (!endpoints && descriptive && !pair && !precise && !terms[0].line) roots.push(...ranked(graph, terms, allowSource));
+  if (!endpoints && descriptive && !pair && !precise && terms[0].line === undefined) roots.push(...ranked(graph, terms, allowSource));
   for (const group of groups) {
-    for (const node of group.hits) {
-      if (!roots.includes(node)) roots.push(node);
-    }
+    for (let i = 1; i < group.hits.length; i++) include(group.hits[i]);
   }
   if (roots.length > maxRoots) {
     truncated = true;
@@ -164,9 +185,10 @@ export function search(graph: GraphView, input: CodeExplore, allowSource: boolea
     || (!incoming && /(调用|依赖|引用)(了|谁|哪些|什么)/.test(q));
   const forward = /->|=>|→|从.+到|到.+(链|路径)|\b(from|path|chain) .+ to\b|^(?!how )\S+ to \S+$/.test(q);
   const backward = /<-|←/.test(q);
-  const pair = forward || backward || /\bbetween\b|之间/.test(q);
+  const { words, required } = mentions(graph, input.query);
+  const pair = required > 1 || forward || backward || /\bbetween\b|之间/.test(q);
   const precise = /精确|准确|确认|重命名|所有引用|\b(precise|exact|verify|scip|rename|all references)\b/.test(q);
-  const found = locate(graph, input, allowSource, pair, input.mode ? input.mode === 'precise' : precise);
+  const found = locate(graph, input, words, allowSource, pair, input.mode ? input.mode === 'precise' : precise);
   const chain = pair || found.endpoints > 1;
   const literal = !input.symbol && found.endpoints === 1 && (found.roots[0].name.toLowerCase() === q
     || found.roots[0].path.toLowerCase() === q || found.roots[0].id === input.query);
@@ -180,7 +202,6 @@ export function search(graph: GraphView, input: CodeExplore, allowSource: boolea
     relation: impact ? 'references' : calls ? 'calls' : imports ? 'imports' : 'references',
     depth: input.depth ?? (chain ? 4 : 2), precise: mode === 'precise',
   };
-  const required = pair ? Math.max(2, q.split(/->|=>|→|<-|←/).length) : 1;
-  if (chain && (found.endpoints < required || found.truncated)) found.ambiguous = true;
+  if (chain && (found.endpoints < Math.max(2, required) || found.truncated)) found.ambiguous = true;
   return { ...found, mode, chain, expand, impact, traversal };
 }

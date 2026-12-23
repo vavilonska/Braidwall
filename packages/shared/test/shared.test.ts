@@ -32,6 +32,27 @@ test('binding accepts named branches but never caller paths, embedded credential
   ]) assert.equal(codeBind.safeParse(value).success, false);
 });
 
+test('Git and Gitea accept SSH clone addresses, not shell options, credentials or host files', () => {
+  for (const provider of ['git', 'gitea']) {
+    for (const remote of ['ssh://git@192.0.2.24:2222/team/notes.git', 'git@forge.example:team/notes.git',
+      'ssh://forge.example/team/notes', 'ssh://git@[::1]:2222/org/示例.git']) {
+      const input = { provider, remote, branch: 'release/next' };
+      assert.deepEqual(codeBind.parse(input), input);
+    }
+  }
+  const ssh = { provider: 'git', remote: 'git@forge.example:team/notes.git' };
+  for (const remote of ['ssh://reader:password@forge/org/repo', 'ssh://reader@forge/org/repo',
+    'ssh://git@forge:65536/org/repo', 'ssh://git@forge:0/org/repo', 'ssh://git@-F/org/repo',
+    'ssh://git@forge/org/%2e%2e/repo', 'ssh://git@forge/org//repo', 'ssh://git@forge/org/repo#ref',
+    'git@forge:../repo', 'git@forge:org/repo?token=123', 'git@forge:-option/repo', 'git@forge:org/repo;id',
+    'git@forge:org/bw_act_example', 'git@forge:/srv/repo', 'http://forge/org/repo']) {
+    assert.equal(codeBind.safeParse({ ...ssh, remote }).success, false, remote);
+  }
+  for (const field of ['sshKeyFile', 'knownHostsFile', 'username', 'sshCommand']) {
+    assert.equal(codeBind.safeParse({ ...ssh, [field]: 'private' }).success, false);
+  }
+});
+
 test('elapsed and stale transitions use server instants; date changes at local midnight', () => {
   const run = nowSchema.parse({
     runId: randomUUID(), laneId: null, slug: 'live', title: 'Run', submittedBy: 'one', actors: ['one'],

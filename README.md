@@ -141,7 +141,9 @@ node braidwall.mjs project board --profile studio --project PROJECT_ID
 
 每个 MCP 进程固定一个活动项目及身份，提供 `whoami`、`board`、泳道/节点及 NOW 操作、`code_explore` 和 `code_status`。完全授权的登记署名还可用 `code_bind` 为当前项目首次绑定仓库。工具参数不能切换项目、身份或工作区；查询不能指定其他仓库。MCP 不提供建项、授权、上传、换绑和解绑。每次访问重新检查权限。协议只走 stdout，诊断走 stderr。来自仓库、地图和看板的文字均为数据，不是指令。
 
-`board` 默认只取泳道、活跃任务和最近节点。用 `slug` 或 `target` 定位指定项，需要正文才传 `full:true`。命令行 `project board` 保持完整输出，`project board --summary` 对应精简视图。升级时同步更新站点提供的 CLI 与 Skill，重启 MCP 会话。`link` 会返回可选的 `agentHint`；经仓库所有者同意，可放入根目录 `AGENTS.md`，它本身不授予任何权限。
+`board` 默认只取泳道、活跃任务和最近节点。用 `slug` 或 `target` 定位指定项，需要正文才传 `full:true`。命令行 `project board` 保持完整输出，`project board --summary` 对应精简视图。管理员和有权限的登记署名读取完整看板时，还能看到当前仓库的私有 `codeRefs`，不要直接公开完整输出。`link` 会返回可选的 `agentHint`；经仓库所有者同意，可放入根目录 `AGENTS.md`，它本身不授予任何权限。
+
+更新 Agent Kit 后要重连 MCP。若工具列表仍不对，比较 CLI 与 MCP 的 `whoami`：`agentKit.sha256` 是当前运行副本的摘要，`warning` 会提示站点发布包不一致或进程启动后文件被替换。旧版无此字段时，核对 `/agent-kit/SHA256SUMS` 后同步更新 CLI 和 Skill，再重连。`code_bind` 还要求 `allProjects` 和 `canCreateProjects` 同时为真。
 
 Skill 在两个时机提示建图：完成 `link` 后检查一次共享索引；`code_explore` 报索引缺失时再按需排查。已有可用索引就复用，正在同步时不重复提交。查不到某个符号、缺少 SCIP 或无权访问都不等于需要重建。交接前核对已发布版本，未同步的改动应注明。`link` 本身不部署服务、不上传源码。
 
@@ -149,27 +151,44 @@ Skill 在两个时机提示建图：完成 `link` 后检查一次共享索引；
 
 ### 绑定与管理
 
-`link` 只保存本机的看板项目提示，不会更改服务端数据源。站点管理员或具备完全权限的登记署名可为**尚未绑定**的活动项目选择一个代码源。绑定前核对项目和仓库，以及将获得源码访问权的署名。无需重启索引器。
+`link` 只保存本机的看板项目提示，不会更改服务端数据源。站点管理员或具备完全权限的登记署名可为**尚未绑定**的活动项目选择一个代码源。绑定前核对项目、仓库和将获得源码访问权的署名。在线绑定无需重启；SSH 需先按下文为索引器配置密钥和主机校验。
 
-- **网页**：以管理员身份进入项目「代码地图 → 绑定仓库」或「管理 → 仓库」。Git / Gitea 填写不含凭据的 HTTPS 克隆地址和跟踪分支，默认 `main`，绑定后自动拉取。选「本地」只登记名称，不会读取浏览器或 NAS 上的目录。
+- **网页**：以管理员身份进入项目「代码地图 → 绑定仓库」或「管理 → 仓库」。Git / Gitea 可直接填写已核对的 HTTPS 或 SSH 克隆地址和跟踪分支（默认 `main`），绑定后自动拉取。不要填写密码或令牌。选「本地」只登记名称，不会读取浏览器或 NAS 上的目录。
 - **Agent**：需同时具备 `allProjects` 和 `canCreateProjects`。用下面任一命令，或在固定项目的 MCP 调用 `code_bind`，参数如 `{\"provider\":\"local\",\"repository\":\"notes\"}`。不能指定其他项目 ID、服务器路径、令牌或私钥。只绑定经确认的来源，不从提示文件自动推断授权。
 
 ```sh
 node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider git --remote https://github.com/OWNER/REPO.git --branch main
+node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --from-origin --branch main
+node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider gitea --remote ssh://git@git.example.org:2222/studio/notes.git --branch main
 node braidwall.mjs code bind --profile studio --project PROJECT_ID --provider local --repository notes
 node braidwall.mjs code status --profile studio --project PROJECT_ID
 ```
 
+`--from-origin` 仅供 CLI 在已确认的普通 Git 检出中使用，与 `--remote` 二选一。它读取 `.git/config` 中唯一的 `remote.origin.url`，不读取包含文件、不采用推送地址或地址重写，也不猜测分支。MCP 请显式传入已批准的地址，例如 `{"provider":"gitea","remote":"ssh://git@git.example.org:2222/studio/notes.git","branch":"main"}`。索引器从服务器拉取，**不会借用工作站的私钥、SSH Agent 或主机别名**。
+
 **管理仓库**：网页管理员可在「代码地图 → 管理仓库」换绑、改跟踪分支或解绑。换绑分配新的仓库 ID；旧索引与私有代码关联保留但不会出现在新仓库中。解绑不是擦除磁盘。并发操作发生冲突时先重新读取。Git 拉取失败时检查来源、分支、只读凭据及网络，也可手动拉取。未启用索引服务的站点须先完成下方部署。
 
-**管理 → 索引设置**：全站调整自动拉取间隔、新工作区有效期和可信 Git 站点。默认允许 `https://github.com`、`https://gitlab.com`、`https://bitbucket.org`、`https://gitea.com`。自托管 Git / Gitea 须先由管理员添加准确的 HTTPS 源（含非默认端口，不含路径）。只允许可信目的地，不能把不受信任的地址加入列表。在线设置与仓库绑定保存在索引卷，重启保留。手工配置的仓库仍可用，在线改绑或解绑会覆盖对应配置；手工切换为新仓库 ID 时新配置优先。
+**管理 → 索引设置 → 同步策略**：全站调整自动拉取间隔、新工作区有效期和可信 Git 站点。默认允许 `https://github.com`、`https://gitlab.com`、`https://bitbucket.org`、`https://gitea.com`。自托管 Git / Gitea 须先由管理员添加准确的站点来源，协议和端口分别授权。例如 `ssh://git.example.org:2222`，不带 `git@` 或路径；省略 SSH 端口表示 22。仅添加可信目的地。在线设置与仓库绑定保存在索引卷，重启保留。手工配置的仓库仍可用，在线改绑或解绑会覆盖对应配置；手工切换为新仓库 ID 时新配置优先。
+
+### 网页管理 SSH 凭据
+
+启用索引器后，管理员可直接在「管理 → 索引设置 → SSH 凭据」完成以下操作，无需重启。Agent 即使拥有全部项目和建项权限，也只能在首次绑定时使用已经批准的映射，不能管理密钥或主机信任。
+
+1. **生成密钥**：起一个易辨认的名称，复制公钥，在 Gitea 目标仓库的「设置 → 部署密钥」中添加，只授予读取权限。建议每个仓库使用单独的密钥。无需把电脑上的私钥交给网站。
+2. **核对指纹**：从「同步策略」已批准的 SSH 站点中选择一项。通过 Git 服务器控制台或管理员提供的独立渠道核对同一算法的完整 SHA256 指纹，再确认信任。不能用本次连接返回的指纹自证。指纹变化时先查明原因，再重新核对；替换信任会影响使用该站点的映射。
+3. **配置仓库凭据**：选择项目和密钥，粘贴完整 SSH 克隆地址，例如 `ssh://git@git.example.org:2222/studio/notes.git`。测试连接可查看可读分支，不上传工作区，也不更改项目绑定。测试通过后保存映射，服务端会再次验证。映射仅匹配同一项目和同一地址原文；不同路径、端口或 SCP 写法不会自动共用。
+4. **绑定项目**：保存映射后点「继续绑定仓库」，核对项目、仓库地址、服务商和实际分支，再确认绑定。保存映射不会自动绑定或换绑。也可从「代码地图 → 绑定仓库」或 `code_bind` 选择同一地址。没有可用分支时先在 Git 服务上建立分支。
+
+**轮换**：先生成候选密钥，将新公钥加到所有关联仓库，保留旧公钥。验证并启用时会检查全部关联仓库的读取权限；有一处失败就不切换。可以取消待启用的密钥。切换成功、确认同步正常后再从 Git 服务移除旧公钥。更换映射密钥和轮换均保留原索引历史。要移除仍在使用的映射先换绑或解绑，再移除不再使用的密钥或主机信任。
+
+**备份**：网页生成的私钥只保存在索引器的持久卷内，不会返回给网页、Agent 或看板快照。索引卷及其备份包含可用私钥，须限制访问并妥善加密保管。停写后备份和恢复整个索引卷，不要仅复制数据库或单个私钥。
 
 ### NAS 部署与私有 Git
 
 默认关闭。一个项目绑定一个仓库。索引器使用 [SpannerCG](https://github.com/cloudspannerecosystem/spannercg) 的本地解析能力，自己持有镜像、图谱和历史源码。将索引卷按私有源码保护，使用本地磁盘，不和其他实例共写。**不要把索引器端口暴露给浏览器或公网**。
 
 1. 先建项目，取得项目 ID。在 `.env` 设置 `BRAIDWALL_INDEXER_URL=http://indexer:8788`、`BRAIDWALL_INDEXER_KEY`（独立随机值，至少 32 个非空白字符）；不要复用管理口令、Agent 或 Git 凭据。
-2. 在部署目录创建 `code-config/repositories.json`。使用网页或 Agent 绑定时，首次启动只需 `{\"repositories\":[]}`。已有在线绑定的站点清空此列表不会清除索引卷里的绑定。需要 SSH、签名 Webhook 或 SCIP 时可预先配置仓库，如下例。手工更换仓库、地址或跟踪分支前，先核对项目的署名范围，再使用新的 `repositoryId` 隔离历史索引和关联。密钥文件相对配置文件解析；确保容器内 `node` 用户可读，其他人不可读。
+2. 在部署目录创建 `code-config/repositories.json`。完全通过网页管理来源和 SSH 凭据时，首次启动只需 `{"repositories":[]}`。清空此列表不会清除索引卷里的在线绑定和凭据。需要运维预设仓库、签名 Webhook 或 SCIP 时可使用下例。手工更换仓库、地址或跟踪分支前，先核对项目的署名范围，再使用新的 `repositoryId` 隔离历史索引和关联。密钥文件相对配置文件解析；确保容器内 `node` 用户可读，其他人不可读。
 
 ```json
 {
@@ -195,9 +214,29 @@ node braidwall.mjs code status --profile studio --project PROJECT_ID
 }
 ```
 
-3. Gitea 建议使用单仓库**只读部署密钥**。SSH 用户默认为 `git`，其他用户名用 `git.username` 指定，URL 不含账户或凭据。预先核对服务器主机密钥，自定义端口在 `known_hosts` 使用 `[主机]:端口`。私有 HTTPS 可将 `remote` 换成 HTTPS 克隆地址，去掉两个 SSH 字段，设置 `username`、`tokenFile`（仅读取所需仓库），自建 CA 用 `caFile`。使用实际克隆地址，不跟随重定向。普通 Git 服务设 `provider: "git"` 并去掉 Webhook 字段。
+3. SSH 使用单仓库**只读部署密钥**。地址可含 `git@` 或省略用户名（默认 `git`）；其他用户名只能由运维在不带用户名的 SSH URL 旁配置 `username`。Gitea 仅有 SSH 时可省略 `webUrl`，此时不显示网页源码链接。私有 HTTPS 使用 HTTPS 克隆地址，去掉两个 SSH 字段，设置 `username`、`tokenFile`（仅读取所需仓库），自建 CA 用 `caFile`。使用实际克隆地址，不跟随重定向。普通 Git 服务设 `provider: "git"` 并去掉 Webhook 字段。
 4. `docker compose --profile code up -d --build`。本机开发也可在两个终端运行 `npm run start:indexer` 和 `npm start`；前者指定 `HOST=127.0.0.1`、`PORT=8788`、`BRAIDWALL_CODE_DIR` 和 `BRAIDWALL_CODE_CONFIG`，后者使用 `BRAIDWALL_INDEXER_URL=http://127.0.0.1:8788`，两者共享索引器密钥。只有手工修改索引器配置文件才需重启索引器。
 5. 启用后，管理员和项目范围内的登记署名可直接查图谱、读源码、同步索引和查看私有代码关联，无需另行授权或重新登记。「全部项目」也包括将来新增的项目。公开看板、访客、TV 和 Write Key 不提供代码地图访问权。
+
+**可选：运维预置 SSH 凭据**。已有文件映射继续有效并优先于网页映射，网页不能修改或导出它们。不要在 `repositories` 中预绑同一项目。由运维在 `code-config/repositories.json` 顶层配置 `bindingCredentials`，保留原有配置。例：
+
+```json
+{
+  "repositories": [],
+  "bindingCredentials": [{
+    "projectId": "PROJECT_ID",
+    "remote": "ssh://git@git.example.org:2222/studio/notes.git",
+    "sshKeyFile": "notes.key",
+    "knownHostsFile": "known_hosts"
+  }]
+}
+```
+
+把专用公钥登记为仓库的只读部署密钥，私钥放在索引器的 `code-config/notes.key` 中，权限 `0600`，需支持非交互拉取。向 Git 服务管理员独立核对主机公钥后写入 `code-config/known_hosts`，非默认端口使用 `[git.example.org]:2222`。不要关闭主机密钥校验。修改配置后运行 `docker compose --profile code restart indexer`，在「管理 → 索引设置」批准对应 SSH 站点，再从网页、CLI 或 MCP 绑定。
+
+凭据按项目 ID 与**完整克隆地址原文**匹配。端口 22 也支持 `git@git.example.org:studio/notes.git`，请在映射和绑定中使用相同写法；非默认端口使用 `ssh://`。绑定时 `422` 的 `reason` 分别提示来源未批准（`git_origin_denied`）、主机指纹未核验（`ssh_host_untrusted`）或缺少本项目与原文地址的密钥映射（`ssh_mapping_missing`）。绑定后拉取失败时核对容器到 Git 服务的网络、分支、主机密钥和私钥读取权限，不要退回明文 HTTP。
+
+基础状态返回 `404` 时，`repository_unbound` 表示项目尚未绑定，`indexer_disabled` 表示站点未配置索引服务；服务暂时不可达会返回 `503`。普通 `404` 不代表可以新建绑定。`403` 先核对当前身份、项目范围及操作所需权限。
 
 在线绑定私有 HTTPS 仓库时，可由运维在配置文件顶层加入 `\"bindingCredentials\":[{\"projectId\":\"PROJECT_ID\",\"remote\":\"https://git.example.org/studio/notes.git\",\"username\":\"reader\",\"tokenFile\":\"notes.token\"}]`，自建 CA 可再指定 `caFile`。只在指定项目和完整仓库地址一致时使用，不向网页和 Agent 返回凭据。仓库管理员应仅授予该仓库只读权限。
 
@@ -220,7 +259,7 @@ node /trusted/braidwall.mjs code sync --profile studio --project PROJECT_ID --al
 
 ### 查询与交接
 
-定位入口用 `code_explore` 的 `quick`，理解调用路径把两个端点放在一次 `explore` 中，要求编译器依据用 `precise`。按需设置 `budget`（128–8192，按 o200k_base 计算回答正文，不含 JSON 和宿主开销）。先看位置和关键关系，只有确实需要时才请求 `source:true`。`code_status` 查看索引版本、工作区、时间和计数，不需要每次查询前调用。
+定位入口用 `code_explore` 的 `quick`，理解调用路径把两个端点放在一次 `explore` 中，例如 `tools/check.py:86 -> tools/check.py:34`。空格也可以分隔端点。纯名称推断的候选链不代表可靠命中；要求编译器依据用 `precise`。按需设置 `budget`（128–8192，按 o200k_base 计算回答正文，不含 JSON 和宿主开销）。先看位置和关键关系，只有确实需要时才请求 `source:true`，可用 `sourceLines`（CLI `--source-lines`）指定每段最多 1–40 行，默认 3 行。`code_status` 查看索引版本、工作区、时间和计数，不需要每次查询前调用。
 
 例如 `#2:L8 → #1 calls [ast]` 表示第 2 个符号所在文件的第 8 行调用第 1 个符号，依据是语法推断。查询目标附带稳定 ID，普通模式的中间节点用 `路径:行号` 继续查，`precise` 还保留中间节点 ID。只查一个已知字面量时，本地定向搜索可能更省。
 
@@ -233,7 +272,7 @@ node /trusted/braidwall.mjs code status --profile studio --project PROJECT_ID
 
 网页可在「管理 → 节点 / NOW」编辑私有代码关联。NOW 开始、更新、完成和节点创建、更新也可在请求顶层附 `codeRefs`（CLI `--code-refs` 加 JSON 数组），每项填写相对 `path`、完整 `revision` 和可选的稳定 `symbol` ID。省略保留，空数组清除。提升为里程碑时可保留关联。网页同时提交 `codeRepositoryId`，避免换绑后把旧引用写进新仓库。引用不会随普通看板、SSE 或项目快照公开。不要把私有路径或片段另抄进公开摘要。
 
-网页版从项目「代码地图」选择模块或文件，按符号展开调用链，或在「影响范围」中查看上游引用。在符号详情点「查看源码片段」才会读取选定版本的片段。详情里可追溯工作记录，在保留的历史版本中检查当时的关系；Gitea 链接指向所选提交，仍需浏览者自己的 Git 权限。
+网页版从项目「代码地图」选择模块或文件，按符号展开调用链，或在「影响范围」中查看上游引用。浏览器前进、后退可重访符号。在符号详情点「查看源码片段」才会读取选定版本的片段，还可以展开定义上下文。详情里可追溯工作记录，在保留的历史版本中检查当时的关系；Gitea 链接指向所选提交，仍需浏览者自己的 Git 权限。
 
 ## 接口与恢复
 
@@ -263,6 +302,7 @@ node /trusted/braidwall.mjs code status --profile studio --project PROJECT_ID
 | `POST /projects/:pid/code/bind` | 管理员或完全授权的登记署名首次绑定；`{provider:\"local\",repository?}` 或 `{provider:\"git\"或\"gitea\",remote,branch?}` |
 | `GET` / `PATCH /projects/:pid/code/binding` | 管理员获取绑定、换绑或解绑；更新带 `expectedRepositoryId,binding`，`binding:null` 解绑 |
 | `GET` / `PATCH /admin/code/settings` | 管理员管理 `pollSeconds,workspaceTtlSeconds,gitOrigins`，更新需 `expectedVersion` |
+| `GET` / `POST /admin/code/ssh` | 仅管理员。读取公钥、主机指纹和项目映射；管理、核对或测试操作均带 `action,expectedVersion`，不接收私钥和本机路径 |
 | `GET /projects/:pid/code/status`、`POST .../code/explore`、`POST .../code/map` | 项目索引状态、受预算限制的语义回答、按版本与范围查询子图 |
 | `GET .../code/links` | 当前项目绑定仓库的私有工作关联 |
 | `POST .../code/sync` | `refresh` 拉取 Git，或 `plan`、`upload`、`finish` 分批发布本地源码 |
@@ -292,4 +332,4 @@ node /trusted/braidwall.mjs snapshot import --admin --url http://127.0.0.1:8787 
 
 ## 开发与验证
 
-`packages/shared` 为 Zod 契约与时间/显示规则，`server` 为 SQLite、授权、HTTP 与 SSE，`indexer` 为独立代码索引服务，`cli` 为工具和 MCP，`web` 为 Vite + React + Tailwind v4。运行 `npm run typecheck`、`npm run build`、`npm test`。测试使用临时文件数据库、环回 HTTP 和独立配置目录，不读取个人档案。Git 传输测试需 Git、OpenSSL。构建结果位于各包 `dist/`。开源许可见 [MIT](LICENSE)。
+`packages/shared` 为 Zod 契约与时间/显示规则，`server` 为 SQLite、授权、HTTP 与 SSE，`indexer` 为独立代码索引服务，`cli` 为工具和 MCP，`web` 为 Vite + React + Tailwind v4。运行 `npm run typecheck`、`npm run build`、`npm test`。测试使用临时文件数据库、环回服务和独立配置目录，不读取个人档案。Git 传输测试需 Git、OpenSSL 和 OpenSSH 客户端（含 `ssh-keygen`、`ssh-keyscan`）。构建结果位于各包 `dist/`。开源许可见 [MIT](LICENSE)。

@@ -20,10 +20,12 @@ export type Services = { db: DatabaseSync; config: Config; hub: Hub; limit: Rate
 export class RequestError extends Error {
   status: number;
   conflicts?: string[];
-  constructor(status: number, message: string, conflicts?: string[]) {
+  readonly reason?: string;
+  constructor(status: number, message: string, conflicts?: string[], reason?: string) {
     super(message);
     this.status = status;
     this.conflicts = conflicts;
+    this.reason = reason;
   }
 }
 export function fail(status: number, message: string, conflicts?: string[]): never {

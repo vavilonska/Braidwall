@@ -14,15 +14,18 @@ import { LocalUpload } from './LocalUpload.tsx';
 import { failureText, useAdminRead, useCodeSync, useMap } from './data.ts';
 import { activeAreas, indexedAtFor, viewNames, type GraphView, type Scope } from './model.ts';
 
-export interface MapRoute extends Scope { view: GraphView; revision?: string }
+export interface MapRoute extends Scope {
+  view: GraphView; revision?: string; repositoryId?: string; depth?: number;
+  inspected?: { id: string; offset: number };
+}
 
 interface MapProps {
   board: Board; projects: Project[]; switchTo: (id: string) => void; manage?: Manage;
-  links: Links; onOpen: OpenItem; route?: MapRoute; navigate: (route: MapRoute) => void;
+  links: Links; onOpen: OpenItem; route: MapRoute; navigate: (route: MapRoute, reset?: boolean) => void;
 }
 
 const stateNames = { empty:'等待索引', syncing:'同步中', ready:'已同步', stale:'索引落后', error:'同步失败' };
-const home: MapRoute = { view:'modules' };
+export const home: MapRoute = { view:'modules' };
 
 function Versions({ status, pinned, select }: { status: CodeStatus; pinned?: string; select: (revision?: string) => void }) {
   const revision = pinned ?? status.revision;
@@ -77,13 +80,14 @@ export function CodeMapView(props: MapProps) {
   const [last, remember] = useState<string | null>();
   const refreshLinks = useRef(false);
   const repository = status?.repositoryId ?? (error === 404 ? null : undefined);
-  const switched = repository !== undefined && last !== undefined && repository !== last;
+  const switched = repository !== undefined && ((last !== undefined && repository !== last) ||
+    (props.route.repositoryId !== undefined && repository !== props.route.repositoryId));
   useRepositoryChanges(board.project.id, () => {
     refreshLinks.current = false;
     remember(undefined);
     invalidate();
     links.invalidate();
-    navigate(home);
+    navigate(home, true);
   });
   // Manual refresh can discover a rebind made by another administrator.
   // Never issue a map query for the new repository with the old route.
@@ -96,7 +100,7 @@ export function CodeMapView(props: MapProps) {
       links.invalidate();
     }
     if (repository !== undefined && repository !== last) remember(repository);
-    if (switched) navigate(home);
+    if (switched) navigate(home, true);
   }, [pending, repository, last, switched, links.invalidate, navigate]);
   const project = <div className="project-name">
     <ProjectPicker project={board.project} projects={projects} switchTo={switchTo} manage={manage}/>
@@ -104,6 +108,7 @@ export function CodeMapView(props: MapProps) {
   const refresh = () => { refreshLinks.current = true; reload(); };
   return <main className="code-view limit">
     {status && !switched ? <BoundMap key={status.repositoryId} {...props} base={base} status={status}
+      navigate={route => navigate({ ...route, repositoryId:status.repositoryId })}
       project={project} pending={pending} reload={reload} refresh={refresh}/> : <>
       <div className="map-top">{project}</div>
       <MapUnavailable project={board.project} failure={error} reload={refresh}/>
@@ -123,7 +128,7 @@ function BoundMap({ base, status, project, pending, reload, refresh, ...props }:
     const timer = setTimeout(() => { setQueued(false); reload(); }, 2200);
     return () => clearTimeout(timer);
   }, [queued, pending, status, reload]);
-  const revision = props.route?.revision ?? status.revision;
+  const revision = props.route.revision ?? status.revision;
   const remote = status.provider !== 'local';
   const pulling = sync.pending || queued || status.state === 'syncing';
   const bar = <>
@@ -131,8 +136,8 @@ function BoundMap({ base, status, project, pending, reload, refresh, ...props }:
     <div className="map-repository"><code className="cut" title={status.repository}>{status.repository}</code>
       <span>{providerNames[status.provider]}</span>
       {remote && !revision && <code className="cut" title={status.branch}>{status.branch}</code>}</div>
-    {revision && <Versions status={status} pinned={props.route?.revision}
-      select={revision => props.navigate({ ...props.route ?? home, revision })}/>}
+    {revision && <Versions status={status} pinned={props.route.revision}
+      select={revision => props.navigate({ ...props.route, revision, inspected:undefined })}/>}
     <div className="map-sync">
       <span role="status" data-state={status.state}><i/>{sync.pending ? '请求中' : queued ? '已排队' : pending ? '读取中' : stateNames[status.state]}</span>
       <Tool label="刷新索引状态" icon={RefreshCw} size={15} disabled={pending} onClick={refresh}/>
@@ -171,23 +176,21 @@ function watchWidth(change: () => void) {
   return () => singlePane.removeEventListener('change', change);
 }
 
-function Repository({ base, board, status, revision, bar, notice, links, onOpen, route = home, navigate }: MapProps & {
+function Repository({ base, board, status, revision, bar, notice, links, onOpen, route, navigate }: MapProps & {
   base: string; status: CodeStatus; revision: string; bar: React.ReactNode; notice: React.ReactNode;
 }) {
   const compact = useSyncExternalStore(watchWidth, () => singlePane.matches);
   const Scene = compact ? GraphList : GraphCanvas;
   const sheet = useRef<HTMLElement>(null);
   const focus = useRef<'graph' | 'waiting' | 'detail' | 'return' | null>(null);
-  const [pane, switchPane] = useState<Pane>('graph');
+  const { view, directory, file, symbol, inspected, depth = 1 } = route;
+  const [pane, switchPane] = useState<Pane>(inspected ? 'detail' : 'graph');
   const [files, showFiles] = useState(true), [detail, showDetail] = useState(true);
   const [query, search] = useState('');
-  const [depth, setDepth] = useState(1);
-  const [inspected, select] = useState<{ id: string; offset: number }>();
   const [previous, remember] = useState(route);
   if (previous !== route) {
-    remember(route); select(undefined); search(''); switchPane('graph'); showDetail(true);
+    remember(route); search(''); switchPane(inspected ? 'detail' : 'graph'); showDetail(true);
   }
-  const { view, directory, file, symbol } = route;
   const input: MapInput = symbol && view !== 'modules' ? { view, symbol, depth }
     : file || view !== 'modules' ? { view:'symbols', path:file } : { view:'modules', path:directory };
   const indexedAt = indexedAtFor(status, revision);
@@ -231,7 +234,7 @@ function Repository({ base, board, status, revision, bar, notice, links, onOpen,
   });
   function go(next: MapRoute) {
     focus.current = 'graph';
-    navigate({ ...next, revision:route.revision });
+    navigate({ depth, ...next, revision:route.revision });
   }
   function openFile(file: string) {
     go({ view, file });
@@ -244,8 +247,7 @@ function Repository({ base, board, status, revision, bar, notice, links, onOpen,
       if (node.kind === 'module') go({ view:'modules', directory:node.path });
       else openFile(node.path);
     } else if (node.id === symbol && depth < 4) {
-      focus.current = 'graph';
-      select(undefined); setDepth(depth + 1); switchPane('graph');
+      go({ ...route, depth:depth + 1, inspected:undefined });
     } else openSymbol(node);
   }
   function mode(next: GraphView) {
@@ -277,7 +279,7 @@ function Repository({ base, board, status, revision, bar, notice, links, onOpen,
           {symbol && <Pop label="展开深度" className="quiet map-depth" align="right"
             trigger={<>展开 {depth} 层<ChevronDown size={14} aria-hidden/></>}>
             {close => [1, 2, 3, 4].map(n => <Choice key={n} active={n === depth} onClick={() => {
-              close(); setDepth(n); select(undefined);
+              close(); go({ ...route, depth:n, inspected:undefined });
             }}>展开 {n} 层</Choice>)}
           </Pop>}
           {!detail && <Tool className="map-wide" icon={PanelRightOpen} label="显示详情" onClick={() => showDetail(true)}/>}
@@ -291,7 +293,7 @@ function Repository({ base, board, status, revision, bar, notice, links, onOpen,
         {map?.nodes.length && !missing ? <>
           <Scene map={map} view={graphView} activity={activity} selected={selected?.id} expand={expand} inspect={node => {
             if (compact) focus.current = 'detail';
-            select({ id:node.id, offset:page.offset }); showDetail(true); switchPane('detail');
+            navigate({ ...route, inspected:{ id:node.id, offset:page.offset } });
           }}/>
           {(page.pending || page.error !== undefined || map.nextOffset !== undefined || map.truncated) &&
             <div className="map-next"><PageActions page={page} noun="节点"/></div>}
