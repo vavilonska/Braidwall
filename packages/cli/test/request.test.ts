@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
 import type { Actor, Board, Identity, ManagedActor, Project } from '@braidwall/shared';
+import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import { fixture, listenHttp } from '../../server/test/fixture.ts';
 import { consumer } from './consumer.ts';
 
@@ -43,7 +44,7 @@ async function endpoint(t: TestContext, handle: (req: IncomingMessage, res: Serv
 interface Ticket { requestId: string; code: string; pollSecret: string; claimSecret: string }
 interface Row { slug: string; requestId: string; code: string; version: number; status: string }
 interface Receipt { status: string; requestId: string; claimedActorId: string; claimedAt: number; version: number }
-interface ToolReply { tools: { name: string }[]; content: { text: string }[]; isError?: boolean }
+interface ToolReply { tools: { name: string; description: string }[]; content: { text: string }[]; isError?: boolean }
 
 async function site(t: TestContext) {
   const f = await fixture({ seed: false });
@@ -119,7 +120,33 @@ test('HTTP Agent Kit: both release digests, standalone approval, old profile reu
   ] as const;
   for (const [bytes, , path] of checks) assert.equal(sha(bytes), sha(readFileSync(new URL(path, import.meta.url))));
   assert.deepEqual(manifest.toString().trim().split('\n').sort(), checks.map(([bytes, file]) => `${sha(bytes)}  ${file}`).sort());
+  const skillTokens = countTokens(skill.toString('utf8'));
+  assert.ok(skillTokens > 0 && skillTokens <= 500, `published Skill: ${skillTokens} tokens`);
   const app = consumer(t, bundle);
+  const directory = join(app.root, 'offline help');
+  mkdirSync(directory);
+  const hint = join(directory, '.braidwall.json');
+  writeFileSync(hint, '{broken');
+  const pages: [string[], RegExp[]][] = [
+    [[], [/SHA256SUMS/, /braidwall\.mjs/, /SKILL\.md/, /request --help/, /BRAIDWALL_TOKEN/]],
+    [['request'], [/request window/, /claims once/]],
+    [['enroll'], [/Join Token/, /hidden input/]],
+    [['project'], [/allProjects/, /canCreateProjects/, /--idempotency-key/]],
+    [['link'], [/hints/, /project board --summary/, /separate approval/]],
+    [['code'], [/agentKit\.sha256/, /reconnect MCP/, /repository_unbound/, /indexer_disabled/, /503/, /syncing/]],
+    [['code', 'bind'], [/allProjects/, /canCreateProjects/, /raw fetch URL/, /host fingerprint/, /422/]],
+    [['code', 'sync'], [/--dry-run/, /deletions/, /separate approval/, /--workspace/, /workspaceRevision/]],
+    [['now'], [/board --summary/, /codeRefs/, /staleAfterSec/, /--promote/, /--expected-version/, /--idempotency-key/]],
+    [['snapshot'], [/sensitive/, /--admin --url/, /snapshot preview/, /--board-version/, /--confirmation/]],
+  ];
+  for (const [command, prerequisites] of pages) {
+    const help = await app.run([...command, '--help'], { directory });
+    assert.equal(help.code, 0, help.stderr);
+    for (const prerequisite of prerequisites) assert.match(help.stdout, prerequisite);
+  }
+  assert.equal(existsSync(app.profiles), false);
+  assert.deepEqual(readdirSync(directory), ['.braidwall.json']);
+  assert.equal(readFileSync(hint, 'utf8'), '{broken');
   const old = ['--profile', 'agy-gemini'];
   const enrolled = await app.ok<{ actor: Actor }>(['enroll', '--url', f.origin, ...old, '--slug', 'agy-gemini', '--name', 'Synthetic'],
     { stdin: await issue() });
@@ -180,9 +207,18 @@ test('HTTP Agent Kit: both release digests, standalone approval, old profile reu
   assert.equal(identity.canCreateProjects, true);
   assert.deepEqual((await app.ok<Project[]>([...profile, 'project', 'list'])).map(p => p.id), [project.id]);
   await app.reject([...profile, '--project', other.id, 'mcp']);
-  await app.mcp<ToolReply>([...profile, '--project', project.id], async rpc => {
-    const names = (await rpc('tools/list', {})).tools.map(tool => tool.name);
-    assert.ok(names.every(name => /^(whoami|board|code_explore|code_status|lane_.+|node_.+|now_.+)$/.test(name)));
+  await app.mcp<ToolReply>([...profile, '--project', project.id], async (rpc, instructions) => {
+    const { tools } = await rpc('tools/list', {});
+    assert.deepEqual(tools.map(tool => tool.name).sort(), [
+      'board', 'code_explore', 'code_status', 'lane_create', 'lane_delete', 'lane_update',
+      'node_create', 'node_delete', 'node_update', 'now_dismiss', 'now_finish', 'now_heartbeat',
+      'now_start', 'now_update', 'whoami',
+    ]);
+    const description = tools.find(tool => tool.name === 'code_explore')?.description;
+    assert.ok(instructions && instructions.trim() && description && description.trim());
+    const mcpTokens = countTokens(instructions) + countTokens(description);
+    assert.ok(mcpTokens <= 200, `MCP instructions and code_explore: ${mcpTokens} tokens`);
+    t.diagnostic(`o200k_base: published Skill ${skillTokens}, MCP instructions + code_explore ${mcpTokens}`);
     const call = (name: string, fields = {}) => rpc('tools/call', { name, arguments: fields });
     const denied = await call('code_bind', { provider: 'local' });
     assert.ok(denied.isError);

@@ -44,7 +44,7 @@ export function codeOperations(binding?: { workspace?: string }) {
   const statusInput = binding ? status.omit({ workspace: true }) : status;
   return {
     explore: {
-      description: 'Locate unfamiliar code before broad reads. Ask once with symbols, file or both flow endpoints. quick: locations; explore: callers, paths, impact; precise: compiler evidence. Request source only for missing details. Budget is for answer text.',
+      description: 'quick locates; explore follows callers or impact. For a path give both endpoints: submitDraft -> publishNote. Ask about features as natural questions, not bare keyword lists. For authorized implementation details include source:true, sourceLines:8 on the first query. precise requires compiler evidence. Budget limits answer text.',
       input,
       async execute(client, args) {
         const request = { ...input.parse(args), ...binding };

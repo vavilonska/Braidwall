@@ -145,6 +145,7 @@ export class GraphStore {
     const view: GraphView = {
       revision: version.revision, indexedAt: version.indexedAt, files: graph.files,
       nodes: layer(graph.symbols, definitions, true), byName: graph.byName,
+      fileNodes: path => graph.units.get(path)?.nodes ?? [],
       source: path => graph.files.has(path) ? source(path) : undefined,
       get edges() {
         if (edges) return edges;

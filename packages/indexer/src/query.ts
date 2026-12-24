@@ -126,39 +126,49 @@ export function codeMap(graph: GraphView, input: MapInput, allowSource: boolean)
 export function explore(graph: GraphView, input: CodeExplore, allowSource: boolean): CodeAnswer {
   if (input.revision && input.revision !== graph.revision) {
     return answer(graph, input, false, {
-      mode: input.mode ?? 'quick', roots: [], edges: [], outcome: 'unconfirmed', truncated: false,
+      mode: input.mode ?? 'quick', intent: 'location', roots: [], edges: [], outcome: 'unconfirmed', truncated: false,
       coverage: '版本不符，未确认。请切换索引版本或用本地 LSP 核对。',
     });
   }
   const plan = search(graph, input, allowSource);
-  const { mode, roots, traversal } = plan;
+  const { mode, intent, roots, traversal } = plan;
   let coverage = '定位', truncated = plan.truncated;
   let edges: CodeEdge[] = [];
   let outcome: CodeAnswer['outcome'] = 'hit';
-  if (!roots.length) {
-    coverage = '未命中，请提供符号名或仓库相对路径';
+  const unresolved = intent === 'chain' && plan.ambiguous;
+  if (unresolved) {
+    coverage = `第 ${plan.issue ?? 1} 个端点缺失、重复或有歧义，请用 symbol 或 path:line 限定`;
     outcome = 'miss';
-  } else if (plan.chain && plan.ambiguous) {
-    coverage = '端点缺失或同名，请按 symbol 或路径消歧';
+  } else if (!roots.length) {
+    coverage = '未命中，请用本地 LSP 核对符号或相对路径';
     outcome = 'miss';
+  } else if (intent === 'topic') {
+    coverage = plan.ambiguous ? '主题定位 · 候选入口，请用 symbol 或 path:line 缩小范围' : '主题定位';
+    if (plan.ambiguous) outcome = 'unconfirmed';
+  } else if (plan.ambiguous) {
+    coverage = '候选位置，请用 symbol 或 path:line 消歧';
+    outcome = 'unconfirmed';
   } else if (plan.expand) {
     const relation = traversal.relation === 'calls' ? '调用' : traversal.relation === 'imports' ? '导入' : '引用';
-    if (plan.chain) {
-      let issue = '';
-      for (let i = 1; i < plan.endpoints; i++) {
+    if (intent === 'chain') {
+      for (let i = 1; i < roots.length; i++) {
         const path = shortest(graph, roots[i - 1], roots[i], traversal);
-        if (path) edges.push(...path);
-        else {
-          issue = `：#${i} 与 #${i + 1} 未找到链路`;
+        if (!path) {
+          edges = []; // A successful prefix is not proof of the requested chain.
+          coverage = `第 ${i} 至 ${i + 1} 个端点未找到链路（≤${traversal.depth} 跳）`;
+          if (mode !== 'precise') coverage += '，请在本地核对此段';
           outcome = 'miss';
           break;
         }
+        edges.push(...path);
       }
-      const candidate = edges.some(edge => edge.evidence === 'name');
-      coverage = `${candidate ? '候选' : '最短'}${relation}链（每段 ≤${traversal.depth} 跳）${issue}`;
-      if (candidate && outcome === 'hit') {
-        outcome = 'unconfirmed';
-        coverage += '；含仅按名称推断的关系，未确认，请用本地 LSP 核对。';
+      if (outcome === 'hit') {
+        const candidate = edges.some(edge => edge.evidence === 'name');
+        coverage = `${candidate ? '候选' : '最短'}${relation}链（每段 ≤${traversal.depth} 跳）`;
+        if (candidate) {
+          outcome = 'unconfirmed';
+          coverage += '；含仅按名称推断的关系，未确认，请用本地 LSP 核对。';
+        }
       }
     } else {
       const direction = { incoming: '上游', outgoing: '下游', both: '上下游' }[traversal.direction];
@@ -167,21 +177,19 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
       edges = page.edges;
       truncated ||= page.truncated;
       if (!edges.length) {
-        coverage += '，索引内无匹配关系';
+        coverage += '，索引内无匹配关系，请用本地 LSP 核对';
         outcome = 'miss';
-      }
+      } else if (edges.some(edge => edge.evidence === 'name')) coverage += '；name 仅按名称推断。';
     }
   }
-  if (mode === 'precise') {
-    // SCIP on a definition says nothing about the binding of a particular call.
+  if (mode === 'precise' && !unresolved) {
+    // A definition alone cannot prove a reference. Traversal already filtered non-SCIP edges.
     const evidence = plan.expand ? edges.length > 0 : roots.every(node => node.evidence === 'scip');
-    if (outcome !== 'hit' || !evidence || plan.ambiguous) {
+    if (outcome !== 'hit' || !evidence) {
       outcome = 'unconfirmed';
-      coverage += '；缺少匹配版本的充分 SCIP 证据，未确认，请用本地 LSP 核对。';
+      const reason = intent === 'chain' ? coverage + '；' : plan.ambiguous && roots.length ? '候选位置；' : '';
+      coverage = `${reason}缺少匹配版本的充分 SCIP 证据，未确认，请用本地 LSP 核对。`;
     } else coverage += plan.expand ? '；仅列 SCIP 已确认关系，不保证穷尽。' : '；SCIP 已确认定义。';
-  } else if (outcome === 'miss') {
-    coverage += '；请用本地 LSP 或只查相关文件行段。';
-  } else if (plan.ambiguous) coverage += '；候选结果，请按 symbol 缩小范围。';
-  if (!plan.chain && edges.some(edge => edge.evidence === 'name')) coverage += '；name 仅按名称推断。';
-  return answer(graph, input, allowSource, { mode, roots, coverage, edges, outcome, truncated });
+  }
+  return answer(graph, input, allowSource && !unresolved, { mode, intent, roots, coverage, edges, outcome, truncated });
 }

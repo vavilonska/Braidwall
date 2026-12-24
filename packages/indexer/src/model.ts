@@ -8,6 +8,7 @@ export interface GraphView extends CodeVersion {
   files: ReadonlyMap<string, string>; // normalized POSIX path -> SHA-256 of UTF-8 content
   nodes: ReadonlyMap<string, CodeSymbol>;
   byName: ReadonlyMap<string, readonly Pick<CodeSymbol, 'id'>[]>;
+  fileNodes(path: string): readonly Pick<CodeSymbol, 'id'>[];
   edges: readonly CodeEdge[];
   source(path: string): string | undefined;
 }

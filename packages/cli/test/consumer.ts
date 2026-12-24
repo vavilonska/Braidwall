@@ -108,7 +108,8 @@ export function consumer(t: TestContext, bundle?: Uint8Array) {
     }
   }
 
-  async function mcp<T>(args: string[], exercise: (rpc: (method: string, params: object) => Promise<T>) => Promise<void>, directory = cwd) {
+  async function mcp<T>(args: string[], exercise: (rpc: (method: string, params: object) => Promise<T>,
+    instructions: string | undefined) => Promise<void>, directory = cwd) {
     const child = start(['mcp', ...args], undefined, directory);
     const closed = once(child, 'close');
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
@@ -134,10 +135,10 @@ export function consumer(t: TestContext, bundle?: Uint8Array) {
     try {
       const init = await rpc('initialize', {
         protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'isolated-consumer', version: '1' },
-      });
+      }) as T & { capabilities: { tools: unknown }; instructions?: string };
       assert.ok(init.capabilities.tools);
       send('notifications/initialized', {});
-      await exercise(rpc);
+      await exercise(rpc, init.instructions);
       child.stdin.end();
       assert.ok((await lines.next()).done, 'non-protocol output after final reply');
       const [code] = await closed;
@@ -148,5 +149,5 @@ export function consumer(t: TestContext, bundle?: Uint8Array) {
       await closed;
     }
   }
-  return { root, cwd, profiles, run, ok, reject, verifyProfiles, mcp };
+  return { root, cwd, profiles, entry, config, run, ok, reject, verifyProfiles, mcp };
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { IndexError, type GraphView } from '../src/model.ts';
-import { codeMap } from '../src/query.ts';
+import { codeMap, explore } from '../src/query.ts';
 import { GraphStore } from '../src/store.ts';
 
 function fixture(t: TestContext) {
@@ -70,6 +70,10 @@ test('empty revisions, missing modules, deletion and reattachment of unchanged c
   assert.equal(restarted.current()?.files.size, 0);
   assert.equal(restarted.at('c')?.source('math.ts'), math);
   assert.ok(linked(restarted.at('c')!, total.id, sum.id, 'calls'));
+  assert.equal(explore(restarted.current()!, { query: 'math.ts:2' }, false).outcome, 'miss');
+  const historical = explore(restarted.at('c')!, { query: 'math.ts:2' }, false);
+  assert.equal(historical.outcome, 'hit');
+  assert.match(historical.text, /#1 sum math\.ts:2 function \[ast\]/);
 });
 
 test('module pagination includes both directions across page boundaries and signals dropped edges', async t => {
@@ -164,6 +168,7 @@ test('isolated overlays rebind both directions, share unchanged symbols and may 
   assert.equal(deleted.source('math.ts'), undefined);
   assert.equal(deleted.nodes.get(total.id), total);
   assert.equal(deleted.nodes.has(sum.id), false);
+  assert.equal(explore(deleted, { query: 'math.ts:2' }, false).outcome, 'miss');
   assert.ok(deleted.edges.every(e => deleted.nodes.has(e.source) && deleted.nodes.has(e.target)));
   assert.equal(edited.source('math.ts'), math);
   assert.equal(edited.nodes.get(sum.id), sum);
@@ -171,6 +176,10 @@ test('isolated overlays rebind both directions, share unchanged symbols and may 
   assert.equal(shifted.nodes.get(sum.id)?.line, 3);
   assert.equal(shifted.source('other.js'), '');
   assert.ok(linked(shifted, total.id, sum.id, 'calls'));
+  const location = explore(shifted, { query: 'math.ts:3' }, false);
+  assert.equal(location.outcome, 'hit');
+  assert.match(location.text, /#1 sum math\.ts:3 function \[ast\]/);
+  assert.match(explore(base, { query: 'math.ts:2' }, false).text, /#1 sum math\.ts:2 function \[ast\]/);
   assert.deepEqual([...empty.files], []);
   assert.deepEqual([...empty.nodes], []);
   assert.deepEqual(empty.edges, []);
@@ -237,6 +246,11 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   assert.equal(linked(precise, total.id, sum.id, 'calls')?.evidence, 'scip');
   assert.equal(linked(base, total.id, sum.id, 'calls')?.evidence, 'name');
   assert.deepEqual(f.store.versions().map(v => v.revision), ['a']);
+  const locate = (view: GraphView, line = 2) => explore(view, { query: `math.ts:${line}`, mode: 'precise' }, false);
+  assert.equal(locate(base).outcome, 'unconfirmed');
+  const definition = locate(precise);
+  assert.equal(definition.outcome, 'hit');
+  assert.match(definition.text, /#1 sum math\.ts:2 function \[scip\]/);
   rmSync(artifact);
   const store = f.reopen();
   const current = store.current()!;
@@ -244,6 +258,9 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   const changed = await store.overlay(current, new Map([['math.ts', '\n' + math]]));
   assert.equal(linked(changed, total.id, sum.id, 'calls')?.evidence, 'name');
   assert.equal(changed.nodes.get(sum.id)?.evidence, 'ast');
+  const patch = locate(changed, 3);
+  assert.equal(patch.outcome, 'unconfirmed');
+  assert.match(patch.text, /#1 sum math\.ts:3 function \[ast\]/);
   const next = await store.index('b', new Map());
   assert.equal(linked(next, total.id, sum.id, 'calls')?.evidence, 'name');
   assert.equal(linked(store.at('a')!, total.id, sum.id, 'calls')?.evidence, 'scip');
@@ -251,7 +268,12 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   await assert.rejects(store.index('c', new Map([['math.ts', null]]), [artifact]), IndexError);
   assert.equal(store.current(), next);
   assert.equal(store.at('c'), undefined);
-  assert.equal(f.reopen().current()?.source('math.ts'), math);
+  const restarted = f.reopen();
+  assert.equal(restarted.current()?.source('math.ts'), math);
+  assert.equal(locate(restarted.current()!).outcome, 'unconfirmed');
+  const historical = locate(restarted.at('a')!);
+  assert.equal(historical.outcome, 'hit');
+  assert.match(historical.text, /#1 sum math\.ts:2 function \[scip\]/);
 });
 
 test('history retains ten complete source snapshots and cannot be overwritten by a stale writer', async t => {

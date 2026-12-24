@@ -1,48 +1,20 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createReadStream, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
-import { getRequestListener } from '@hono/node-server';
 import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import {
   sshState, type Actor, type Board, type CodeAnswer, type CodeBindingResult, type CodeIndexSettings, type CodeMap, type CodeStatus,
   type Lane, type ManagedActor, type NowItem, type Project, type WallNode,
 } from '@braidwall/shared';
-import { createIndexer } from '../../indexer/src/service.ts';
 import { startSshFixture } from '../../indexer/test/ssh-fixture.ts';
-import { fixture, listenHttp } from '../../server/test/fixture.ts';
-import { consumer } from './consumer.ts';
+import { listenHttp } from '../../server/test/fixture.ts';
+import { indexed } from './indexed.ts';
 
 interface Reply { isError?: boolean; content: { text: string }[] }
-
-async function indexed(t: TestContext) {
-  const internal = createServer();
-  const indexerKey = randomBytes(32).toString('hex');
-  const { origin: indexerUrl } = await listenHttp(internal);
-  const f = await fixture({ indexerUrl, indexerKey });
-  const adminHeaders = await f.login();
-  async function admin<T>(path: string, body?: object, method?: string) {
-    const res = await f.request(path, { method, body, headers: adminHeaders });
-    assert.ok(res.ok, `${path}: ${res.status}`);
-    return await res.json() as T;
-  }
-  const project = await admin<Project>('/projects', {slug:'project', name:'Notes'});
-  const base = `/projects/${project.id}`;
-  const indexer = createIndexer({ repositories: [{ projectId: project.id, repositoryId:'notes', repository:'Notes', provider:'local' }],
-    pollSeconds:300, workspaceTtlSeconds:3600 }, join(f.dir, 'index'), indexerKey);
-  internal.on('request', getRequestListener(indexer.app.fetch));
-  t.after(async () => {
-    const done = once(internal, 'close');
-    internal.close(); internal.closeAllConnections();
-    await done;
-    await indexer.close();
-    await f.close();
-  });
-  return { f, admin, adminHeaders, project, base, cli: consumer(t), whenIdle: indexer.whenIdle };
-}
 
 test('binding needs explicit project and live full grants; workspace MCP binds only its base', async t => {
   const { f, admin, cli } = await indexed(t);
@@ -277,8 +249,9 @@ test('full boards work without a binding and never reuse links after a repositor
   });
 });
 
-test('standalone CLI → authenticated gateway → real graph → same MCP for discovery, work and handoff', async t => {
-  const { f, admin, project, base, cli } = await indexed(t);
+async function checkout(t: TestContext) {
+  const site = await indexed(t);
+  const { f, admin, project, cli } = site;
   const root = join(cli.root, 'synthetic checkout');
   mkdirSync(join(root, 'src'), { recursive:true });
   const directory = { directory:root };
@@ -287,6 +260,89 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
   const { actor } = await cli.ok<{actor:Actor}>(['enroll','--url',f.origin,...profile,'--slug','worker','--name','Worker'], {stdin:token});
   const flags = [...profile,'--project',project.id];
   await cli.ok([...flags,'link'], directory);
+  return { ...site, root, directory, actor, flags };
+}
+
+test('one actual local fallback is reported once; line display preserves the indexed answer despite local drift', async t => {
+  const { cli, root, directory, flags, actor, project } = await checkout(t);
+  const file = join(root, 'src', 'notes.ts');
+  // Put an escaped quote and a supplementary character at the display boundary.
+  const wide = '界'.repeat(237) + '"𠀀';
+  const source = [
+    'export function saveNote() {',
+    '  const detail = `',
+    wide + 'long tail',
+    '`;',
+    '  return "private_body_marker" + detail;',
+    '}',
+  ].join('\n');
+  writeFileSync(file, source);
+  const sync = [...flags, 'code', 'sync'];
+  await cli.ok([...sync, '--dry-run'], directory);
+  const { revision } = await cli.ok<{ revision: string }>([...sync, '--allow-upload'], directory);
+  const reports = async () => (await cli.ok<CodeStatus>([...flags, 'code', 'status'], directory)).stats.reportedFallbacks;
+  const explore = [...flags, 'code', 'explore', '--revision', revision, '--query'];
+  const caller = 'export function publishNote() { return saveNote(); }\n';
+  writeFileSync(file, caller + source);
+  const miss = await cli.ok<CodeAnswer>([...explore, '谁调用了 saveNote？'], directory);
+  assert.equal(miss.outcome, 'miss');
+  assert.ok(miss.receipt);
+  assert.doesNotMatch(miss.text, /private_body_marker/);
+  assert.equal(await reports(), 0);
+
+  const site = await text(createReadStream(file, { end: Buffer.byteLength(caller) - 1 }));
+  assert.match(site, /publishNote\(\) \{ return saveNote\(\)/);
+  const args = [...explore, 'saveNote', '--mode', 'quick', '--source', '--source-lines', '6', '--fallback-for', miss.receipt];
+  const regular = await cli.run(args, directory);
+  assert.equal(regular.code, 0, regular.stderr);
+  assert.doesNotMatch(regular.stdout.trimEnd(), /[\r\n]/);
+  const { text: original, receipt, ...metadata } = JSON.parse(regular.stdout) as CodeAnswer & { localWarning?: string };
+  assert.ok(receipt && metadata.localWarning);
+  assert.equal(metadata.revision, revision);
+  assert.equal(metadata.outcome, 'hit');
+  assert.equal(metadata.truncated, true);
+  assert.equal(metadata.tokens, countTokens(original));
+  assert.match(original, /private_body_marker/);
+  assert.doesNotMatch(original, /publishNote/);
+  assert.ok(original.split('\n').some(line => line.includes(wide) && Buffer.byteLength(JSON.stringify(line)) > 720));
+  assert.equal(await reports(), 1);
+
+  const lines = await cli.run([...args, '--lines'], directory);
+  assert.equal(lines.code, 0, lines.stderr);
+  for (const line of lines.stdout.split('\n')) assert.ok(Buffer.byteLength(line) < 768);
+  const { textChunks, receipt: nextReceipt, ...rest } = JSON.parse(lines.stdout);
+  assert.ok(nextReceipt);
+  assert.deepEqual(rest, metadata);
+  assert.ok(Array.isArray(textChunks));
+  for (const chunk of textChunks) {
+    assert.ok(typeof chunk === 'string' && chunk.isWellFormed());
+    assert.ok(Buffer.byteLength(JSON.stringify(chunk)) <= 720);
+    assert.doesNotMatch(chunk, /\n[\s\S]/);
+  }
+  assert.equal(textChunks.join(''), original);
+  assert.equal(await reports(), 1);
+
+  await t.test('line display rejects malformed answers and credentials spanning chunks before writing anything', async t => {
+    // The real upload policy excludes credentials; only an isolated HTTP peer sends these replies.
+    const identity = { role: 'actor', actor, projects: [project.id] };
+    let answer: object = { ...metadata, text: 'x'.repeat(714) + 'bw_claim_forbidden' };
+    const endpoint = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(req.url === '/api/v1/whoami' ? identity : answer));
+    });
+    const { origin } = await listenHttp(endpoint);
+    t.after(() => { endpoint.close(); });
+    const env = { BRAIDWALL_URL: origin, BRAIDWALL_TOKEN: `bw_act_${randomUUID()}` };
+    const command = ['--project', project.id, 'code', 'explore', '--query', 'saveNote', '--lines'];
+    assert.match(await cli.reject(command, { env }), /credential/);
+    answer = metadata;
+    assert.match(await cli.reject(command, { env }), /Invalid code answer\./);
+  });
+});
+
+test('standalone CLI → authenticated gateway → real graph → same MCP for discovery, work and handoff', async t => {
+  const { f, admin, project, base, cli, root, directory, actor, flags } = await checkout(t);
   const lane = await admin<Lane>(`${base}/lanes`, {slug:'work',name:'Work'});
   const source = [
     'export function saveNote() { return "private_body_marker"; }',
@@ -336,7 +392,7 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
       assert.ok(!reply.isError, reply.content[0].text);
       return JSON.parse(reply.content[0].text) as T;
     };
-    for (const override of [{workspace:'bob'},{projectId:'other'},{projectPath:'..'},{remote:'other'},{actorId:'victim'}]) {
+    for (const override of [{workspace:'bob'},{projectId:'other'},{projectPath:'..'},{remote:'other'},{actorId:'victim'},{lines:true}]) {
       assert.equal((await raw('code_explore',{query:'saveNote',...override})).isError,true);
     }
     assert.equal((await raw('code_sync')).isError,true);
@@ -400,6 +456,9 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     const denied = await raw('code_explore',{query:'saveNote',source:true});
     assert.ok(denied.isError);
     assert.doesNotMatch(denied.content[0].text,/private_body_marker/);
+    const deniedLines = await cli.reject([...flags,'code','explore','--query','saveNote','--source','--lines'],directory);
+    assert.match(deniedLines,/scope/i);
+    assert.doesNotMatch(deniedLines,/private_body_marker/);
 
     await setProjects(removed.profileVersion,[project.id]);
     assert.ok(!(await raw('board')).isError);

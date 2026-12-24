@@ -17,7 +17,7 @@ const workspaceKey = (actor: string, workspace: string) => `${actor}/${workspace
 
 // A local source has no trusted Git SHA. Identify its entire tree, not the
 // upload batch, so equal contents in a different iteration order deduplicate.
-function treeDigest(files: ReadonlyMap<string, string>) {
+export function treeDigest(files: ReadonlyMap<string, string>) {
   const digest = createHash('sha256');
   for (const path of [...files.keys()].sort()) digest.update(path).update('\0').update(files.get(path)!);
   return digest.digest('hex');
