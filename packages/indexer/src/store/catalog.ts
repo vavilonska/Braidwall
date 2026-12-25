@@ -11,6 +11,24 @@ export interface PythonTarget {
   method?: boolean;
 }
 
+// A lexically bound JS/TS name. Supports current-file declarations, `this`,
+// explicit ESM imports (named, default, namespace `*`) and confirmed receiver types.
+export interface JsTarget {
+  source?: string;
+  imported?: string;
+  member: string;
+  method?: boolean;
+}
+
+// Local or namespace-forwarded JS/TS export bindings not represented by ReExport
+// (`export default ...`, `export { a as b }`, `export * as ns from '...'`).
+export interface JsExport {
+  exportedName: string;
+  localName: string;
+  source?: string;
+  namespace?: boolean;
+}
+
 // The only persisted graph data is the per-file extraction, including unresolved
 // sites. Resolution is derived: an unchanged caller may acquire or lose targets.
 export interface Unit {
@@ -18,9 +36,10 @@ export interface Unit {
   language: Language;
   nodes: Node[];
   local: CodeEdge[];
-  refs: (UnresolvedReference & { python?: PythonTarget })[];
+  refs: (UnresolvedReference & { python?: PythonTarget; js?: JsTarget })[];
   imports: ImportMapping[];
   reexports: ReExport[];
+  exports?: JsExport[];
 }
 
 export interface Catalog {

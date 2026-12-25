@@ -2,15 +2,17 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { CodeEdge, CodeSymbol, CodeVersion } from '@braidwall/shared';
+import type { Language } from '@google-cloud/spannercg/dist/types.js';
 import { IndexError, type Changes, type GraphView } from './model.ts';
 import { catalog, layer, type Delta, type Unit } from './store/catalog.ts';
-import { extract, extractPython, prepare } from './store/extract.ts';
+import { extract, extractJs, extractPython, prepare } from './store/extract.ts';
 import { resolveGraph, type Snapshot } from './store/resolve.ts';
 import { compileEvidence, type Proof } from './store/scip.ts';
 
 interface Revision extends CodeVersion { seq: number; proof: string | null }
 const visible = 'since <= ? AND (until IS NULL OR until > ?)';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const schemaVersion = 2;
 
 /** One database per configured repository. A file occupies one interval, not
  * one row per revision. Only the affected intervals change at publication. */
@@ -21,7 +23,7 @@ export class GraphStore {
   private head?: GraphView;
   private historical?: GraphView;
   private generation = 0;
-  private legacy = false;
+  private version = schemaVersion;
 
   constructor(root: string) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -46,9 +48,10 @@ export class GraphStore {
       if (latest) {
         this.generation = Number(latest.seq);
         this.head = this.load(latest as unknown as Revision);
-        this.legacy = this.db.prepare('PRAGMA user_version').get()!.user_version === 0;
+        this.version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
       } else {
-        this.db.exec('PRAGMA user_version=1');
+        this.db.exec(`PRAGMA user_version=${schemaVersion}`);
+        this.version = schemaVersion;
       }
     } catch (error) {
       this.db.close();
@@ -58,15 +61,21 @@ export class GraphStore {
 
   current(): GraphView | undefined { return this.head; }
 
-  get needsUpgrade() { return this.legacy; }
+  get needsUpgrade() { return this.version < schemaVersion; }
 
-  // Older indexes cached Python references without receiver/import information.
-  // Repair each retained file interval once, even on an unchanged Git head or a
-  // local-only publication. Keep symbol identities, source and compiler proofs.
+  // Older indexes cached Python (v0) or JS/TS (v0/v1) references without lexical
+  // receiver/import bindings. Repair each retained file interval once, keeping
+  // all symbol identities, source snapshots and compiler proofs intact.
   async upgrade() {
-    if (!this.legacy) return;
-    const rows = this.db.prepare(`SELECT rowid FROM files WHERE json_extract(analysis, '$.language')='python'`).all();
-    if (rows.length) await prepare(new Set(['python']));
+    if (this.version >= schemaVersion) return;
+    const languages: Language[] = this.version === 0
+      ? ['python', 'typescript', 'tsx', 'javascript', 'jsx']
+      : ['typescript', 'tsx', 'javascript', 'jsx'];
+    const placeholders = languages.map(() => '?').join(',');
+    const rows = this.db.prepare(
+      `SELECT rowid, json_extract(analysis, '$.language') AS language FROM files WHERE json_extract(analysis, '$.language') IN (${placeholders})`
+    ).all(...languages) as { rowid: number | bigint; language: Language }[];
+    if (rows.length) await prepare(new Set(rows.map(row => row.language)));
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const latest = this.db.prepare('SELECT * FROM revisions ORDER BY seq DESC LIMIT 1').get();
@@ -78,17 +87,19 @@ export class GraphStore {
         for (const { rowid } of rows) {
           const row = read.get(rowid)!;
           const unit: Unit = JSON.parse(String(row.analysis));
-          extractPython(unit, utf8.decode(row.body as Uint8Array));
+          const text = utf8.decode(row.body as Uint8Array);
+          if (unit.language === 'python') extractPython(unit, text);
+          else extractJs(unit, text);
           save.run(JSON.stringify(unit), rowid);
         }
         // A paged map must not splice two editions of the same revision.
         this.db.exec('UPDATE revisions SET indexedAt=indexedAt+1');
         head = this.load({ ...latest, indexedAt: Number(latest.indexedAt) + 1 } as unknown as Revision);
       }
-      this.db.exec('PRAGMA user_version=1; COMMIT');
+      this.db.exec(`PRAGMA user_version=${schemaVersion}; COMMIT`);
       this.head = head;
       this.historical = undefined;
-      this.legacy = false;
+      this.version = schemaVersion;
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;

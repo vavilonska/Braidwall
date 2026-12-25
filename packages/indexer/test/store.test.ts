@@ -55,7 +55,7 @@ test('empty revisions, missing modules, deletion and reattachment of unchanged c
   assert.ok(linked(graph, source.id, target.id, 'imports'));
   assert.ok(linked(graph, target.id, sum.id, 'contains'));
   const callers = graph.edges.filter(e => e.target === sum.id && e.kind === 'calls');
-  assert.deepEqual(callers, [{ source: total.id, target: sum.id, kind: 'calls', line: 2, evidence: 'name' }]);
+  assert.deepEqual(callers, [{ source: total.id, target: sum.id, kind: 'calls', line: 2, evidence: 'ast' }]);
   const deleted = await f.store.index('d', new Map([['math.ts', null], ['other.ts', math]]));
   assert.equal(deleted.source('math.ts'), undefined);
   assert.ok(!deleted.edges.some(e => e.source === total.id && e.kind === 'calls'), 'do not repair broken imports by name');
@@ -150,7 +150,7 @@ test('semantic identities survive line shifts and unique moves, never guessed on
   const ambiguous = await store.index('e', new Map([['calc.ts', null], ['math.ts', null], ['new.ts', math]]));
   const current = symbol(ambiguous, 'new.ts', 'sum');
   assert.ok(![sum.id, duplicate.id].includes(current.id));
-  assert.equal(linked(ambiguous, run.id, current.id, 'calls')?.evidence, 'name');
+  assert.equal(linked(ambiguous, run.id, current.id, 'calls'), undefined);
 });
 
 test('isolated overlays rebind both directions, share unchanged symbols and may delete every file', async t => {
@@ -232,7 +232,7 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   const base = await f.store.index('a', new Map([['client.ts', caller], ['math.ts', math]]));
   const total = symbol(base, 'client.ts', 'total');
   const sum = symbol(base, 'math.ts', 'sum');
-  assert.equal(linked(base, total.id, sum.id, 'calls')?.evidence, 'name');
+  assert.equal(linked(base, total.id, sum.id, 'calls')?.evidence, 'ast');
   const artifact = join(directory, 'typed.scip');
   writeFileSync(artifact, Buffer.concat([document('math.ts', 1, 16, true), document('client.ts', 2, 9, false)]));
   const precise = await f.store.index('a', new Map(), [directory]);
@@ -244,7 +244,7 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   assert.equal(after.edges.find(edge => edge.source === total.id)?.evidence, 'scip');
   assert.equal(precise.nodes.get(sum.id)?.evidence, 'scip');
   assert.equal(linked(precise, total.id, sum.id, 'calls')?.evidence, 'scip');
-  assert.equal(linked(base, total.id, sum.id, 'calls')?.evidence, 'name');
+  assert.equal(linked(base, total.id, sum.id, 'calls')?.evidence, 'ast');
   assert.deepEqual(f.store.versions().map(v => v.revision), ['a']);
   const locate = (view: GraphView, line = 2) => explore(view, { query: `math.ts:${line}`, mode: 'precise' }, false);
   assert.equal(locate(base).outcome, 'unconfirmed');
@@ -256,13 +256,13 @@ test('late SCIP enrichment is revision-local, survives restart, and never contam
   const current = store.current()!;
   assert.equal(linked(current, total.id, sum.id, 'calls')?.evidence, 'scip');
   const changed = await store.overlay(current, new Map([['math.ts', '\n' + math]]));
-  assert.equal(linked(changed, total.id, sum.id, 'calls')?.evidence, 'name');
+  assert.equal(linked(changed, total.id, sum.id, 'calls')?.evidence, 'ast');
   assert.equal(changed.nodes.get(sum.id)?.evidence, 'ast');
   const patch = locate(changed, 3);
   assert.equal(patch.outcome, 'unconfirmed');
   assert.match(patch.text, /#1 sum math\.ts:3 function \[ast\]/);
   const next = await store.index('b', new Map());
-  assert.equal(linked(next, total.id, sum.id, 'calls')?.evidence, 'name');
+  assert.equal(linked(next, total.id, sum.id, 'calls')?.evidence, 'ast');
   assert.equal(linked(store.at('a')!, total.id, sum.id, 'calls')?.evidence, 'scip');
   writeFileSync(artifact, Buffer.alloc(0));
   await assert.rejects(store.index('c', new Map([['math.ts', null]]), [artifact]), IndexError);
