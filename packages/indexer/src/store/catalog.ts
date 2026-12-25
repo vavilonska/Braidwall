@@ -18,15 +18,17 @@ export interface JsTarget {
   imported?: string;
   member: string;
   method?: boolean;
+  fromType?: boolean;
 }
 
-// Local or namespace-forwarded JS/TS export bindings not represented by ReExport
-// (`export default ...`, `export { a as b }`, `export * as ns from '...'`).
+// Explicit JS/TS export bindings (value, type-only, default, named re-export,
+// or `export * as ns from '...'`) distinguishing runtime visibility from types.
 export interface JsExport {
   exportedName: string;
   localName: string;
   source?: string;
   namespace?: boolean;
+  typeOnly?: boolean;
 }
 
 // The only persisted graph data is the per-file extraction, including unresolved

@@ -355,38 +355,47 @@ function unwrapJsExpr(node: SyntaxNode | null): SyntaxNode | null {
 }
 
 function extractJsTypeName(node: SyntaxNode | null): string | undefined {
-  if (!node) return undefined;
-  if (node.type === 'type_annotation' || node.type === 'parenthesized_type') {
-    return extractJsTypeName(node.firstNamedChild);
-  }
-  if (node.type === 'type_identifier' || node.type === 'identifier') return node.text;
-  if (node.type === 'nested_type_identifier') {
-    const parts: string[] = [];
-    let cur: SyntaxNode | null = node;
-    while (cur?.type === 'nested_type_identifier') {
-      const name = cur.childForFieldName('name');
-      if (!name || (name.type !== 'type_identifier' && name.type !== 'identifier')) return undefined;
-      parts.push(name.text);
-      cur = cur.childForFieldName('module');
+  let cur: SyntaxNode | null = node;
+  while (cur) {
+    if (cur.type === 'type_annotation' || cur.type === 'parenthesized_type') {
+      cur = cur.firstNamedChild;
+      continue;
     }
-    if (!cur || (cur.type !== 'type_identifier' && cur.type !== 'identifier')) return undefined;
-    parts.push(cur.text);
-    return parts.reverse().join('.');
-  }
-  if (node.type === 'union_type') {
-    const branches: SyntaxNode[] = [];
-    const collect = (n: SyntaxNode) => {
-      if (n.type === 'union_type') {
-        for (const c of n.namedChildren) if (c) collect(c);
-        return;
+    if (cur.type === 'type_identifier' || cur.type === 'identifier') return cur.text;
+    if (cur.type === 'nested_type_identifier') {
+      const parts: string[] = [];
+      let nested: SyntaxNode | null = cur;
+      while (nested?.type === 'nested_type_identifier') {
+        const name = nested.childForFieldName('name');
+        if (!name || (name.type !== 'type_identifier' && name.type !== 'identifier')) return undefined;
+        parts.push(name.text);
+        nested = nested.childForFieldName('module');
       }
-      if (n.type === 'null' || n.type === 'undefined') return;
-      if ((n.type === 'predefined_type' || n.type === 'literal_type') &&
-          (n.text === 'undefined' || n.text === 'null' || n.text === 'void')) return;
-      branches.push(n);
-    };
-    collect(node);
-    return branches.length === 1 ? extractJsTypeName(branches[0]) : undefined;
+      if (!nested || (nested.type !== 'type_identifier' && nested.type !== 'identifier')) return undefined;
+      parts.push(nested.text);
+      return parts.reverse().join('.');
+    }
+    if (cur.type === 'union_type') {
+      const branches: SyntaxNode[] = [];
+      const stack: SyntaxNode[] = [cur];
+      while (stack.length) {
+        const n = stack.pop()!;
+        if (n.type === 'union_type') {
+          const children = n.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) if (children[i]) stack.push(children[i]!);
+          continue;
+        }
+        if (n.type === 'null' || n.type === 'undefined') continue;
+        if ((n.type === 'predefined_type' || n.type === 'literal_type') &&
+            (n.text === 'undefined' || n.text === 'null' || n.text === 'void')) continue;
+        branches.push(n);
+        if (branches.length > 1) return undefined;
+      }
+      if (branches.length !== 1) return undefined;
+      cur = branches[0];
+      continue;
+    }
+    return undefined;
   }
   return undefined;
 }
@@ -443,7 +452,7 @@ function jsName(scope: JsScope | undefined, parts: string[], typeOnly = false): 
     const fieldType = cls?.fields?.get(parts[1])?.type;
     if (!fieldType) return undefined;
     const base = jsName(cls, fieldType.split('.'), true);
-    return base ? attachJsMember(base, parts[2], true) : undefined;
+    return base ? { ...attachJsMember(base, parts[2], true), fromType: true } : undefined;
   }
   let owner: JsScope | undefined = scope;
   while (owner && !owner.names.has(head)) owner = owner.parent;
@@ -463,7 +472,7 @@ function jsName(scope: JsScope | undefined, parts: string[], typeOnly = false): 
   if (binding.type && !typeOnly && parts.length === 2) {
     const typeScope = binding.type === head ? owner.parent : owner;
     const base = jsName(typeScope, binding.type.split('.'), true);
-    return base ? attachJsMember(base, parts[1], true) : undefined;
+    return base ? { ...attachJsMember(base, parts[1], true), fromType: true } : undefined;
   }
 
   if (binding.target) {
@@ -508,11 +517,50 @@ export function extractJs(file: Unit, text: string): void {
 
     const rootScope: JsScope = { owner: fileNode, isFunction: true, thisBinding: null, names: new Map() };
     const sites: JsSite[] = [];
-    const pendingExports: { exportedName: string; localName: string }[] = [];
+    const shadowedTypesByOwner = new Map<string, Set<string>>();
+    const pendingExports: { exportedName: string; localName: string; typeOnly?: boolean }[] = [];
+    const pendingDowngrades: { scope: JsScope; name: string; rightType?: string }[] = [];
+    const pendingFieldDowngrades: { scope: JsScope; prop: string; rightType?: string }[] = [];
+    const seenExports = new Set<string>();
+    const addExport = (exp: JsExport) => {
+      const key = `${exp.exportedName}\0${exp.localName}\0${exp.source ?? ''}\0${exp.namespace ? 1 : 0}\0${exp.typeOnly ? 1 : 0}`;
+      if (!seenExports.has(key)) {
+        seenExports.add(key);
+        exports.push(exp);
+      }
+    };
+
+    const work: { node: SyntaxNode; scope: JsScope }[] = [];
+    const pushNode = (node: SyntaxNode | null, scope: JsScope) => {
+      if (node) work.push({ node, scope });
+    };
+    const pushChildren = (nodes: (SyntaxNode | null)[], scope: JsScope) => {
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const c = nodes[i];
+        if (c) work.push({ node: c, scope });
+      }
+    };
 
     const bind = (scope: JsScope, name: string, binding: JsBinding | null) => {
       if (!name) return;
       scope.names.set(name, scope.names.has(name) ? null : binding);
+    };
+
+    const bindTypeParams = (node: SyntaxNode, scope: JsScope) => {
+      const tp = node.childForFieldName('type_parameters') ??
+        node.namedChildren.find(c => c?.type === 'type_parameters');
+      if (!tp) return;
+      let shadowed = shadowedTypesByOwner.get(scope.owner.id);
+      for (const param of tp.namedChildren) {
+        if (!param || param.type !== 'type_parameter') continue;
+        const nameNode = param.childForFieldName('name') ??
+          param.namedChildren.find(c => c?.type === 'type_identifier' || c?.type === 'identifier');
+        if (nameNode) {
+          scope.names.set(nameNode.text, null);
+          if (!shadowed) shadowedTypesByOwner.set(scope.owner.id, shadowed = new Set());
+          shadowed.add(nameNode.text);
+        }
+      }
     };
 
     const varScope = (scope: JsScope): JsScope => {
@@ -521,123 +569,181 @@ export function extractJs(file: Unit, text: string): void {
       return cur;
     };
 
-    const downgrade = (scope: JsScope, name: string, right: SyntaxNode | null) => {
+    const queueDowngrade = (scope: JsScope, name: string, right: SyntaxNode | null) => {
+      pendingDowngrades.push({ scope, name, rightType: extractJsNewType(right) });
+    };
+
+    const queueFieldDowngrade = (scope: JsScope, prop: string, right: SyntaxNode | null) => {
+      if (!scope.thisBinding?.target) return;
+      pendingFieldDowngrades.push({ scope, prop, rightType: extractJsNewType(right) });
+    };
+
+    const applyDowngrade = (scope: JsScope, name: string, rightType?: string) => {
       let cur: JsScope | undefined = scope;
       while (cur && !cur.names.has(name)) cur = cur.parent;
       if (!cur) return;
       const existing = cur.names.get(name);
       if (!existing || existing.annotated) return;
-      const nextType = extractJsNewType(right);
-      if (existing.type && nextType && existing.type === nextType) return;
+      if (existing.type && rightType && existing.type === rightType) return;
       cur.names.set(name, null);
     };
 
-    const downgradeField = (scope: JsScope, prop: string, right: SyntaxNode | null) => {
+    const applyFieldDowngrade = (scope: JsScope, prop: string, rightType?: string) => {
       if (!scope.thisBinding?.target) return;
       let cls: JsScope | undefined = scope;
       while (cls && !cls.classOwner) cls = cls.parent;
       const existing = cls?.fields?.get(prop);
       if (!existing || existing.annotated) return;
-      const nextType = extractJsNewType(right);
-      if (existing.type && nextType && existing.type === nextType) return;
+      if (existing.type && rightType && existing.type === rightType) return;
       cls!.fields!.set(prop, null);
     };
 
     const downgradePattern = (pattern: SyntaxNode | null, scope: JsScope): void => {
       if (!pattern) return;
-      switch (pattern.type) {
-        case 'identifier':
-        case 'shorthand_property_identifier_pattern':
-          downgrade(scope, pattern.text, null);
-          return;
-        case 'rest_pattern':
-          for (const child of pattern.namedChildren) if (child) downgradePattern(child, scope);
-          return;
-        case 'assignment_pattern':
-        case 'object_assignment_pattern':
-          downgradePattern(pattern.childForFieldName('left'), scope);
-          return;
-        case 'pair_pattern':
-          downgradePattern(pattern.childForFieldName('value'), scope);
-          return;
-        case 'object_pattern':
-        case 'array_pattern':
-          for (const child of pattern.namedChildren) if (child) downgradePattern(child, scope);
-          return;
+      const q: SyntaxNode[] = [pattern];
+      while (q.length) {
+        const p = q.pop()!;
+        switch (p.type) {
+          case 'identifier':
+          case 'shorthand_property_identifier_pattern':
+            queueDowngrade(scope, p.text, null);
+            break;
+          case 'rest_pattern':
+          case 'object_pattern':
+          case 'array_pattern':
+            for (const child of p.namedChildren) if (child) q.push(child);
+            break;
+          case 'assignment_pattern':
+          case 'object_assignment_pattern': {
+            const left = p.childForFieldName('left');
+            if (left) q.push(left);
+            break;
+          }
+          case 'pair_pattern': {
+            const val = p.childForFieldName('value');
+            if (val) q.push(val);
+            break;
+          }
+        }
       }
     };
 
+    const collectPatternNames = (pattern: SyntaxNode | null): string[] => {
+      const names: string[] = [];
+      if (!pattern) return names;
+      const q: SyntaxNode[] = [pattern];
+      while (q.length) {
+        const p = q.pop()!;
+        switch (p.type) {
+          case 'identifier':
+          case 'shorthand_property_identifier_pattern':
+            names.push(p.text);
+            break;
+          case 'rest_pattern':
+          case 'object_pattern':
+          case 'array_pattern':
+            for (const child of p.namedChildren) if (child) q.push(child);
+            break;
+          case 'assignment_pattern':
+          case 'object_assignment_pattern': {
+            const left = p.childForFieldName('left');
+            if (left) q.push(left);
+            break;
+          }
+          case 'pair_pattern': {
+            const val = p.childForFieldName('value');
+            if (val) q.push(val);
+            break;
+          }
+        }
+      }
+      return names;
+    };
+
     const recordValue = (expr: SyntaxNode | null, scope: JsScope): void => {
-      let cur = expr;
-      while (cur) {
-        if (cur.type === 'parenthesized_expression' || cur.type === 'non_null_expression' ||
-            cur.type === 'as_expression' || cur.type === 'satisfies_expression') {
-          cur = cur.firstNamedChild;
+      if (!expr) return;
+      const q: SyntaxNode[] = [expr];
+      while (q.length) {
+        let cur: SyntaxNode | null = q.pop()!;
+        while (cur) {
+          if (cur.type === 'parenthesized_expression' || cur.type === 'non_null_expression' ||
+              cur.type === 'as_expression' || cur.type === 'satisfies_expression') {
+            cur = cur.firstNamedChild;
+            continue;
+          }
+          if (cur.type === 'type_assertion') {
+            cur = cur.namedChild(1);
+            continue;
+          }
+          break;
+        }
+        if (!cur) continue;
+        if (cur.type === 'ternary_expression') {
+          const alt = cur.childForFieldName('alternative');
+          const cons = cur.childForFieldName('consequence');
+          if (alt) q.push(alt);
+          if (cons) q.push(cons);
           continue;
         }
-        if (cur.type === 'type_assertion') {
-          cur = cur.namedChild(1);
+        if (cur.type === 'binary_expression') {
+          const op = cur.childForFieldName('operator')?.text;
+          if (op === '||' || op === '??' || op === '&&') {
+            const right = cur.childForFieldName('right');
+            const left = cur.childForFieldName('left');
+            if (right) q.push(right);
+            if (left) q.push(left);
+          }
           continue;
         }
-        break;
+        const chain = extractJsChain(cur);
+        if (!chain) continue;
+        sites.push({
+          scope,
+          parts: chain.parts,
+          kind: 'function_ref',
+          referenceName: chain.parts.join('.'),
+          line: chain.leaf.startPosition.row + 1,
+          column: chain.leaf.startPosition.column,
+        });
       }
-      if (!cur) return;
-      if (cur.type === 'ternary_expression') {
-        recordValue(cur.childForFieldName('consequence'), scope);
-        recordValue(cur.childForFieldName('alternative'), scope);
-        return;
-      }
-      if (cur.type === 'binary_expression') {
-        const op = cur.childForFieldName('operator')?.text;
-        if (op === '||' || op === '??' || op === '&&') {
-          recordValue(cur.childForFieldName('left'), scope);
-          recordValue(cur.childForFieldName('right'), scope);
-        }
-        return;
-      }
-      const chain = extractJsChain(cur);
-      if (!chain) return;
-      sites.push({
-        scope,
-        parts: chain.parts,
-        kind: 'function_ref',
-        referenceName: chain.parts.join('.'),
-        line: chain.leaf.startPosition.row + 1,
-        column: chain.leaf.startPosition.column,
-      });
     };
 
     const bindPattern = (pattern: SyntaxNode | null, scope: JsScope): void => {
       if (!pattern) return;
-      switch (pattern.type) {
-        case 'identifier':
-        case 'shorthand_property_identifier_pattern':
-          bind(scope, pattern.text, null);
-          return;
-        case 'rest_pattern':
-          for (const child of pattern.namedChildren) if (child) bindPattern(child, scope);
-          return;
-        case 'assignment_pattern':
-        case 'object_assignment_pattern': {
-          const left = pattern.childForFieldName('left');
-          const right = pattern.childForFieldName('right');
-          bindPattern(left, scope);
-          if (right) {
-            recordValue(right, scope);
-            visit(right, scope);
+      const q: SyntaxNode[] = [pattern];
+      while (q.length) {
+        const p = q.pop()!;
+        switch (p.type) {
+          case 'identifier':
+          case 'shorthand_property_identifier_pattern':
+            bind(scope, p.text, null);
+            break;
+          case 'rest_pattern':
+          case 'object_pattern':
+          case 'array_pattern': {
+            const children = p.namedChildren;
+            for (let i = children.length - 1; i >= 0; i--) if (children[i]) q.push(children[i]!);
+            break;
           }
-          return;
+          case 'assignment_pattern':
+          case 'object_assignment_pattern': {
+            const left = p.childForFieldName('left');
+            const right = p.childForFieldName('right');
+            if (left) q.push(left);
+            if (right) {
+              recordValue(right, scope);
+              pushNode(right, scope);
+            }
+            break;
+          }
+          case 'pair_pattern': {
+            const key = p.childForFieldName('key');
+            if (key?.type === 'computed_property_name') pushNode(key, scope);
+            const val = p.childForFieldName('value');
+            if (val) q.push(val);
+            break;
+          }
         }
-        case 'pair_pattern': {
-          const key = pattern.childForFieldName('key');
-          if (key?.type === 'computed_property_name') visit(key, scope);
-          bindPattern(pattern.childForFieldName('value'), scope);
-          return;
-        }
-        case 'object_pattern':
-        case 'array_pattern':
-          for (const child of pattern.namedChildren) if (child) bindPattern(child, scope);
-          return;
       }
     };
 
@@ -666,7 +772,7 @@ export function extractJs(file: Unit, text: string): void {
           }
           if (valueNode) {
             recordValue(valueNode, fnScope);
-            visit(valueNode, fnScope);
+            pushNode(valueNode, fnScope);
           }
         } else {
           bindPattern(param, fnScope);
@@ -674,7 +780,7 @@ export function extractJs(file: Unit, text: string): void {
       }
     };
 
-    const visitFunction = (node: SyntaxNode, scope: JsScope, explicitOwner?: Node, keepThis = false) => {
+    const scheduleFunction = (node: SyntaxNode, scope: JsScope, explicitOwner?: Node, keepThis = false) => {
       const isArrow = node.type === 'arrow_function';
       const fnName = node.childForFieldName('name')?.text;
       const owner = explicitOwner ?? (fnName ? declaration(node, fnName) : undefined);
@@ -685,18 +791,19 @@ export function extractJs(file: Unit, text: string): void {
         thisBinding: (isArrow || keepThis) ? scope.thisBinding : null,
         names: new Map(),
       };
+      bindTypeParams(node, fnScope);
       if (fnName && (node.type === 'function_expression' || node.type === 'generator_function')) {
         bind(fnScope, fnName, owner ? { target: { member: owner.qualifiedName } } : null);
       }
-      bindParams(node.childForFieldName('parameters') ?? node.childForFieldName('parameter'), fnScope);
       const body = node.childForFieldName('body');
       if (body) {
         if (body.type !== 'statement_block') recordValue(body, fnScope);
-        visit(body, fnScope);
+        pushNode(body, fnScope);
       }
+      bindParams(node.childForFieldName('parameters') ?? node.childForFieldName('parameter'), fnScope);
     };
 
-    const visitClass = (node: SyntaxNode, scope: JsScope) => {
+    const scheduleClass = (node: SyntaxNode, scope: JsScope) => {
       const nameNode = node.childForFieldName('name');
       const clsName = nameNode?.text;
       const owner = clsName ? declaration(node, clsName) : undefined;
@@ -712,18 +819,11 @@ export function extractJs(file: Unit, text: string): void {
         thisBinding: owner ? { target: { member: owner.qualifiedName, method: true } } : null,
         names: new Map(),
       };
+      bindTypeParams(node, classScope);
       if (clsName && node.type === 'class') {
         bind(classScope, clsName, owner ? { target: { member: owner.qualifiedName } } : null);
       }
-      for (const child of node.namedChildren) {
-        if (child?.type === 'class_heritage') {
-          for (const h of child.namedChildren) {
-            if (h?.type === 'extends_clause') visit(h, scope);
-          }
-        }
-      }
       const body = node.childForFieldName('body');
-      if (!body) return;
       const recordField = (name: string, typeNode: SyntaxNode | null, valueNode: SyntaxNode | null) => {
         if (fields.has(name)) { fields.set(name, null); return; }
         if (typeNode) {
@@ -734,51 +834,60 @@ export function extractJs(file: Unit, text: string): void {
           fields.set(name, t ? { type: t } : null);
         }
       };
-      // Pre-scan class fields and constructor parameter properties so methods can
-      // resolve `this.field.method()` regardless of member declaration order.
-      for (const member of body.namedChildren) {
-        if (!member) continue;
-        if (member.type === 'public_field_definition' || member.type === 'field_definition') {
-          const prop = member.childForFieldName('name') ?? member.childForFieldName('property');
-          if (!prop || (prop.type !== 'property_identifier' && prop.type !== 'private_property_identifier')) continue;
-          recordField(prop.text, member.childForFieldName('type'), member.childForFieldName('value'));
-        } else if (member.type === 'method_definition' && member.childForFieldName('name')?.text === 'constructor') {
-          const params = member.childForFieldName('parameters');
-          for (const param of params?.namedChildren ?? []) {
-            if (!param || (param.type !== 'required_parameter' && param.type !== 'optional_parameter')) continue;
-            const isProp = param.namedChildren.some(c => c?.type === 'accessibility_modifier') || hasAnonToken(param, 'readonly');
-            if (!isProp) continue;
-            const pattern = param.childForFieldName('pattern');
-            if (pattern?.type !== 'identifier') continue;
-            recordField(pattern.text, param.childForFieldName('type'), param.childForFieldName('value'));
+      if (body) {
+        for (const member of body.namedChildren) {
+          if (!member) continue;
+          if (member.type === 'public_field_definition' || member.type === 'field_definition') {
+            const prop = member.childForFieldName('name') ?? member.childForFieldName('property');
+            if (!prop || (prop.type !== 'property_identifier' && prop.type !== 'private_property_identifier')) continue;
+            recordField(prop.text, member.childForFieldName('type'), member.childForFieldName('value'));
+          } else if (member.type === 'method_definition' && member.childForFieldName('name')?.text === 'constructor') {
+            const params = member.childForFieldName('parameters');
+            for (const param of params?.namedChildren ?? []) {
+              if (!param || (param.type !== 'required_parameter' && param.type !== 'optional_parameter')) continue;
+              const isProp = param.namedChildren.some(c => c?.type === 'accessibility_modifier') || hasAnonToken(param, 'readonly');
+              if (!isProp) continue;
+              const pattern = param.childForFieldName('pattern');
+              if (pattern?.type !== 'identifier') continue;
+              recordField(pattern.text, param.childForFieldName('type'), param.childForFieldName('value'));
+            }
+          }
+        }
+        const members = body.namedChildren;
+        for (let i = members.length - 1; i >= 0; i--) {
+          const member = members[i];
+          if (!member) continue;
+          if (member.type === 'method_definition') {
+            const mName = member.childForFieldName('name')?.text;
+            const mOwner = mName ? declaration(member, mName) : undefined;
+            scheduleFunction(member, classScope, mOwner, true);
+          } else if (member.type === 'public_field_definition' || member.type === 'field_definition') {
+            const prop = member.childForFieldName('name') ?? member.childForFieldName('property');
+            const fOwner = prop ? declaration(member, prop.text) : undefined;
+            const valueNode = member.childForFieldName('value');
+            if (!valueNode) continue;
+            if (valueNode.type === 'arrow_function' || valueNode.type === 'function_expression' || valueNode.type === 'generator_function') {
+              scheduleFunction(valueNode, classScope, fOwner);
+            } else {
+              const initScope: JsScope = {
+                owner: fOwner ?? classScope.owner,
+                parent: classScope,
+                thisBinding: classScope.thisBinding,
+                names: new Map(),
+              };
+              recordValue(valueNode, initScope);
+              pushNode(valueNode, initScope);
+            }
+          } else {
+            pushNode(member, classScope);
           }
         }
       }
-      for (const member of body.namedChildren) {
-        if (!member) continue;
-        if (member.type === 'method_definition') {
-          const mName = member.childForFieldName('name')?.text;
-          const mOwner = mName ? declaration(member, mName) : undefined;
-          visitFunction(member, classScope, mOwner, true);
-        } else if (member.type === 'public_field_definition' || member.type === 'field_definition') {
-          const prop = member.childForFieldName('name') ?? member.childForFieldName('property');
-          const fOwner = prop ? declaration(member, prop.text) : undefined;
-          const valueNode = member.childForFieldName('value');
-          if (!valueNode) continue;
-          if (valueNode.type === 'arrow_function' || valueNode.type === 'function_expression' || valueNode.type === 'generator_function') {
-            visitFunction(valueNode, classScope, fOwner);
-          } else {
-            const initScope: JsScope = {
-              owner: fOwner ?? classScope.owner,
-              parent: classScope,
-              thisBinding: classScope.thisBinding,
-              names: new Map(),
-            };
-            recordValue(valueNode, initScope);
-            visit(valueNode, initScope);
+      for (const child of node.namedChildren) {
+        if (child?.type === 'class_heritage') {
+          for (const h of child.namedChildren) {
+            if (h?.type === 'extends_clause') pushNode(h, scope);
           }
-        } else {
-          visit(member, classScope);
         }
       }
     };
@@ -804,7 +913,7 @@ export function extractJs(file: Unit, text: string): void {
           file.refs.push({
             fromNodeId: owner.id, referenceKind: 'imports', referenceName: localName,
             line: child.startPosition.row + 1, column: child.startPosition.column,
-            js: { source, imported: 'default', member: '' },
+            js: { source, imported: 'default', member: '', ...(stmtTypeOnly && { fromType: true }) },
           });
         } else if (child.type === 'namespace_import') {
           const id = child.namedChildren.find(c => c?.type === 'identifier');
@@ -827,7 +936,7 @@ export function extractJs(file: Unit, text: string): void {
             file.refs.push({
               fromNodeId: owner.id, referenceKind: 'imports', referenceName: localName,
               line: at.startPosition.row + 1, column: at.startPosition.column,
-              js: { source, imported: origName, member: '' },
+              js: { source, imported: origName, member: '', ...(specTypeOnly && { fromType: true }) },
             });
           }
         }
@@ -854,17 +963,31 @@ export function extractJs(file: Unit, text: string): void {
             const origName = unquoteJsString(origNode);
             if (!origNode || !origName) continue;
             const expName = unquoteJsString(aliasNode) ?? origName;
-            file.reexports.push({ kind: 'named', exportedName: expName, originalName: origName, source });
+            const specTypeOnly = isTypeExport || hasAnonToken(spec, 'type');
+            addExport({
+              exportedName: expName,
+              localName: origName,
+              source,
+              ...(specTypeOnly && { typeOnly: true }),
+            });
+            if (!specTypeOnly) {
+              file.reexports.push({ kind: 'named', exportedName: expName, originalName: origName, source });
+            }
             file.refs.push({
               fromNodeId: fileNode.id, referenceKind: 'imports', referenceName: origName,
               line: origNode.startPosition.row + 1, column: origNode.startPosition.column,
-              js: { source, imported: origName, member: '' },
+              js: { source, imported: origName, member: '', ...(specTypeOnly && { fromType: true }) },
             });
           }
         } else if (nsExport) {
           const id = nsExport.namedChildren.find(c => c?.type === 'identifier');
-          if (id) exports.push({ exportedName: id.text, localName: '*', source, namespace: true });
-        } else {
+          if (id) {
+            addExport({
+              exportedName: id.text, localName: '*', source, namespace: true,
+              ...(isTypeExport && { typeOnly: true }),
+            });
+          }
+        } else if (!isTypeExport) {
           file.reexports.push({ kind: 'wildcard', source });
         }
         return;
@@ -872,10 +995,23 @@ export function extractJs(file: Unit, text: string): void {
 
       const decl = node.childForFieldName('declaration');
       if (decl) {
-        visit(decl, scope);
+        pushNode(decl, scope);
         if (isDefault) {
           const name = decl.childForFieldName('name')?.text;
-          if (name) exports.push({ exportedName: 'default', localName: name });
+          if (name) addExport({ exportedName: 'default', localName: name, ...(isTypeExport && { typeOnly: true }) });
+        } else if (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration') {
+          for (const item of decl.namedChildren) {
+            if (item?.type !== 'variable_declarator') continue;
+            for (const name of collectPatternNames(item.childForFieldName('name'))) {
+              addExport({ exportedName: name, localName: name, ...(isTypeExport && { typeOnly: true }) });
+            }
+          }
+        } else if (decl.type === 'interface_declaration' || decl.type === 'type_alias_declaration') {
+          const name = decl.childForFieldName('name')?.text;
+          if (name) addExport({ exportedName: name, localName: name, typeOnly: true });
+        } else {
+          const name = decl.childForFieldName('name')?.text;
+          if (name) addExport({ exportedName: name, localName: name, ...(isTypeExport && { typeOnly: true }) });
         }
         return;
       }
@@ -891,11 +1027,11 @@ export function extractJs(file: Unit, text: string): void {
             } else if ((unwrapped?.type === 'function_declaration' || unwrapped?.type === 'class_declaration' ||
                 unwrapped?.type === 'function_expression' || unwrapped?.type === 'class') &&
                 unwrapped.childForFieldName('name')) {
-              exports.push({ exportedName: 'default', localName: unwrapped.childForFieldName('name')!.text });
+              addExport({ exportedName: 'default', localName: unwrapped.childForFieldName('name')!.text });
             }
           }
         }
-        visit(value, scope);
+        pushNode(value, scope);
         return;
       }
 
@@ -909,13 +1045,28 @@ export function extractJs(file: Unit, text: string): void {
           if (!origNode || !origName) continue;
           const expName = unquoteJsString(aliasNode) ?? origName;
           const specTypeOnly = isTypeExport || hasAnonToken(spec, 'type');
-          pendingExports.push({ exportedName: expName, localName: origName });
+          pendingExports.push({ exportedName: expName, localName: origName, typeOnly: specTypeOnly });
           if (!specTypeOnly) recordValue(origNode, scope);
         }
       }
     };
 
-    const visitCall = (node: SyntaxNode, scope: JsScope) => {
+    const scheduleCall = (node: SyntaxNode, scope: JsScope) => {
+      const args = node.childForFieldName('arguments');
+      if (args) {
+        if (args.type === 'arguments') {
+          const list = args.namedChildren;
+          for (let i = list.length - 1; i >= 0; i--) {
+            const arg = list[i];
+            if (!arg) continue;
+            if (arg.type !== 'spread_element') recordValue(arg, scope);
+            pushNode(arg, scope);
+          }
+        } else {
+          pushNode(args, scope);
+        }
+      }
+
       const callee = node.childForFieldName('function');
       const unwrapped = unwrapJsExpr(callee);
       const chain = extractJsChain(unwrapped);
@@ -931,7 +1082,7 @@ export function extractJs(file: Unit, text: string): void {
       } else if (unwrapped?.type === 'member_expression') {
         const obj = unwrapJsExpr(unwrapped.childForFieldName('object'));
         const prop = unwrapped.childForFieldName('property');
-        if (obj) visit(obj, scope);
+        if (obj) pushNode(obj, scope);
         if (prop && (prop.type === 'property_identifier' || prop.type === 'private_property_identifier')) {
           const castType = obj?.type === 'as_expression'
             ? extractJsTypeName(obj.childForFieldName('type') ?? obj.namedChild(1))
@@ -955,24 +1106,21 @@ export function extractJs(file: Unit, text: string): void {
           }
         }
       } else if (unwrapped) {
-        visit(unwrapped, scope);
-      }
-
-      const args = node.childForFieldName('arguments');
-      if (args) {
-        if (args.type === 'arguments') {
-          for (const arg of args.namedChildren) {
-            if (!arg) continue;
-            if (arg.type !== 'spread_element') recordValue(arg, scope);
-            visit(arg, scope);
-          }
-        } else {
-          visit(args, scope);
-        }
+        pushNode(unwrapped, scope);
       }
     };
 
-    const visitNew = (node: SyntaxNode, scope: JsScope) => {
+    const scheduleNew = (node: SyntaxNode, scope: JsScope) => {
+      const args = node.childForFieldName('arguments');
+      if (args) {
+        const list = args.namedChildren;
+        for (let i = list.length - 1; i >= 0; i--) {
+          const arg = list[i];
+          if (!arg) continue;
+          if (arg.type !== 'spread_element') recordValue(arg, scope);
+          pushNode(arg, scope);
+        }
+      }
       const ctor = node.childForFieldName('constructor');
       const chain = extractJsChain(ctor);
       if (chain) {
@@ -985,64 +1133,60 @@ export function extractJs(file: Unit, text: string): void {
           column: chain.leaf.startPosition.column,
         });
       } else if (ctor) {
-        visit(ctor, scope);
-      }
-      const args = node.childForFieldName('arguments');
-      if (args) {
-        for (const arg of args.namedChildren) {
-          if (!arg) continue;
-          if (arg.type !== 'spread_element') recordValue(arg, scope);
-          visit(arg, scope);
-        }
+        pushNode(ctor, scope);
       }
     };
 
-    const visit = (node: SyntaxNode, scope: JsScope): void => {
+    pushNode(tree.rootNode, rootScope);
+    while (work.length) {
+      const { node, scope } = work.pop()!;
       const kind = node.type;
-      if (JS_SKIP_TYPES.has(kind)) return;
+      if (JS_SKIP_TYPES.has(kind)) continue;
 
       switch (kind) {
         case 'import_statement':
           visitImport(node, scope);
-          return;
+          break;
         case 'export_statement':
           visitExport(node, scope);
-          return;
+          break;
         case 'function_declaration':
         case 'generator_function_declaration': {
           const fnName = node.childForFieldName('name')?.text;
           const owner = fnName ? declaration(node, fnName) : undefined;
           if (fnName) bind(scope, fnName, owner ? { target: { member: owner.qualifiedName } } : null);
-          visitFunction(node, scope, owner);
-          return;
+          scheduleFunction(node, scope, owner);
+          break;
         }
         case 'arrow_function':
         case 'function_expression':
         case 'generator_function':
-          visitFunction(node, scope);
-          return;
+          scheduleFunction(node, scope);
+          break;
         case 'class_declaration':
         case 'abstract_class_declaration':
         case 'class':
-          visitClass(node, scope);
-          return;
+          scheduleClass(node, scope);
+          break;
         case 'interface_declaration':
         case 'type_alias_declaration': {
           const name = node.childForFieldName('name')?.text;
           const owner = name ? declaration(node, name) : undefined;
           if (name) bind(scope, name, owner ? { target: { member: owner.qualifiedName }, typeOnly: true } : null);
-          return;
+          break;
         }
         case 'enum_declaration': {
           const name = node.childForFieldName('name')?.text;
           const owner = name ? declaration(node, name) : undefined;
           if (name) bind(scope, name, owner ? { target: { member: owner.qualifiedName } } : null);
-          return;
+          break;
         }
         case 'lexical_declaration':
         case 'variable_declaration': {
           const targetScope = kind === 'variable_declaration' ? varScope(scope) : scope;
-          for (const decl of node.namedChildren) {
+          const decls = node.namedChildren;
+          for (let i = decls.length - 1; i >= 0; i--) {
+            const decl = decls[i];
             if (decl?.type !== 'variable_declarator') continue;
             const nameNode = decl.childForFieldName('name');
             const typeNode = decl.childForFieldName('type');
@@ -1053,7 +1197,7 @@ export function extractJs(file: Unit, text: string): void {
               if (valueNode && (valueNode.type === 'arrow_function' || valueNode.type === 'function_expression' || valueNode.type === 'generator_function')) {
                 const fnOwner = declaration(valueNode, varName);
                 bind(targetScope, varName, fnOwner ? { target: { member: fnOwner.qualifiedName } } : null);
-                visitFunction(valueNode, scope, fnOwner);
+                scheduleFunction(valueNode, scope, fnOwner);
               } else {
                 const owner = declaration(decl, varName);
                 const target = owner ? { member: owner.qualifiedName } : undefined;
@@ -1067,185 +1211,230 @@ export function extractJs(file: Unit, text: string): void {
                 if (valueNode) {
                   const initScope = owner ? { owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() } : scope;
                   recordValue(valueNode, initScope);
-                  visit(valueNode, initScope);
+                  pushNode(valueNode, initScope);
                 }
               }
             } else {
+              if (valueNode) pushNode(valueNode, scope);
               bindPattern(nameNode, targetScope);
-              if (valueNode) visit(valueNode, scope);
             }
           }
-          return;
+          break;
         }
         case 'statement_block': {
           const blockScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
-          for (const child of node.namedChildren) if (child) visit(child, blockScope);
-          return;
+          pushChildren(node.namedChildren, blockScope);
+          break;
         }
+        case 'switch_body': {
+          // Per JS/TS spec, all `case`/`default` clauses share one switch-block lexical scope.
+          const switchScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
+          pushChildren(node.namedChildren, switchScope);
+          break;
+        }
+        case 'switch_case':
+        case 'switch_default':
+          pushChildren(node.namedChildren, scope);
+          break;
         case 'for_statement': {
           const loopScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
-          for (const child of node.namedChildren) if (child) visit(child, loopScope);
-          return;
+          pushChildren(node.namedChildren, loopScope);
+          break;
         }
         case 'for_in_statement': {
           const loopScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
           const left = node.childForFieldName('left');
           const right = node.childForFieldName('right');
           const body = node.childForFieldName('body');
-          if (right) visit(right, scope);
+          pushNode(body, loopScope);
           if (left) {
             if (hasAnonToken(node, 'const') || hasAnonToken(node, 'let')) bindPattern(left, loopScope);
             else if (hasAnonToken(node, 'var')) bindPattern(left, varScope(scope));
             else if (left.type === 'identifier' || left.type === 'object_pattern' || left.type === 'array_pattern') {
               downgradePattern(left, scope);
-            } else visit(left, loopScope);
+            } else pushNode(left, loopScope);
           }
-          if (body) visit(body, loopScope);
-          return;
+          pushNode(right, scope);
+          break;
         }
         case 'catch_clause': {
           const catchScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
+          pushNode(node.childForFieldName('body'), catchScope);
           bindPattern(node.childForFieldName('parameter'), catchScope);
-          const body = node.childForFieldName('body');
-          if (body) visit(body, catchScope);
-          return;
-        }
-        case 'switch_case':
-        case 'switch_default': {
-          const caseScope: JsScope = { owner: scope.owner, parent: scope, thisBinding: scope.thisBinding, names: new Map() };
-          for (const child of node.namedChildren) if (child) visit(child, caseScope);
-          return;
+          break;
         }
         case 'call_expression':
-          visitCall(node, scope);
-          return;
+          scheduleCall(node, scope);
+          break;
         case 'new_expression':
-          visitNew(node, scope);
-          return;
+          scheduleNew(node, scope);
+          break;
+        case 'update_expression': {
+          const arg = node.childForFieldName('argument');
+          if (arg?.type === 'identifier') queueDowngrade(scope, arg.text, null);
+          else if (arg) pushNode(arg, scope);
+          break;
+        }
         case 'assignment_expression':
         case 'augmented_assignment_expression': {
           const left = node.childForFieldName('left');
           const right = node.childForFieldName('right');
           const assignRight = kind === 'assignment_expression' ? right : null;
+          if (right) {
+            if (kind === 'assignment_expression') recordValue(right, scope);
+            pushNode(right, scope);
+          }
           if (left?.type === 'identifier') {
-            downgrade(scope, left.text, assignRight);
+            queueDowngrade(scope, left.text, assignRight);
           } else if (left?.type === 'object_pattern' || left?.type === 'array_pattern') {
             downgradePattern(left, scope);
           } else if (left?.type === 'member_expression' && unwrapJsExpr(left.childForFieldName('object'))?.type === 'this') {
             const prop = left.childForFieldName('property');
-            if (prop) downgradeField(scope, prop.text, assignRight);
+            if (prop) queueFieldDowngrade(scope, prop.text, assignRight);
           } else if (left) {
-            visit(left, scope);
+            pushNode(left, scope);
           }
-          if (right) {
-            if (kind === 'assignment_expression') recordValue(right, scope);
-            visit(right, scope);
-          }
-          return;
+          break;
         }
         case 'pair': {
           const key = node.childForFieldName('key');
           const value = node.childForFieldName('value');
-          if (key?.type === 'computed_property_name') visit(key, scope);
-          if (!value) return;
-          if (value.type === 'arrow_function' || value.type === 'function_expression' || value.type === 'generator_function') {
-            const keyName = unquoteJsString(key);
-            const fnOwner = keyName ? declaration(value, keyName) : undefined;
-            visitFunction(value, scope, fnOwner);
-          } else {
-            recordValue(value, scope);
-            visit(value, scope);
+          if (value) {
+            if (value.type === 'arrow_function' || value.type === 'function_expression' || value.type === 'generator_function') {
+              const keyName = unquoteJsString(key);
+              const fnOwner = keyName ? declaration(value, keyName) : undefined;
+              scheduleFunction(value, scope, fnOwner);
+            } else {
+              recordValue(value, scope);
+              pushNode(value, scope);
+            }
           }
-          return;
+          if (key?.type === 'computed_property_name') pushNode(key, scope);
+          break;
         }
         case 'shorthand_property_identifier':
           recordValue(node, scope);
-          return;
+          break;
         case 'method_definition': {
-          // Object-literal method (class methods are handled in visitClass).
+          // Object-literal method (class methods are handled in scheduleClass).
           const mName = node.childForFieldName('name')?.text;
           const mOwner = mName ? declaration(node, mName) : undefined;
-          visitFunction(node, scope, mOwner, false);
-          return;
+          scheduleFunction(node, scope, mOwner, false);
+          break;
         }
-        case 'array':
-          for (const child of node.namedChildren) {
+        case 'array': {
+          const children = node.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
             if (!child) continue;
             if (child.type !== 'spread_element') recordValue(child, scope);
-            visit(child, scope);
+            pushNode(child, scope);
           }
-          return;
-        case 'return_statement':
-          for (const child of node.namedChildren) {
+          break;
+        }
+        case 'return_statement': {
+          const children = node.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
             if (!child) continue;
             recordValue(child, scope);
-            visit(child, scope);
+            pushNode(child, scope);
           }
-          return;
+          break;
+        }
         case 'as_expression':
         case 'satisfies_expression':
-          if (node.firstNamedChild) visit(node.firstNamedChild, scope);
-          return;
-        case 'type_assertion': {
-          const expr = node.namedChild(1);
-          if (expr) visit(expr, scope);
-          return;
-        }
+          pushNode(node.firstNamedChild, scope);
+          break;
+        case 'type_assertion':
+          pushNode(node.namedChild(1), scope);
+          break;
         case 'jsx_closing_element':
-          return;
+          break;
         case 'jsx_opening_element':
         case 'jsx_self_closing_element': {
           const tag = node.childForFieldName('name');
           if (tag && (tag.type === 'member_expression' || (tag.type === 'identifier' && /^[A-Z]/.test(tag.text)))) {
             recordValue(tag, scope);
           }
-          for (const child of node.namedChildren) {
+          const children = node.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
             if (!child || child.id === tag?.id || child.type === 'type_arguments') continue;
-            visit(child, scope);
+            pushNode(child, scope);
           }
-          return;
+          break;
         }
-        case 'jsx_attribute':
-          for (const child of node.namedChildren) {
-            if (child?.type === 'jsx_expression') visit(child, scope);
+        case 'jsx_attribute': {
+          const children = node.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
+            if (child?.type === 'jsx_expression') pushNode(child, scope);
           }
-          return;
-        case 'jsx_expression':
-          for (const child of node.namedChildren) {
+          break;
+        }
+        case 'jsx_expression': {
+          const children = node.namedChildren;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
             if (!child) continue;
             if (child.type !== 'spread_element') recordValue(child, scope);
-            visit(child, scope);
+            pushNode(child, scope);
           }
-          return;
-        default:
-          for (const child of node.namedChildren) if (child) visit(child, scope);
-      }
-    };
-
-    visit(tree.rootNode, rootScope);
-
-    // Finalize local export aliases (`export { run as start }`, `export default run`)
-    // now that all module-level imports and declarations are collected.
-    for (const { exportedName, localName } of pendingExports) {
-      const binding = rootScope.names.get(localName);
-      if (binding?.target?.source) {
-        if (binding.target.imported === '*') {
-          exports.push({ exportedName, localName: '*', source: binding.target.source, namespace: true });
-        } else if (binding.target.imported) {
-          exports.push({ exportedName, localName: binding.target.imported, source: binding.target.source });
+          break;
         }
-      } else {
-        exports.push({ exportedName, localName: binding?.target?.member ?? localName });
+        default:
+          pushChildren(node.namedChildren, scope);
       }
     }
 
-    // Resolve all collected call, instantiation and value sites once all scopes
-    // and declarations are complete (handles forward declarations & shadowing).
+    // Apply all deferred writes/reassignments AFTER every lexical declaration is
+    // registered so hoisted/closure writes reliably invalidate outer receiver types.
+    for (const item of pendingDowngrades) applyDowngrade(item.scope, item.name, item.rightType);
+    for (const item of pendingFieldDowngrades) applyFieldDowngrade(item.scope, item.prop, item.rightType);
+
+    // Finalize local export aliases (`export { run as start }`, `export default run`,
+    // `export type { cmd }`) once all module-level imports and declarations are collected.
+    for (const { exportedName, localName, typeOnly: itemTypeOnly } of pendingExports) {
+      const binding = rootScope.names.get(localName);
+      const isTypeOnly = Boolean(itemTypeOnly || binding?.typeOnly);
+      if (binding?.target?.source) {
+        if (binding.target.imported === '*') {
+          addExport({
+            exportedName, localName: '*', source: binding.target.source, namespace: true,
+            ...(isTypeOnly && { typeOnly: true }),
+          });
+        } else if (binding.target.imported) {
+          addExport({
+            exportedName, localName: binding.target.imported, source: binding.target.source,
+            ...(isTypeOnly && { typeOnly: true }),
+          });
+        }
+      } else {
+        addExport({
+          exportedName, localName: binding?.target?.member ?? localName,
+          ...(isTypeOnly && { typeOnly: true }),
+        });
+      }
+    }
+
+    // Drop spannercg type-annotation refs whose head name is shadowed by an owner's own type parameter.
+    if (shadowedTypesByOwner.size) {
+      file.refs = file.refs.filter(r => {
+        if (r.referenceKind !== 'references') return true;
+        const shadowed = shadowedTypesByOwner.get(r.fromNodeId);
+        return !shadowed?.has(r.referenceName.split('.', 1)[0]);
+      });
+    }
+
+    // Resolve all collected call, instantiation and value sites once all scopes,
+    // declarations, and reassignment downgrades are complete, in source order.
+    sites.sort((a, b) => (a.line - b.line) || (a.column - b.column));
     for (const site of sites) {
       let js: JsTarget | undefined;
       if (site.castType && site.castMember) {
         const base = jsName(site.scope, site.castType.split('.'), true);
-        if (base) js = attachJsMember(base, site.castMember, true);
+        if (base) js = { ...attachJsMember(base, site.castMember, true), fromType: true };
       } else if (site.parts) {
         js = jsName(site.scope, site.parts);
       }

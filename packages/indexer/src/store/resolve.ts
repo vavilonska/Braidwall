@@ -64,33 +64,41 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
     getReExports: p => read(p)?.reexports ?? [],
   };
 
-  // TypeScript commonly emits a .js/.mjs/.cjs/.jsx specifier for a checked-in
-  // .ts/.tsx/.mts/.cts file. Probe all candidates through the virtual file set
-  // so both positive and negative reads trigger incremental invalidation.
-  const jsExtensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
-    '/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
+  // TypeScript Bundler/NodeNext resolution maps .js/.jsx/.mjs/.cjs specifiers to
+  // .ts/.tsx/.d.ts/.mts/.cts sources BEFORE falling back to JS. Probing in strict
+  // precedence order records negative reads for every higher-priority candidate so
+  // adding x.ts later reliably invalidates callers previously bound to x.js.
+  const jsExtensions = ['.ts', '.tsx', '.d.ts', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
+    '/index.ts', '/index.tsx', '/index.d.ts', '/index.js', '/index.jsx'];
   const probeRelativeJs = (specifier: string, fromPath: string): string | null => {
     const base = resolve(dirname(resolve(virtualRoot, fromPath)), specifier);
     const rel = relative(virtualRoot, base).replaceAll('\\', '/');
     if (rel.startsWith('..') || rel.startsWith('/')) return null;
     const prefix = rel ? rel : '';
-    const candidates: string[] = [];
+    const raw: string[] = [];
     if (/\.js$/i.test(rel)) {
-      candidates.push(rel, rel.slice(0, -3) + '.ts', rel.slice(0, -3) + '.tsx');
+      const stem = rel.slice(0, -3);
+      raw.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.d.ts`, rel, `${stem}.jsx`);
     } else if (/\.jsx$/i.test(rel)) {
-      candidates.push(rel, rel.slice(0, -4) + '.tsx');
+      const stem = rel.slice(0, -4);
+      raw.push(`${stem}.tsx`, `${stem}.ts`, `${stem}.d.ts`, rel, `${stem}.js`);
     } else if (/\.mjs$/i.test(rel)) {
-      candidates.push(rel, rel.slice(0, -4) + '.mts', rel.slice(0, -4) + '.mtsx');
+      const stem = rel.slice(0, -4);
+      raw.push(`${stem}.mts`, `${stem}.mtsx`, `${stem}.d.mts`, rel);
     } else if (/\.cjs$/i.test(rel)) {
-      candidates.push(rel, rel.slice(0, -4) + '.cts', rel.slice(0, -4) + '.ctsx');
+      const stem = rel.slice(0, -4);
+      raw.push(`${stem}.cts`, `${stem}.ctsx`, `${stem}.d.cts`, rel);
     } else {
-      if (prefix) candidates.push(prefix);
+      if (prefix) raw.push(prefix);
       for (const ext of jsExtensions) {
-        if (!prefix && ext.startsWith('/')) candidates.push(ext.slice(1));
-        else if (prefix) candidates.push(prefix + ext);
+        if (!prefix && ext.startsWith('/')) raw.push(ext.slice(1));
+        else if (prefix) raw.push(prefix + ext);
       }
     }
-    for (const candidate of candidates) {
+    const tried = new Set<string>();
+    for (const candidate of raw) {
+      if (tried.has(candidate)) continue;
+      tried.add(candidate);
       if (read(candidate)) return candidate;
     }
     return null;
@@ -116,6 +124,9 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
     return { target, source };
   };
   const isJs = isJsLanguage(file.language);
+  // Only units upgraded/extracted by v2 carry explicit `exports`; unmigrated v1
+  // units keep legacy resolution so read-only opens or failed upgrades never drop edges.
+  const isLexicalJs = isJs && file.exports !== undefined;
   const imports: ImportMapping[] = [];
   const modules = new Set<string>();
   for (const node of file.nodes) if (node.kind === 'import') modules.add(node.name);
@@ -128,13 +139,13 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
   for (const mapping of file.imports) {
     const { target, source } = module(mapping.source);
     imports.push(source === mapping.source ? mapping : { ...mapping, source });
-    if (target && file.language !== 'python' && !isJs && !modules.has(mapping.source)) {
+    if (target && file.language !== 'python' && !isLexicalJs && !modules.has(mapping.source)) {
       add({ source: file.nodes[0].id, target: graph.units.get(target)!.nodes[0].id, kind: 'imports', evidence: 'name' });
     }
   }
   for (const exp of file.reexports) {
     const { target, source } = module(exp.source);
-    if (target && !isJs) add({ source: file.nodes[0].id, target: graph.units.get(target)!.nodes[0].id, kind: 'imports', evidence: 'ast' });
+    if (target && !isLexicalJs) add({ source: file.nodes[0].id, target: graph.units.get(target)!.nodes[0].id, kind: 'imports', evidence: 'ast' });
     if (exp.kind === 'named') imports.push({ localName: exp.originalName, exportedName: exp.originalName,
       isDefault: exp.originalName === 'default', isNamespace: false, source });
   }
@@ -171,9 +182,21 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
   }
 
   const MAX_REEXPORT_DEPTH = 8;
+  const MAX_REEXPORT_STEPS = 128;
   const MEMBER_CONTAINERS = new Set(['class', 'interface', 'enum', 'namespace']);
+  const TYPE_ONLY_KINDS = new Set(['interface', 'type', 'type_alias']);
 
-  function resolveJsMember(sym: Node, member: string, method?: boolean): Node | undefined {
+  type ExportOutcome = Node | null | 'ambiguous';
+  interface ExportWalkState {
+    steps: number;
+    truncated: boolean;
+    cycleHits: number;
+    memo: Map<string, ExportOutcome>;
+    active: Set<string>;
+  }
+
+  function resolveJsMember(sym: Node, member: string, method?: boolean, allowType = false): Node | undefined {
+    if (!allowType && TYPE_ONLY_KINDS.has(sym.kind)) return undefined;
     if (!member) return method && sym.kind !== 'method' ? undefined : sym;
     if (!MEMBER_CONTAINERS.has(sym.kind)) return undefined;
     const hit = declaredIn(sym.filePath, `${sym.qualifiedName}::${member}`);
@@ -183,101 +206,151 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
 
   function resolveJsExport(
     filePath: string, exportName: string, member: string, method: boolean | undefined,
-    visited: Set<string>, depth: number,
-  ): Node | undefined {
-    if (depth > MAX_REEXPORT_DEPTH) return undefined;
+    allowType: boolean, state: ExportWalkState, depth: number,
+  ): ExportOutcome {
+    const memoKey = `${filePath}\0${exportName}\0${member}\0${method ? 1 : 0}\0${allowType ? 1 : 0}`;
+    const cached = state.memo.get(memoKey);
+    if (cached !== undefined) return cached;
     const visitKey = `${filePath}\0${exportName}`;
-    if (visited.has(visitKey)) return undefined;
-    visited.add(visitKey);
+    if (state.active.has(visitKey)) {
+      state.cycleHits++;
+      return null;
+    }
+    if (depth > MAX_REEXPORT_DEPTH || state.steps >= MAX_REEXPORT_STEPS) {
+      state.truncated = true;
+      return null;
+    }
+    state.steps++;
+    state.active.add(visitKey);
+    const truncatedBefore = state.truncated;
+    const cyclesBefore = state.cycleHits;
+    let outcome: ExportOutcome = null;
+    try {
+      const unit = read(filePath);
+      if (!unit) return null;
 
-    const unit = read(filePath);
-    if (!unit) return undefined;
-
-    // 1. Explicit local export aliases, default exports, and `export * as ns from ...`.
-    for (const exp of unit.exports ?? []) {
-      if (exp.exportedName !== exportName) continue;
-      if (exp.source) {
-        const next = module(exp.source, filePath, unit.language).target;
-        if (!next) return undefined;
-        if (exp.namespace) {
-          if (!member) return read(next)?.nodes[0];
-          const sep = member.indexOf('::');
-          const head = sep < 0 ? member : member.slice(0, sep);
-          const rest = sep < 0 ? '' : member.slice(sep + 2);
-          return resolveJsExport(next, head, rest, rest ? method : undefined, visited, depth + 1);
+      if (unit.exports !== undefined) {
+        // v2 JS/TS files enumerate every explicit local, default, named re-export,
+        // and namespace re-export. Matching any explicit export entry (even if type-only
+        // or missing its target) strictly blocks falling through to `export *`.
+        const explicit = unit.exports.filter(exp => exp.exportedName === exportName);
+        if (explicit.length) {
+          let matched: Node | null = null;
+          for (const exp of explicit) {
+            if (exp.typeOnly && !allowType) continue;
+            let hit: ExportOutcome = null;
+            if (exp.source) {
+              const next = module(exp.source, filePath, unit.language).target;
+              if (!next) continue;
+              if (exp.namespace) {
+                if (!member) hit = read(next)?.nodes[0] ?? null;
+                else {
+                  const sep = member.indexOf('::');
+                  const head = sep < 0 ? member : member.slice(0, sep);
+                  const rest = sep < 0 ? '' : member.slice(sep + 2);
+                  hit = resolveJsExport(next, head, rest, rest ? method : undefined, allowType, state, depth + 1);
+                }
+              } else {
+                hit = resolveJsExport(next, exp.localName, member, method, allowType, state, depth + 1);
+              }
+            } else {
+              const sym = declaredIn(filePath, exp.localName);
+              hit = sym ? resolveJsMember(sym, member, method, allowType) ?? null : null;
+            }
+            if (hit === 'ambiguous') return outcome = 'ambiguous';
+            if (hit) {
+              if (matched && matched.id !== hit.id) return outcome = 'ambiguous';
+              matched = hit;
+            }
+          }
+          return outcome = matched;
         }
-        return resolveJsExport(next, exp.localName, member, method, visited, depth + 1);
+      } else {
+        // Non-JS target (e.g., SFC component) or unmigrated v1 unit without `exports`.
+        if (exportName === 'default') {
+          const direct = unit.nodes.find(n => n.kind === 'component') ??
+            unit.nodes.find(n => n.isExported && (n.kind === 'function' || n.kind === 'class'));
+          if (direct) return outcome = resolveJsMember(direct, member, method, allowType) ?? null;
+        } else {
+          const leaf = exportName.slice(exportName.lastIndexOf(':') + 1);
+          let found: Node | undefined;
+          let ambiguous = false;
+          for (const n of graph.byName.get(leaf) ?? []) {
+            if (n.filePath !== filePath || n.qualifiedName !== exportName || !n.isExported ||
+                n.kind === 'import' || n.kind === 'file') continue;
+            if (found) { ambiguous = true; break; }
+            found = n;
+          }
+          if (ambiguous) return outcome = 'ambiguous';
+          if (found) return outcome = resolveJsMember(found, member, method, allowType) ?? null;
+        }
+        let hasNamed = false;
+        let matched: Node | null = null;
+        for (const rex of unit.reexports) {
+          if (rex.kind !== 'named' || rex.exportedName !== exportName) continue;
+          hasNamed = true;
+          const next = module(rex.source, filePath, unit.language).target;
+          if (!next) continue;
+          const hit = resolveJsExport(next, rex.originalName, member, method, allowType, state, depth + 1);
+          if (hit === 'ambiguous') return outcome = 'ambiguous';
+          if (hit) {
+            if (matched && matched.id !== hit.id) return outcome = 'ambiguous';
+            matched = hit;
+          }
+        }
+        if (hasNamed) return outcome = matched;
       }
-      const sym = declaredIn(filePath, exp.localName);
-      return sym ? resolveJsMember(sym, member, method) : undefined;
-    }
 
-    // 2. Direct exported declarations in this file.
-    if (exportName === 'default') {
-      // JS/TS files record explicit `export default` entries in `unit.exports`.
-      // Fall back only for non-JS targets (e.g. SFC components) without `exports`.
-      if (unit.exports === undefined) {
-        const direct = unit.nodes.find(n => n.kind === 'component') ??
-          unit.nodes.find(n => n.isExported && (n.kind === 'function' || n.kind === 'class'));
-        if (direct) return resolveJsMember(direct, member, method);
+      // Wildcard re-exports (`export * from './other.js'`). Per ESM, `export *` never forwards `default`.
+      if (exportName !== 'default') {
+        let matched: Node | null = null;
+        for (const rex of unit.reexports) {
+          if (rex.kind !== 'wildcard') continue;
+          const next = module(rex.source, filePath, unit.language).target;
+          if (!next) continue;
+          const hit = resolveJsExport(next, exportName, member, method, allowType, state, depth + 1);
+          if (hit === 'ambiguous') return outcome = 'ambiguous';
+          if (hit) {
+            if (matched && matched.id !== hit.id) return outcome = 'ambiguous';
+            matched = hit;
+          }
+        }
+        return outcome = matched;
       }
-    } else {
-      const leaf = exportName.slice(exportName.lastIndexOf(':') + 1);
-      let found: Node | undefined;
-      let ambiguous = false;
-      for (const n of graph.byName.get(leaf) ?? []) {
-        if (n.filePath !== filePath || n.qualifiedName !== exportName || !n.isExported ||
-            n.kind === 'import' || n.kind === 'file') continue;
-        if (found) { ambiguous = true; break; }
-        found = n;
-      }
-      if (!ambiguous && found) return resolveJsMember(found, member, method);
-    }
-
-    // 3. Explicit named re-exports (`export { a as b } from './other.js'`).
-    for (const rex of unit.reexports) {
-      if (rex.kind === 'named' && rex.exportedName === exportName) {
-        const next = module(rex.source, filePath, unit.language).target;
-        if (!next) continue;
-        const hit = resolveJsExport(next, rex.originalName, member, method, visited, depth + 1);
-        if (hit) return hit;
+      return outcome = null;
+    } finally {
+      state.active.delete(visitKey);
+      // Cache only complete, non-truncated, cycle-free subtree results.
+      if (state.truncated === truncatedBefore && state.cycleHits === cyclesBefore) {
+        state.memo.set(memoKey, outcome);
       }
     }
-
-    // 4. Wildcard re-exports (`export * from './other.js'`). Per ESM, `export *` never forwards `default`.
-    if (exportName !== 'default') {
-      let matched: Node | undefined;
-      for (const rex of unit.reexports) {
-        if (rex.kind !== 'wildcard') continue;
-        const next = module(rex.source, filePath, unit.language).target;
-        if (!next) continue;
-        const hit = resolveJsExport(next, exportName, member, method, new Set(visited), depth + 1);
-        if (!hit) continue;
-        if (matched && matched.id !== hit.id) return undefined;
-        matched = hit;
-      }
-      if (matched) return matched;
-    }
-    return undefined;
   }
 
-  function jsTarget({ source, imported, member, method }: JsTarget): Node | undefined {
+  function jsTarget({ source, imported, member, method, fromType }: JsTarget, allowType = Boolean(fromType)): Node | undefined {
     if (!source) {
       const hit = declaredIn(path, member);
       if (!hit) return undefined;
+      if (!allowType && TYPE_ONLY_KINDS.has(hit.kind)) return undefined;
       return method && hit.kind !== 'method' ? undefined : hit;
     }
     const entry = module(source, path, file.language).target;
     if (!entry) return undefined;
     if (!imported && !member) return read(entry)?.nodes[0];
+    const state: ExportWalkState = { steps: 0, truncated: false, cycleHits: 0, memo: new Map(), active: new Set() };
+    let res: ExportOutcome;
     if (!imported || imported === '*') {
       if (!member) return read(entry)?.nodes[0];
       const sep = member.indexOf('::');
       const head = sep < 0 ? member : member.slice(0, sep);
       const rest = sep < 0 ? '' : member.slice(sep + 2);
-      return resolveJsExport(entry, head, rest, rest ? method : undefined, new Set(), 0);
+      res = resolveJsExport(entry, head, rest, rest ? method : undefined, allowType, state, 0);
+    } else {
+      res = resolveJsExport(entry, imported, member, method, allowType, state, 0);
     }
-    return resolveJsExport(entry, imported, member, method, new Set(), 0);
+    // Never return a partial hit when wildcard/barrel exploration hit the work budget.
+    if (state.truncated || res === 'ambiguous' || !res) return undefined;
+    return res;
   }
 
   function lookup(ref: UnresolvedRef): Node | undefined {
@@ -337,9 +410,10 @@ function link(graph: Catalog, path: string, file: Unit, source: (path: string) =
       add({ source, target: target.id, kind, line: site.line, evidence: 'ast' });
       continue;
     }
-    if (isJs && (site.referenceKind === 'calls' || site.referenceKind === 'instantiates' ||
+    if (isLexicalJs && (site.referenceKind === 'calls' || site.referenceKind === 'instantiates' ||
         site.referenceKind === 'function_ref' || site.referenceKind === 'imports')) {
-      const target = site.js && jsTarget(site.js);
+      const allowType = site.referenceKind === 'imports' || Boolean(site.js?.fromType);
+      const target = site.js && jsTarget(site.js, allowType);
       if (!target) continue;
       let source = site.fromNodeId;
       if (site.referenceKind === 'imports') {

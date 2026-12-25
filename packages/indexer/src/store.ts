@@ -46,9 +46,9 @@ export class GraphStore {
       this.content = this.db.prepare(`SELECT body FROM files WHERE ${visible} AND path = ?`);
       const latest = this.db.prepare('SELECT * FROM revisions ORDER BY seq DESC LIMIT 1').get();
       if (latest) {
+        this.version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
         this.generation = Number(latest.seq);
         this.head = this.load(latest as unknown as Revision);
-        this.version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
       } else {
         this.db.exec(`PRAGMA user_version=${schemaVersion}`);
         this.version = schemaVersion;
@@ -72,14 +72,32 @@ export class GraphStore {
       ? ['python', 'typescript', 'tsx', 'javascript', 'jsx']
       : ['typescript', 'tsx', 'javascript', 'jsx'];
     const placeholders = languages.map(() => '?').join(',');
-    const rows = this.db.prepare(
+    const preRows = this.db.prepare(
       `SELECT rowid, json_extract(analysis, '$.language') AS language FROM files WHERE json_extract(analysis, '$.language') IN (${placeholders})`
     ).all(...languages) as { rowid: number | bigint; language: Language }[];
-    if (rows.length) await prepare(new Set(rows.map(row => row.language)));
+    if (preRows.length) await prepare(new Set(preRows.map(row => row.language)));
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const dbVersion = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
       const latest = this.db.prepare('SELECT * FROM revisions ORDER BY seq DESC LIMIT 1').get();
+      if (dbVersion >= schemaVersion) {
+        this.db.exec('COMMIT');
+        this.version = dbVersion;
+        if (latest) {
+          this.generation = Number(latest.seq);
+          this.head = this.load(latest as unknown as Revision);
+          this.historical = undefined;
+        }
+        return;
+      }
       if (latest?.seq !== this.generation) throw new IndexError(409, 'Code index changed during upgrade');
+      const liveLangs: Language[] = dbVersion === 0
+        ? ['python', 'typescript', 'tsx', 'javascript', 'jsx']
+        : ['typescript', 'tsx', 'javascript', 'jsx'];
+      const livePlaceholders = liveLangs.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT rowid, json_extract(analysis, '$.language') AS language FROM files WHERE json_extract(analysis, '$.language') IN (${livePlaceholders})`
+      ).all(...liveLangs) as { rowid: number | bigint; language: Language }[];
       let head = this.head;
       if (rows.length) {
         const read = this.db.prepare('SELECT analysis, body FROM files WHERE rowid=?');

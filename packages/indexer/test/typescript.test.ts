@@ -693,3 +693,222 @@ test('indexer service restart automatically upgrades v1 TS indexes without repla
   assert.equal(again.current()?.indexedAt, edition.indexedAt);
   again.close();
 });
+
+test('deeply nested historical TS (2600 parens) indexes and upgrades without stack overflow, and unmigrated v1 preserves edges', async t => {
+  const f = fixture(t);
+  const deep = `export function deep() {\n  return ${'('.repeat(2600)}1${')'.repeat(2600)};\n}\n`;
+  // Rev A includes deeply nested file + normal call; Rev B deletes deeply nested file (retained history interval).
+  const revA = await f.store.index('a', new Map([
+    ['deep.ts', deep],
+    ['mod.ts', 'export function greet() { return 1; }\n'],
+    ['app.ts', "import { greet } from './mod.js';\nexport function main() { return greet(); }\n"],
+  ]));
+  assert.deepEqual(edges(revA, 'app.ts', 'main'), [
+    ['calls', 2, 'mod.ts', 'greet', 1, 'ast'],
+  ]);
+  await f.store.index('b', new Map([['deep.ts', null]]));
+
+  // Simulate a real legacy v1 row on app.ts (no `exports`, legacy `calls` ref without `js`).
+  f.store.close();
+  const dbPath = join(f.root, 'graph.sqlite');
+  const db = new DatabaseSync(dbPath);
+  const appRow = db.prepare(`SELECT analysis FROM files WHERE path='app.ts'`).get()!;
+  const appUnit = JSON.parse(String(appRow.analysis));
+  delete appUnit.exports;
+  appUnit.refs = appUnit.refs.map((r: Record<string, unknown>) => {
+    const copy = { ...r };
+    delete copy.js;
+    return copy;
+  });
+  db.prepare(`UPDATE files SET analysis=? WHERE path='app.ts'`).run(JSON.stringify(appUnit));
+  db.exec('PRAGMA user_version=1');
+  db.close();
+
+  // Before upgrade (or if read-only / upgrade fails), unmigrated v1 MUST retain legacy edges rather than dropping 1 -> 0.
+  const preUpgrade = f.reopen();
+  assert.equal(preUpgrade.needsUpgrade, true);
+  const v1Head = preUpgrade.current()!;
+  assert.ok(
+    v1Head.edges.some(e => e.kind === 'calls' && v1Head.nodes.get(e.source)?.name === 'main' && v1Head.nodes.get(e.target)?.name === 'greet'),
+    'unmigrated v1 head must not drop call edges',
+  );
+
+  // Two pre-opened v1 handles upgrading sequentially must bump indexedAt only ONCE (+1, not +2).
+  const secondHandle = new GraphStore(f.root);
+  try {
+    const indexedAtBefore = v1Head.indexedAt;
+    await preUpgrade.upgrade();
+    assert.equal(preUpgrade.needsUpgrade, false);
+    assert.equal(preUpgrade.current()!.indexedAt, indexedAtBefore + 1);
+    assert.deepEqual(edges(preUpgrade.current()!, 'app.ts', 'main'), [
+      ['calls', 2, 'mod.ts', 'greet', 1, 'ast'],
+    ]);
+
+    await secondHandle.upgrade();
+    assert.equal(secondHandle.needsUpgrade, false);
+    assert.equal(secondHandle.current()!.indexedAt, indexedAtBefore + 1);
+    assert.deepEqual(edges(secondHandle.current()!, 'app.ts', 'main'), [
+      ['calls', 2, 'mod.ts', 'greet', 1, 'ast'],
+    ]);
+  } finally {
+    secondHandle.close();
+  }
+});
+
+test('generic type-param shadowing, hoisted closure reassignment and shared switch scope emit no false AST hits', async t => {
+  const { store } = fixture(t);
+  const graph = await store.index('a', new Map([
+    ['worker.ts', 'export class Worker {\n  run() {}\n}\nexport function open() {}\n'],
+    ['caller.ts', `import { Worker, open } from './worker.js';
+
+export function genericShadow<Worker extends { run(): void }>(w: Worker) {
+  w.run();
+}
+
+export function closureReassign(other: any) {
+  function change() {
+    w = other;
+  }
+  let w = new Worker();
+  change();
+  w.run();
+}
+
+export function switchScope(x: number) {
+  switch (x) {
+    case 1:
+      const open = () => 1;
+      open();
+      break;
+    case 2:
+      open();
+      break;
+  }
+}
+`],
+  ]));
+  assert.deepEqual(edges(graph, 'caller.ts', 'genericShadow'), []);
+  assert.deepEqual(edges(graph, 'caller.ts', 'closureReassign'), [
+    ['instantiates', 11, 'worker.ts', 'Worker', 1, 'ast'],
+    ['calls', 12, 'caller.ts', 'change', 8, 'ast'],
+  ]);
+  assert.deepEqual(edges(graph, 'caller.ts', 'switchScope'), []);
+});
+
+test('export table separates default/named/type-only exports and blocks explicit re-export fallback to wildcard', async t => {
+  const { store } = fixture(t);
+  const graph = await store.index('a', new Map([
+    ['good.ts', 'export function dispatch() {}\nexport function fallbackFn() {}\n'],
+    ['broken.ts', 'export function unrelated() {}\n'],
+    ['cmd.ts', 'export function cmd() {}\nexport class Worker {\n  run() {}\n}\n'],
+    ['barrel.ts', `export default function dispatch() {}
+export * from './good.js';
+export { fallbackFn } from './broken.js';
+export type { cmd, Worker } from './cmd.js';
+`],
+    ['local_type.ts', `function secret() {}
+export type { secret };
+`],
+    ['use.ts', `import localDefault, { dispatch, fallbackFn, cmd, Worker } from './barrel.js';
+import { secret } from './local_type.js';
+
+export function run(w: Worker) {
+  localDefault();
+  dispatch();
+  fallbackFn();
+  cmd();
+  secret();
+  w.run();
+}
+`],
+  ]));
+  assert.deepEqual(edges(graph, 'use.ts', 'run'), [
+    ['calls', 5, 'barrel.ts', 'dispatch', 1, 'ast'],
+    ['calls', 6, 'good.ts', 'dispatch', 1, 'ast'],
+    ['calls', 10, 'cmd.ts', 'run', 3, 'ast'],
+  ]);
+});
+
+test('TS bundler path precedence prefers .ts over .js with negative reads, supports .d.ts/index.d.ts, and tracks renames', async t => {
+  const { store } = fixture(t);
+  const base = await store.index('a', new Map([
+    ['x.js', 'export function target() { return 1; }\n'],
+    ['types.d.ts', 'export declare function typed(): void;\n'],
+    ['dir/index.d.ts', 'export declare function dirTyped(): void;\n'],
+    ['use.ts', `import { target } from './x.js';
+import type { typed } from './types.js';
+import type { dirTyped } from './dir';
+export function run() {
+  return target();
+}
+`],
+  ]));
+  assert.deepEqual(edges(base, 'use.ts', 'run'), [
+    ['calls', 5, 'x.js', 'target', 1, 'ast'],
+  ]);
+  const importTargets = base.edges
+    .filter(e => e.kind === 'imports' && base.nodes.get(e.source)?.path === 'use.ts')
+    .map(e => base.nodes.get(e.target)?.path);
+  assert.ok(importTargets.includes('types.d.ts'), 'explicit .js specifier should resolve to .d.ts');
+  assert.ok(importTargets.includes('dir/index.d.ts'), 'directory import should resolve to index.d.ts');
+
+  // Incrementally adding x.ts must invalidate use.ts (via negative read p:x.ts) and rebind to x.ts.
+  const shadowed = await store.index('b', new Map([
+    ['x.ts', 'export function target() { return 2; }\n'],
+  ]));
+  assert.deepEqual(edges(shadowed, 'use.ts', 'run'), [
+    ['calls', 5, 'x.ts', 'target', 1, 'ast'],
+  ]);
+
+  // Renaming x.ts -> y.ts falls back cleanly to x.js.
+  const renamed = await store.index('c', new Map([
+    ['x.ts', null],
+    ['y.ts', 'export function target() { return 2; }\n'],
+  ]));
+  assert.deepEqual(edges(renamed, 'use.ts', 'run'), [
+    ['calls', 5, 'x.js', 'target', 1, 'ast'],
+  ]);
+});
+
+test('diamond wildcard re-export DAG stays bounded and budget truncation never returns partial hit as unique', async t => {
+  const { store } = fixture(t);
+  const files = new Map<string, string>();
+  // 6-layer width-4 diamond DAG (26 files total) with a missing symbol lookup.
+  files.set('leaf.ts', 'export function realLeaf() {}\n');
+  for (let i = 0; i < 4; i++) files.set(`l5_${i}.ts`, "export * from './leaf.js';\n");
+  for (let layer = 4; layer >= 0; layer--) {
+    for (let i = 0; i < 4; i++) {
+      const exportsList = [0, 1, 2, 3].map(j => `export * from './l${layer + 1}_${j}.js';`).join('\n');
+      files.set(`l${layer}_${i}.ts`, exportsList + '\n');
+    }
+  }
+  files.set('entry.ts', [0, 1, 2, 3].map(j => `export * from './l0_${j}.js';`).join('\n') + '\n');
+  files.set('caller.ts', `import { missingFn, realLeaf } from './entry.js';
+export function go() {
+  missingFn();
+  realLeaf();
+}
+`);
+  const t0 = performance.now();
+  const graph = await store.index('a', files);
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 2000, `diamond wildcard resolution should stay fast, took ${elapsed.toFixed(1)}ms`);
+  // Memoized diamond resolves realLeaf cleanly while missingFn stays unbound without blowup.
+  assert.deepEqual(edges(graph, 'caller.ts', 'go'), [
+    ['calls', 4, 'leaf.ts', 'realLeaf', 1, 'ast'],
+  ]);
+
+  // Budget-truncated wide barrel (>128 distinct nodes, only branch #0 defines `onlyOne`) must NOT
+  // return a partial hit as a unique resolved target once the step budget is exceeded.
+  const wide = new Map<string, string>();
+  wide.set('b0.ts', 'export function onlyOne() {}\n');
+  const lines: string[] = ["export * from './b0.js';"];
+  for (let i = 1; i <= 140; i++) {
+    wide.set(`b${i}.ts`, `export const v${i} = ${i};\n`);
+    lines.push(`export * from './b${i}.js';`);
+  }
+  wide.set('hub.ts', lines.join('\n') + '\n');
+  wide.set('app.ts', "import { onlyOne } from './hub.js';\nexport function run() { onlyOne(); }\n");
+  const truncatedGraph = await store.index('b', wide);
+  assert.deepEqual(edges(truncatedGraph, 'app.ts', 'run'), []);
+});
