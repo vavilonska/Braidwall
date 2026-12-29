@@ -2,7 +2,12 @@ export type Lod = 'mark' | 'card' | 'detail';
 export type View = { x: number; y: number; z: number; follow: boolean };
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Box = Rect & { id: string; members: string[] };
-export type Scene<B extends Box = Box> = { width: number; height: number; boxes: B[] };
+export type Scene<B extends Box = Box> = {
+  width: number;
+  height: number;
+  boxes: B[];
+  inset?: { left: number; top: number };
+};
 export type Variant = 'wall' | 'spread' | 'tree' | 'time';
 export type Size = { w: number; h: number };
 export type Point = { x: number; y: number };
@@ -21,12 +26,14 @@ export function boxFor(scene: Scene, id: string): Box | undefined {
 export function filterTarget(scene: Scene, view: View, size: Size, selected: string): string | undefined {
   if (boxFor(scene, selected)) return;
   let first: string | undefined;
+  const insetL = scene.inset?.left ?? 0;
+  const insetT = scene.inset?.top ?? 0;
   for (const box of scene.boxes) {
     if ('context' in box && box.context) continue;
     first ??= box.id;
     const x = view.x + (box.x + box.w / 2) * view.z;
     const y = view.y + (box.y + box.h / 2) * view.z;
-    if (x >= 0 && x <= size.w && y >= 0 && y <= size.h) return;
+    if (x >= insetL && x <= size.w && y >= insetT && y <= size.h) return;
   }
   return first;
 }
@@ -34,13 +41,26 @@ export function filterTarget(scene: Scene, view: View, size: Size, selected: str
 export const dockSpace = 60;
 
 export function overview(scene: Scene, { w, h }: Size): View {
+  const insetL = scene.inset?.left ?? 0;
+  const insetT = scene.inset?.top ?? 0;
+  const availW = Math.max(1, w - insetL);
+  const availH = Math.max(1, h - insetT);
   const safeW = Math.max(1, scene.width);
   const safeH = Math.max(1, scene.height);
-  const z = Math.min(1, Math.max(1, w - 28) / safeW, Math.max(1, h - dockSpace) / safeH);
-  return { x: (w - safeW * z) / 2, y: (h - 48 - safeH * z) / 2, z, follow: false };
+  const z = Math.min(1, Math.max(1, availW - 28) / safeW, Math.max(1, availH - dockSpace) / safeH);
+  return {
+    x: insetL + (availW - safeW * z) / 2,
+    y: insetT + (availH - 48 - safeH * z) / 2,
+    z,
+    follow: false,
+  };
 }
 
 export function opening(scene: Scene, { w, h }: Size, variant: Variant): View {
+  const insetL = scene.inset?.left ?? 0;
+  const insetT = scene.inset?.top ?? 0;
+  const availW = Math.max(1, w - insetL);
+  const availH = Math.max(1, h - insetT);
   const wall = variant === 'wall';
   if (variant === 'tree' || variant === 'time') {
     const fit = overview(scene, { w, h });
@@ -49,15 +69,17 @@ export function opening(scene: Scene, { w, h }: Size, variant: Variant): View {
   const span = Math.max(1, scene.width);
   const safeH = Math.max(1, scene.height);
   const floor = variant === 'time' ? .82 : .78;
-  const z = Math.min(1, Math.max(floor, Math.min((w - 28) / span, wall ? (h - 40) / safeH : 1)));
-  const spareX = w - scene.width * z;
-  const spareY = h - scene.height * z;
-  let x = Math.max(0, spareX / 2);
+  const z = Math.min(1, Math.max(floor, Math.min((availW - 28) / span, wall ? (availH - 40) / safeH : 1)));
+  const spareX = availW - scene.width * z;
+  const spareY = availH - scene.height * z;
+  let x = wall && insetL ? insetL : insetL + Math.max(0, spareX / 2);
   if (wall && spareX < 0) {
     // Anchor on the latest columns when the timeline extends past one viewport.
-    x = Math.min(0, Math.max(spareX - 12, w - scene.width * z - 12));
+    x = Math.min(insetL, Math.max(insetL + spareX - 12, w - scene.width * z - 12));
   }
-  const y = variant === 'time' ? Math.max(0, Math.min(16, (spareY - 42) / 2)) : Math.max(0, (spareY - 42) / 2);
+  const y = wall && insetT
+    ? insetT
+    : insetT + (variant === 'time' ? Math.max(0, Math.min(16, (spareY - 42) / 2)) : Math.max(0, (spareY - 42) / 2));
   return { x: Math.round(x), y: Math.round(y), z, follow: false };
 }
 

@@ -41,7 +41,7 @@
 .cam-map:not([hidden]) {
   position: absolute;
   bottom: 14px;
-  z-index: 6;
+  z-index: 10;
   display: flex;
   align-items: center;
   padding: 4px;
@@ -60,7 +60,7 @@
 }
 
 .cam-controls {
-  left: 16px;
+  left: calc(var(--cam-inset-left, 0px) + 16px);
   gap: 2px;
 }
 

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ActivitySnapshot, Lane, Project, WallNode } from '@braidwall/shared';
-import { causalLineage, layoutCausalWall } from '../src/canvas/causal.ts';
+import { causalLineage, layoutCausalWall, WALL_RAIL_H, WALL_RAIL_W } from '../src/canvas/causal.ts';
+import { opening, overview } from '../src/canvas/scene.ts';
 import { layoutLiveWork } from '../src/work/layout.ts';
 
 function node(id: string, laneId: string, date: string, status: WallNode['status'], parents: string[] = []): WallNode {
@@ -27,11 +28,19 @@ test('causal wall layout folds dense intraday chains into waves and expands in-p
   const folded = layoutCausalWall(nodes, nodes, lanes);
   assert.ok(folded.boxes.some(b => b.kind === 'cluster'), '5-wave intraday chain should fold middle strand into a cluster');
   assert.equal(folded.boxes.reduce((sum, b) => sum + b.members.length, 0), nodes.length);
+  assert.deepEqual(folded.inset, { left: WALL_RAIL_W, top: WALL_RAIL_H });
+
+  const openView = opening(folded, { w: 1440, h: 760 }, 'wall');
+  assert.ok(openView.x >= WALL_RAIL_W, 'opening view on narrow wall starts right beside pinned lane rail');
+  assert.equal(openView.y, WALL_RAIL_H, 'opening view starts flush beneath pinned date rail');
+  const fitView = overview(folded, { w: 1440, h: 760 });
+  assert.ok(fitView.x >= WALL_RAIL_W && fitView.y >= WALL_RAIL_H, 'overview keeps cards clear of pinned rails');
 
   const cluster = folded.boxes.find(b => b.kind === 'cluster')!;
   const burst = layoutCausalWall(nodes, nodes, lanes, {
     spread: { laneId: 'l1', date: '2026-12-29', clusterId: cluster.id, members: cluster.members },
   });
+  assert.equal(burst.inset, undefined, 'in-place burst overlay omits pinned rails');
   assert.equal(burst.boxes.every(b => b.kind === 'node'), true);
   assert.equal(burst.boxes.length, cluster.members.length);
 

@@ -8,7 +8,7 @@ import type { Board, Lane, Status, WallNode } from '@braidwall/shared';
 import { classes, Tool } from './controls.tsx';
 import type { Camera } from './canvas/camera.ts';
 import {
-  causalLineage, layoutCausalWall, routeGap,
+  causalLineage, layoutCausalWall, routeGap, WALL_RAIL_H, WALL_RAIL_W,
   type CausalBox, type CausalLayout, type SpreadCell,
 } from './canvas/causal.ts';
 import { InfiniteCamera } from './canvas/InfiniteCamera.tsx';
@@ -102,61 +102,94 @@ function Ink({ id }: { id: string }) {
   </defs>;
 }
 
-function Ruler({ lanes, layout, today, expand, index, cursor }: {
-  lanes: Lane[]; layout: CausalLayout; today: string;
-  expand: (cell: SpreadCell) => void; index: RulerIndex; cursor: string;
-}) {
+function WorldGuides({ layout, cursor }: { layout: CausalLayout; cursor: string }) {
   const first = layout.days[0];
   const left = layout.rows[0];
-  if (!first || !left || !first.h || !left.w) return null;
+  if (!first || !left) return null;
   const last = layout.rows[layout.rows.length - 1]!;
   const end = layout.days[layout.days.length - 1]!;
   const bottom = last.y + last.h;
-  const year = first.date.slice(0, 4);
-  const lastYear = end.date.slice(0, 4);
+  const right = end.x + end.w;
 
   return <>
-    <div className="wa-year" style={{ left: left.x, top: first.y, width: left.w, height: first.h }}>
+    {layout.days.map(day => (
+      <i key={day.date} className="wa-pointer" data-cursor={day.date === cursor}
+        style={{ left: day.x, top: 0, width: day.w, height: bottom }} aria-hidden />
+    ))}
+    {layout.rows.map(row => (
+      <div key={row.laneId} className="wa-row" style={{ left: 0, top: row.y, width: right, height: row.h }} />
+    ))}
+  </>;
+}
+
+function PinnedAxes({ lanes, layout, today, expand, index, cursor, onHoverDay }: {
+  lanes: Lane[]; layout: CausalLayout; today: string;
+  expand: (cell: SpreadCell) => void; index: RulerIndex; cursor: string;
+  onHoverDay: (date: string) => void;
+}) {
+  const first = layout.days[0];
+  const left = layout.rows[0];
+  if (!first || !left) return null;
+  const end = layout.days[layout.days.length - 1]!;
+  const year = first.date.slice(0, 4);
+  const lastYear = end.date.slice(0, 4);
+  const railW = layout.inset?.left ?? WALL_RAIL_W;
+  const railH = layout.inset?.top ?? WALL_RAIL_H;
+
+  return <div className="wa-pinned-axes" style={{ '--wa-rail-w': `${railW}px`, '--wa-rail-h': `${railH}px` } as CSSProperties}>
+    <div className="wa-corner">
       <CalendarDays size={16} aria-hidden />{year === lastYear ? `${year} 年` : `${year}–${lastYear}`}
     </div>
-    {layout.days.map(day => {
-      const counts = index.cells.get(day.date);
-      let lane: Lane | undefined;
-      let max = 0;
-      for (const item of lanes) {
-        const count = counts?.get(item.id) ?? 0;
-        if (count > max) { lane = item; max = count; }
-      }
-      const laneId = lane?.id;
-      const tip = lane ? `原位展开 ${day.date} · ${lane.name} · ${max} 项` : day.date;
-      const caption = <>
-        <time dateTime={day.date}>{shortDate(day.date)}</time>
-        <span>{dayName(day.date)}</span>
-        {day.date === today ? <b>今天</b> : day.date === end.date && <b>最新</b>}
-      </>;
-      return <div className="wa-day" key={day.date} style={place(day)} data-cursor={day.date === cursor}>
-        {laneId ? <button type="button" className="wa-label" data-box={`day:${day.date}`} aria-label={tip} title={tip}
-          onClick={e => expand({ laneId, date: day.date, origin: burstOrigin(e.currentTarget) })}>
-          {caption}<BookOpen className="wa-open" size={15} aria-hidden />
-        </button> : <div className="wa-label">{caption}</div>}
-        {day.gap > 1 && <span className="wa-leap" aria-label={`距前一日 ${day.gap} 天`}>+{day.gap} 天</span>}
-        <i className="wa-pointer" style={{ height: bottom - day.y - day.h }} aria-hidden />
-      </div>;
-    })}
-    {layout.rows.map(row => {
-      const position = lanes.findIndex(item => item.id === row.laneId);
-      const lane = lanes[position];
-      if (!lane) return null;
-      const tally = index.lanes.get(row.laneId);
-      return <div key={row.laneId} className="wa-row" style={{ ...place(row), width: end.x + end.w - row.x }}>
-        <div className="wa-lane" style={{ width: row.w }}>
-          <h3><i>{String(position + 1).padStart(2, '0')}</i><span className="cut" title={lane.name}>{lane.name}</span></h3>
-          {lane.description && <p title={lane.description}>{lane.description}</p>}
-          <span>{!!tally?.active && <em>活跃 {tally.active}</em>}共 {tally?.count ?? 0} 项</span>
-        </div>
-      </div>;
-    })}
-  </>;
+    <div className="wa-date-rail">
+      <div className="wa-date-track">
+        {layout.days.map(day => {
+          const counts = index.cells.get(day.date);
+          let lane: Lane | undefined;
+          let max = 0;
+          for (const item of lanes) {
+            const count = counts?.get(item.id) ?? 0;
+            if (count > max) { lane = item; max = count; }
+          }
+          const laneId = lane?.id;
+          const tip = lane ? `原位展开 ${day.date} · ${lane.name} · ${max} 项` : day.date;
+          const caption = <>
+            <time dateTime={day.date}>{shortDate(day.date)}</time>
+            <span>{dayName(day.date)}</span>
+            {day.date === today ? <b>今天</b> : day.date === end.date && <b>最新</b>}
+          </>;
+          return <div key={day.date} className="wa-day-slot"
+            data-cursor={day.date === cursor}
+            style={{ '--dx': `${day.x}px`, '--dw': `${day.w}px` } as CSSProperties}
+            onMouseEnter={() => onHoverDay(day.date)}
+            onMouseLeave={() => onHoverDay('')}>
+            {laneId ? <button type="button" className="wa-label" data-box={`day:${day.date}`} aria-label={tip} title={tip}
+              onClick={e => expand({ laneId, date: day.date, origin: burstOrigin(e.currentTarget) })}>
+              {caption}<BookOpen className="wa-open" size={15} aria-hidden />
+            </button> : <div className="wa-label">{caption}</div>}
+            {day.gap > 1 && <span className="wa-leap" aria-label={`距前一日 ${day.gap} 天`}>+{day.gap} 天</span>}
+          </div>;
+        })}
+      </div>
+    </div>
+    <div className="wa-lane-rail">
+      <div className="wa-lane-track">
+        {layout.rows.map(row => {
+          const position = lanes.findIndex(item => item.id === row.laneId);
+          const lane = lanes[position];
+          if (!lane) return null;
+          const tally = index.lanes.get(row.laneId);
+          return <div key={row.laneId} className="wa-lane-slot"
+            style={{ '--ry': `${row.y}px`, '--rh': `${row.h}px` } as CSSProperties}>
+            <div className="wa-lane">
+              <h3><i>{String(position + 1).padStart(2, '0')}</i><span className="cut" title={lane.name}>{lane.name}</span></h3>
+              {lane.description && <p title={lane.description}>{lane.description}</p>}
+              <span>{!!tally?.active && <em>活跃 {tally.active}</em>}共 {tally?.count ?? 0} 项</span>
+            </div>
+          </div>;
+        })}
+      </div>
+    </div>
+  </div>;
 }
 
 function NodeFace({ node, box, board, ownerLabel, lod, ink, hasGap }: {
@@ -244,18 +277,24 @@ function BurstHeader({ board, spread, burstBoxes, onExpandDay, onSelectExternal,
   </div>;
 }
 
-function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOpen, expand, reveal }: {
-  board: Board; lanes: Lane[]; layout: CausalLayout; today: string; lod: Lod; burst?: boolean; selectedId: string;
+function CausalScene({
+  board, layout, lod, burst, selectedId, hoveredId, onHoverNode, cursor, index: sharedIndex, onOpen, expand, reveal,
+}: {
+  board: Board; layout: CausalLayout; lod: Lod; burst?: boolean; selectedId: string;
+  hoveredId?: string; onHoverNode?: (id: string) => void; cursor?: string;
+  index?: ReturnType<typeof indexWall>;
   onOpen: (node: WallNode) => void; expand: (cell: SpreadCell) => void; reveal?: (node: WallNode) => void;
 }) {
   const ink = useId();
   const { actors } = useMemo(() => indexBoard(board), [board]);
   const nodes = useMemo(() => new Map(board.nodes.map(node => [node.id, node])), [board.nodes]);
-  const index = useMemo(() => indexWall(layout, nodes), [layout, nodes]);
-  const [hovered, setHovered] = useState('');
-  const focus = selectedId || (index.boxes.has(hovered) ? hovered : '');
+  const ownIndex = useMemo(() => sharedIndex ?? indexWall(layout, nodes), [sharedIndex, layout, nodes]);
+  const [localHovered, setLocalHovered] = useState('');
+  const hovered = hoveredId ?? localHovered;
+  const setHovered = onHoverNode ?? setLocalHovered;
+  const focus = selectedId || (ownIndex.boxes.has(hovered) ? hovered : '');
   const family = useMemo(() => focus ? causalLineage(board.nodes, focus) : null, [board.nodes, focus]);
-  const cursor = nodes.get(focus)?.date ?? layout.days.at(-1)?.date ?? today;
+  const activeCursor = cursor ?? nodes.get(focus)?.date ?? layout.days.at(-1)?.date ?? '';
 
   const quiet: ReactElement[] = [];
   const lit: ReactElement[] = [];
@@ -264,8 +303,8 @@ function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOp
     const flow = !edge.reverse && edge.pairs.some(([a, b]) => {
       if (family && !(family.has(a) && family.has(b))) return false;
       const status = nodes.get(b)?.status;
-      const boxA = index.boxes.get(a);
-      const boxB = index.boxes.get(b);
+      const boxA = ownIndex.boxes.get(a);
+      const boxB = ownIndex.boxes.get(b);
       return (status === 'running' || status === 'active') && !!boxA && !!boxB && boxA.x < boxB.x;
     });
     const group = hit ? lit : quiet;
@@ -274,7 +313,7 @@ function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOp
       data-reverse={edge.reverse} data-bundle={edge.count > 1} />);
     if (flow && !edge.cross) group.push(<path key={`pulse:${key}`} d={edge.d} className="wa-pulse" />);
   }
-  for (const path of index.paths) {
+  for (const path of ownIndex.paths) {
     if (!path.d) continue;
     const hit = family && family.has(path.from) && family.has(path.to) && path.via.every(id => family.has(id));
     (hit ? lit : quiet).push(<path key={`gap:${path.from}:${path.to}:${path.via.join('/')}`} className="wa-skip" d={path.d} />);
@@ -285,7 +324,7 @@ function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOp
   return <div className="wa-scene" data-lod={lod} data-tracing={!!family}
     data-burst={burst ? 'true' : undefined}
     style={{ width: layout.width, height: layout.height }}>
-    {!burst && <Ruler lanes={lanes} layout={layout} today={today} expand={expand} index={index} cursor={cursor} />}
+    {!burst && <WorldGuides layout={layout} cursor={activeCursor} />}
     <svg className="wa-edges" width={layout.width} height={layout.height} aria-hidden>
       <Ink id={ink} />
       <g fill="none" markerStart={`url(#${ink}-port)`} markerEnd={`url(#${ink}-arrow)`}>
@@ -294,13 +333,13 @@ function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOp
     </svg>
     {layout.boxes.map((box, idx) => {
       const node = box.kind === 'node' ? nodes.get(box.id) : undefined;
-      const via = index.skipped.get(box.id);
+      const via = ownIndex.skipped.get(box.id);
       const hiddenId = via?.values().next().value;
       const hiddenNode = hiddenId ? nodes.get(hiddenId) : undefined;
       const active = !!selectedId && box.members.includes(selectedId);
       const linked = family ? box.members.reduce((n, id) => n + Number(family.has(id)), 0) : 0;
-      const incoming = index.incoming.get(box.id) ?? 0;
-      const counts = index.clusters.get(box.id);
+      const incoming = ownIndex.incoming.get(box.id) ?? 0;
+      const counts = ownIndex.clusters.get(box.id);
       const ownerLabel = node
         ? node.actors.map(id => actors.get(id)?.name).filter(Boolean).slice(0, 2).join(' · ') || '未署名'
         : '';
@@ -358,6 +397,8 @@ export function SwimlaneCanvas({
   const burstCamera = useRef<CameraApi | null>(null);
   const [spread, setSpread] = useState<SpreadCell | null>(null);
   const [closing, setClosing] = useState(false);
+  const [hoveredNode, setHoveredNode] = useState('');
+  const [hoveredDay, setHoveredDay] = useState('');
   const closeTimer = useRef<number | undefined>(undefined);
 
   // Sync the outer toolbar Zoom ref (`Camera`) with the active InfiniteCamera (`CameraApi`).
@@ -415,6 +456,10 @@ export function SwimlaneCanvas({
     () => spread ? layoutCausalWall(board.nodes, nodes, lanes, { selected: selectedId, spread, filtered }) : null,
     [board.nodes, nodes, lanes, selectedId, spread, filtered],
   );
+  const allNodesMap = useMemo(() => new Map(board.nodes.map(n => [n.id, n])), [board.nodes]);
+  const wallIndex = useMemo(() => indexWall(layout, allNodesMap), [layout, allNodesMap]);
+  const focusId = selectedId || (wallIndex.boxes.has(hoveredNode) ? hoveredNode : '');
+  const wallCursor = hoveredDay || allNodesMap.get(focusId)?.date || layout.days.at(-1)?.date || today;
 
   const latestId = useMemo(() => {
     const lastDay = layout.days.at(-1)?.date;
@@ -423,6 +468,12 @@ export function SwimlaneCanvas({
   }, [layout]);
 
   const filterKey = `${board.project.id}:${nodes.length}:${lanes.length}:${filtered}`;
+
+  function openSpread(cell: SpreadCell) {
+    window.clearTimeout(closeTimer.current);
+    setClosing(false);
+    setSpread(cell);
+  }
 
   return <div className={classes('frame', tv && 'cw-tv')}>
     <div className={classes('wa-wall-backdrop', !!spread && 'is-blurred')} inert={!!spread || undefined}>
@@ -433,14 +484,26 @@ export function SwimlaneCanvas({
         selected={selectedId}
         latest={latestId}
         variant="wall"
-        filter={filterKey}>
+        filter={filterKey}
+        overlay={<PinnedAxes
+          lanes={lanes}
+          layout={layout}
+          today={today}
+          expand={openSpread}
+          index={wallIndex}
+          cursor={wallCursor}
+          onHoverDay={setHoveredDay}
+        />}>
         {lod => <CausalScene
-          board={board} lanes={lanes} layout={layout} today={today} lod={lod}
-          selectedId={selectedId} onOpen={onOpen} expand={cell => {
-            window.clearTimeout(closeTimer.current);
-            setClosing(false);
-            setSpread(cell);
-          }} reveal={onReveal} />}
+          board={board} layout={layout} lod={lod}
+          selectedId={selectedId}
+          hoveredId={hoveredNode}
+          onHoverNode={setHoveredNode}
+          cursor={wallCursor}
+          index={wallIndex}
+          onOpen={onOpen}
+          expand={openSpread}
+          reveal={onReveal} />}
       </InfiniteCamera>
     </div>
 
@@ -471,7 +534,7 @@ export function SwimlaneCanvas({
           filter={`${spread.laneId}:${spread.date}:${spread.members?.length ?? 'all'}`}
           origin={spread.origin}>
           {lod => <CausalScene
-            board={board} lanes={lanes} layout={burstLayout} today={today} lod={lod} burst
+            board={board} layout={burstLayout} lod={lod} burst
             selectedId={selectedId}
             onOpen={node => onOpen(node)}
             expand={setSpread}

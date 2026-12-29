@@ -181,7 +181,9 @@ function middleGroups(items: Group, children: Map<string, string[]>) {
 }
 
 const W = 186, H = 90, DX = 212, DY = 104, PAD = 12;
-const margin = 10, gutter = 152, ruler = 42;
+const margin = 8;
+export const WALL_RAIL_W = 172;
+export const WALL_RAIL_H = 48;
 
 export function layoutCausalWall(
   allNodes: WallNode[],
@@ -216,9 +218,8 @@ export function layoutCausalWall(
   const rows: CausalLayout['rows'] = [];
   const heights = new Map(laneOrder.map(laneId => [laneId, 1]));
   const startMargin = spread ? 14 : margin;
-  const leftGutter = spread ? 0 : gutter;
-  const topRuler = spread ? 0 : ruler;
-  let x = startMargin + leftGutter;
+  const pinned = !spread && dates.length > 0 && laneOrder.length > 0;
+  let x = startMargin;
 
   for (const [i, date] of dates.entries()) {
     const onDate = visible.filter(n => n.date === date);
@@ -267,14 +268,14 @@ export function layoutCausalWall(
       });
     }
     const gap = i ? Math.round((Date.parse(date) - Date.parse(dates[i - 1]!)) / 86_400_000) : 0;
-    days.push({ date, gap, x, y: startMargin, w: width * DX, h: topRuler });
+    days.push({ date, gap, x, y: 0, w: width * DX, h: pinned ? WALL_RAIL_H : 0 });
     x += width * DX;
   }
 
-  let y = startMargin + topRuler;
+  let y = startMargin;
   for (const laneId of laneOrder) {
     const h = ((heights.get(laneId) ?? 1) - 1) * DY + H + 2 * PAD;
-    rows.push({ laneId, x: startMargin, y, w: leftGutter, h });
+    rows.push({ laneId, x: 0, y, w: pinned ? WALL_RAIL_W : 0, h });
     y += h;
   }
 
@@ -287,8 +288,9 @@ export function layoutCausalWall(
 
   const gapScope = spread ? new Map(visible.map(n => [n.id, n])) : allMap;
   return {
-    width: Math.max(320, x + startMargin),
-    height: Math.max(180, y + startMargin),
+    width: Math.max(320, x + startMargin + 8),
+    height: Math.max(180, y + startMargin + 8),
+    inset: pinned ? { left: WALL_RAIL_W, top: WALL_RAIL_H } : undefined,
     boxes,
     days,
     rows,

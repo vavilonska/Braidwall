@@ -1,5 +1,5 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode, RefObject } from 'react';
+import type { CSSProperties, ReactNode, RefObject } from 'react';
 import { ChevronsRight, Focus, LocateFixed, Map as MapIcon, Minus, Plus } from 'lucide-react';
 import {
   anchored, boxFor, filterTarget, opening, overview, projectedLod, zoomAt,
@@ -18,6 +18,7 @@ type Props = {
   variant: Variant;
   filter: string;
   origin?: Point;
+  overlay?: ReactNode;
   children: (lod: Lod) => ReactNode;
 };
 
@@ -29,7 +30,7 @@ type Driver = {
   dispose(): void;
 };
 
-export function InfiniteCamera({ api, readout, scene, initial = null, selected, latest, variant, filter, origin, children }: Props) {
+export function InfiniteCamera({ api, readout, scene, initial = null, selected, latest, variant, filter, origin, overlay, children }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const driver = useRef<Driver | null>(null);
   const [lod, setLod] = useState<Lod>('card');
@@ -63,11 +64,17 @@ export function InfiniteCamera({ api, readout, scene, initial = null, selected, 
   const active = boxFor(scene, selected);
   const run = (action: Command) => driver.current!.command(action);
 
-  return <div className="cam-root" ref={root}>
+  const insetStyle = scene.inset ? {
+    '--cam-inset-left': `${scene.inset.left}px`,
+    '--cam-inset-top': `${scene.inset.top}px`,
+  } as CSSProperties : undefined;
+
+  return <div className="cam-root" ref={root} style={insetStyle}>
     <div className="cam-stage" tabIndex={0} role="region" aria-label="自由画布，拖动平移，滚轮缩放，Home 全览，End 跟随最新">
       <div className="cam-world" style={{ width: scene.width, height: scene.height }}>
         {children(lod)}
       </div>
+      {overlay}
     </div>
     <div className="cam-controls" role="group" aria-label="画布视野">
       <button type="button" title="缩小 (−)" aria-label="缩小" onClick={() => run('out')}><Minus /></button>
@@ -125,7 +132,8 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
   let mapDrag: { id: number; rect: DOMRect; start: Point; origin: View; inside: boolean; moved: boolean } | undefined;
 
   function draw(next: View) {
-    if (!drawn || view.z !== next.z) {
+    const zoomChanged = !drawn || view.z !== next.z;
+    if (zoomChanged) {
       const label = `${Math.round(next.z * 100)}%`;
       if (ratio.textContent !== label) {
         ratio.textContent = label;
@@ -140,12 +148,19 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
     drawn = true;
     view = next;
     const { x, y, z } = view;
+    const insetL = scene.inset?.left ?? 0;
+    const insetT = scene.inset?.top ?? 0;
     world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
+    stage.style.setProperty('--cam-x', `${x}px`);
+    stage.style.setProperty('--cam-y', `${y}px`);
+    if (zoomChanged) stage.style.setProperty('--cam-z', String(z));
+    stage.toggleAttribute('data-pin-x', x < insetL - 0.5);
+    stage.toggleAttribute('data-pin-y', y < insetT - 0.5);
     const { width, height } = scene;
-    map.hidden = !mapDrag && x >= 0 && y >= 0 && x + width * z <= size.w + .01 && y + height * z <= size.h + .01;
+    map.hidden = !mapDrag && x >= insetL && y >= insetT && x + width * z <= size.w + .01 && y + height * z <= size.h + .01;
     if (map.hidden) return;
-    const left = Math.max(0, Math.min(-x / z, width * .99));
-    const top = Math.max(0, Math.min(-y / z, height * .98));
+    const left = Math.max(0, Math.min((insetL - x) / z, width * .99));
+    const top = Math.max(0, Math.min((insetT - y) / z, height * .98));
     boundary.setAttribute('x', String(left));
     boundary.setAttribute('y', String(top));
     boundary.setAttribute('width', String(Math.max(width * .01, Math.min(width, (size.w - x) / z) - left)));
@@ -195,8 +210,12 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
     const box = boxFor(scene, id);
     if (!box) return;
     framing = 'free';
-    let z = Math.min(Math.max(1, view.z), size.w * .92 / Math.max(1, box.w), size.h * .8 / Math.max(1, box.h));
-    let x = size.w / 2 - (box.x + box.w / 2) * z;
+    const insetL = scene.inset?.left ?? 0;
+    const insetT = scene.inset?.top ?? 0;
+    const availW = Math.max(1, size.w - insetL);
+    const availH = Math.max(1, size.h - insetT);
+    let z = Math.min(Math.max(1, view.z), availW * .92 / Math.max(1, box.w), availH * .8 / Math.max(1, box.h));
+    let x = insetL + availW / 2 - (box.x + box.w / 2) * z;
     const available = size.w - (!tracking && size.w > 940 ? 396 : 0);
     let maxTop = Infinity;
     if (variant === 'tree' && !tracking && 'depth' in box && (box as { depth: number }).depth) {
@@ -220,7 +239,7 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
       x = Math.min(0, size.w - (scene.axis.x + scene.axis.width + 40) * z);
       maxTop = 24;
     }
-    const y = size.h / 2 - (box.y + box.h / 2) * z;
+    const y = insetT + availH / 2 - (box.y + box.h / 2) * z;
     go({ x, y: Math.min(maxTop, y), z, follow: tracking }, smooth);
   }
 
@@ -236,7 +255,9 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
       if (view.follow) go({ ...view, follow: false });
       else if (followId) locate(followId, true, true);
     } else {
-      const anchor = { x: size.w / 2, y: size.h / 2 };
+      const insetL = scene.inset?.left ?? 0;
+      const insetT = scene.inset?.top ?? 0;
+      const anchor = { x: insetL + (size.w - insetL) / 2, y: insetT + (size.h - insetT) / 2 };
       if (action === 'reset') draw(zoomAt(view, 1, anchor));
       else draw(zoomed(action === 'in' ? 1.25 : .8, anchor));
       settle();
@@ -392,11 +413,13 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
     stop();
     navigate.setPointerCapture(e.pointerId);
     const rect = navigate.getBoundingClientRect();
+    const insetL = scene.inset?.left ?? 0;
+    const insetT = scene.inset?.top ?? 0;
     const x = (e.clientX - rect.left) / rect.width * scene.width * view.z + view.x;
     const y = (e.clientY - rect.top) / rect.height * scene.height * view.z + view.y;
     mapDrag = {
       id: e.pointerId, rect, start: { x: e.clientX, y: e.clientY }, origin: view,
-      inside: x >= 0 && x <= size.w && y >= 0 && y <= size.h, moved: false,
+      inside: x >= insetL && x <= size.w && y >= insetT && y <= size.h, moved: false,
     };
   }, { signal });
 
@@ -407,10 +430,12 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
     if (Math.hypot(dx, dy) >= 3) mapDrag.moved = true;
     if (!mapDrag.moved && e.type === 'pointermove') return;
     const drag = inside && mapDrag.moved;
+    const insetL = scene.inset?.left ?? 0;
+    const insetT = scene.inset?.top ?? 0;
     framing = 'free';
     draw({
-      x: (drag ? origin.x : size.w / 2) - (drag ? dx : e.clientX - rect.left) * scene.width * origin.z / rect.width,
-      y: (drag ? origin.y : size.h / 2) - (drag ? dy : e.clientY - rect.top) * scene.height * origin.z / rect.height,
+      x: (drag ? origin.x : insetL + (size.w - insetL) / 2) - (drag ? dx : e.clientX - rect.left) * scene.width * origin.z / rect.width,
+      y: (drag ? origin.y : insetT + (size.h - insetT) / 2) - (drag ? dy : e.clientY - rect.top) * scene.height * origin.z / rect.height,
       z: origin.z, follow: false,
     });
   }
@@ -424,12 +449,13 @@ function install(root: HTMLElement, setLod: (lod: Lod) => void, onRatio: (label:
 
   stage.addEventListener('focusin', e => {
     const target = (e.target as Element).closest('[data-box]');
-    if (!target || pointers.size) return;
+    if (!target || pointers.size || !world.contains(target)) return;
     const area = stage.getBoundingClientRect(), box = target.getBoundingClientRect();
+    const insetL = scene.inset?.left ?? 0, insetT = scene.inset?.top ?? 0;
     const shift = (min: number, max: number, length: number) => min < 14 ? 14 - min : Math.min(0, length - 14 - max);
-    const x = shift(box.left - area.left, box.right - area.left, area.width);
-    const reserve = box.left + x < area.left + 246 ? 60 : !map.hidden && box.right + x > area.right - 236 ? 122 : 0;
-    const y = shift(box.top - area.top, box.bottom - area.top, area.height - reserve);
+    const x = shift(box.left - area.left - insetL, box.right - area.left - insetL, area.width - insetL);
+    const reserve = box.left + x < area.left + insetL + 246 ? 60 : !map.hidden && box.right + x > area.right - 236 ? 122 : 0;
+    const y = shift(box.top - area.top - insetT, box.bottom - area.top - insetT, area.height - insetT - reserve);
     if (x || y) {
       framing = 'free';
       go({ ...view, x: view.x + x, y: view.y + y, follow: false });
