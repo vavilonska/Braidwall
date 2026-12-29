@@ -5,6 +5,8 @@
   --veil:rgb(250 252 253 / calc(1 - var(--grain)));
   --xuan:linear-gradient(var(--veil),var(--veil)),url('./motifs/xuan.svg');
   --landscape:url('./motifs/landscape.webp');
+  --mountain-opacity:var(--ink-density);
+  --mountain-blend:multiply;
   --bg:#f3f7f9; --base:#fafcfd; --panel:#fff; --field:#fcfeff;
   --text:#162e50; --heading-ink:#123c70; --secondary:#394e67; --muted:#4c5f74; --hover:#e9f1f7;
   --accent:#174783; --on-accent:#fcfdff; --brand-1:#3261a0; --brand-2:#112f66;
@@ -68,55 +70,60 @@
   --glint:rgb(255 255 255 / .56);
 }
 
-/* Warm text, champagne accents and ink on charcoal. Preserve the meaning of
-   the status colours instead of recolouring the entire document with a filter. */
+/* A matte blue-black ground supports darker lacquer controls and live cards. */
 :root[data-mode=dark] {
   color-scheme:dark;
-  --bg:#101011; --base:#171718; --field:#1b1b1c; --panel:#222222; --surface:#202020;
-  --text:#f4eee4; --heading-ink:#eddbb8; --secondary:#d0c9be; --muted:#aca69d; --hover:#2a2926;
-  --accent:#dfbf87; --on-accent:#19140d; --brand-1:#f0d59c; --brand-2:#b38d53;
-  --line:#3e3b36; --grid:#c5af8326; --stroke:#6f634e; --separator:#46413a;
-  --soft:#e3c28518; --focus:0 0 0 3px #edcb8c29;
-  --positive:#92c8af; --progress:#e9c68c; --done:#d5c5ab; --archive:#b5b4bc;
-  --danger:#f19e88; --pause:#edb679; --seal:#eb9982;
+  --bg:#0b1118; --base:#121b25; --panel:#0d141d; --field:#070b11;
+  --text:#d5dce5; --secondary:#a7b4c4; --muted:#8595a7; --accent:#d8c59e; --on-accent:#070b11;
+  --heading-ink:color-mix(in srgb,var(--text) 78%,var(--accent));
+  --brand-1:color-mix(in srgb,var(--accent) 78%,var(--text));
+  --brand-2:color-mix(in srgb,var(--accent) 65%,var(--base));
+  --line:#233140; --stroke:#3f5366; --separator:var(--line);
+  --grid:color-mix(in srgb,var(--stroke) 40%,transparent);
+  --hair:color-mix(in srgb,var(--stroke) 50%,transparent);
+  --rule:color-mix(in srgb,var(--accent) 38%,#4c6273);
+  --positive:#70cea9; --progress:#8db2ef; --done:#8595a7; --archive:#7b8a9c;
+  --danger:#e68c9a; --pause:#d9b580; --seal:#e89580;
+  --stroke-ink:var(--text); --stroke-mix:38%;
+  --matte:color-mix(in srgb,var(--base) 88%,#1a2533);
+  --surface:var(--matte); --hover:color-mix(in srgb,var(--stroke) 28%,var(--base));
+  --tile:linear-gradient(155deg,#0b1119,#0e1620 75%);
+  --live-face:linear-gradient(135deg,#05080d,#080f17 62%,color-mix(in srgb,var(--positive) 6%,var(--field)));
+
+  /* Keep both sliders in the same 0–100 range. At 64/46 the night wash is .018/.18. */
+  --veil:color-mix(in srgb,var(--bg) calc(100% - var(--grain) * 1.8% / .64),transparent);
+  --paper:radial-gradient(ellipse at 48% -20%,var(--base),transparent 82%),var(--xuan),var(--bg);
+  --mountain-ink:grayscale(1) invert(1) sepia(.38) hue-rotate(160deg) saturate(1.1) brightness(.78);
+  --mountain-opacity:calc(var(--ink-density) * .18 / .46);
+  --mountain-blend:screen;
+
   --shadow:0 3px 10px #0003,0 1px 3px #0002;
   --float:0 14px 58px #0009,0 2px 6px #0004;
-  --rim:inset 0 1px 0 #fff1;
-  --tile:linear-gradient(142deg,#252522,#212121 38%,#1d1d1d);
-  --paper:var(--xuan),radial-gradient(ellipse at 48% 0%,#1a1917 0%,#141416 52%,#101011 100%);
-  --veil:rgb(18 18 19 / calc(1 - var(--grain) * .65));
-  --lift-face:linear-gradient(180deg,#2d2923 0%,#201d19 100%); --lift-edge:rgba(223,191,135,.24);
-  --lift-rest:0 2px 0 #090806e6,0 4px 10px -2px rgba(0,0,0,.58),inset 0 1px 0 rgba(255,238,198,.15);
-  --lift-high:0 4px 0 #090806ee,0 10px 18px -4px rgba(0,0,0,.74),0 1px 8px rgba(223,191,135,.10),inset 0 1px 0 rgba(255,242,208,.24);
-  --lift-low:0 1px 0 #090806d9,inset 0 2px 4px rgba(0,0,0,.52);
-  --lift-small:0 2px 0 #090806d8,0 3px 8px -2px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,238,198,.16);
-  --rail:#191919; --rail-ink:#f1d098;
-  --action:#dbbd87; --action-hover:#eccf9b; --action-ink:#21190d;
-  --selection:#3c3325;
-  --mountain-ink:grayscale(1) invert(1) sepia(1) saturate(1.5) hue-rotate(-6deg);
-  --stroke-ink:#efd098;
-  --stroke-mix:14%;
-  --mist:rgba(28,26,23,.92);
-  --hair:rgba(223,191,135,.20);
-  --lift:0 16px 40px -8px rgba(0,0,0,.78),0 4px 12px -2px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,238,198,.18);
-  --island-shadow:0 10px 28px -6px rgba(0,0,0,.68),0 2px 6px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,238,198,.13);
-  --card-shadow:0 3px 0 #090806e0,0 6px 14px -4px rgba(0,0,0,.66),inset 0 1px 0 rgba(255,236,192,.12);
-  --card-shadow-hi:0 5px 0 #090806ee,0 14px 26px -6px rgba(0,0,0,.82),0 2px 10px rgba(223,191,135,.09),inset 0 1px 0 rgba(255,240,204,.24);
-  --card-shadow-pressed:0 1px 0 #090806d9,0 2px 4px rgba(0,0,0,.55),inset 0 2px 4px rgba(0,0,0,.48);
-  --ctrl-face:linear-gradient(180deg,#2d2923 0%,#201d19 100%);
-  --ctrl-face-hover:linear-gradient(180deg,#383229 0%,#26221c 100%);
-  --ctrl-edge:rgba(223,191,135,.24);
-  --ctrl-edge-hi:rgba(235,206,152,.44);
-  --ctrl-shadow:0 2px 0 #090806e6,0 4px 10px -2px rgba(0,0,0,.58),inset 0 1px 0 rgba(255,238,198,.15);
-  --ctrl-shadow-hi:0 4px 0 #090806ee,0 10px 18px -4px rgba(0,0,0,.74),0 1px 8px rgba(223,191,135,.10),inset 0 1px 0 rgba(255,242,208,.24);
-  --ctrl-shadow-pressed:0 1px 0 #090806d9,inset 0 2px 4px rgba(0,0,0,.52);
-  --well-bg:linear-gradient(180deg,#12110f 0%,#191714 100%);
-  --well-shadow:inset 0 2px 5px rgba(0,0,0,.72),0 1px 0 rgba(255,234,192,.08);
-  --pill-active-bg:linear-gradient(180deg,#403628 0%,#2b241b 100%);
-  --pill-active-edge:rgba(235,204,146,.48);
-  --glass-panel:rgb(30 27 23 / .84);
-  --glass-bar:rgb(34 31 26 / .74);
-  --glint:rgb(255 230 178 / .24);
+  --lift:0 14px 44px -6px #0008,0 3px 8px #0003;
+  --island-shadow:0 6px 18px -8px #0009;
+  --card-shadow:0 6px 18px -8px #000c,inset 0 1px 0 color-mix(in srgb,var(--positive) 16%,transparent);
+  --card-shadow-hi:0 8px 22px -8px #000c,inset 0 1px 0 var(--glint);
+  --card-shadow-pressed:inset 0 2px 4px #0007;
+  --action:var(--accent); --action-ink:var(--on-accent);
+  --action-hover:color-mix(in srgb,var(--accent) 74%,var(--text));
+  --ctrl-face:#0a1017; --ctrl-active:#060a0f; --ctrl-face-hover:var(--field);
+  --ctrl-edge:#243342; --ctrl-edge-hi:var(--stroke);
+  --glint:color-mix(in srgb,var(--accent) 8%,transparent);
+  --rim:inset 0 1px 0 var(--glint);
+  --ctrl-shadow:var(--rim),0 2px 6px #0006;
+  --ctrl-shadow-hi:var(--rim),0 3px 9px #0007;
+  --ctrl-shadow-pressed:inset 0 2px 4px #0008;
+  --lift-face:var(--ctrl-face); --lift-edge:var(--ctrl-edge);
+  --lift-rest:var(--ctrl-shadow); --lift-high:var(--ctrl-shadow-hi);
+  --lift-low:var(--ctrl-shadow-pressed); --lift-small:var(--ctrl-shadow);
+  --rail:var(--matte); --rail-ink:var(--accent); --selection:var(--ctrl-active);
+  --well-bg:var(--matte); --well-shadow:inset 0 1px 3px #0005;
+  --pill-active-bg:var(--ctrl-active);
+  --pill-active-edge:color-mix(in srgb,var(--accent) 27%,transparent);
+  --mist:color-mix(in srgb,var(--panel) 94%,transparent);
+  --glass-panel:color-mix(in srgb,var(--base) 94%,transparent);
+  --glass-bar:color-mix(in srgb,var(--base) 86%,transparent);
+  --glass-blur:blur(16px);
 }
 
 *, *::before, *::after { box-sizing: border-box; }

@@ -113,10 +113,9 @@
 .map-canvas {--cw-reserve:0px;--bar:68px;position:relative;isolation:isolate;min-height:0;flex:1;}
 .map-canvas::before {
   content:"";position:absolute;z-index:-1;pointer-events:none;inset:auto 0 0;height:min(22%,200px);
-  background:var(--landscape) center bottom/100% 100% no-repeat;mix-blend-mode:multiply;
-  opacity:calc(var(--ink-density) * .32);mask-image:linear-gradient(transparent 0%,black 50%,transparent 100%);
+  background:var(--landscape) center bottom/100% 100% no-repeat;mix-blend-mode:var(--mountain-blend);filter:var(--mountain-ink,none);
+  opacity:calc(var(--mountain-opacity) * .32);mask-image:linear-gradient(transparent 0%,black 50%,transparent 100%);
 }
-[data-mode=dark] .map-canvas::before {mix-blend-mode:screen;filter:var(--mountain-ink);}
 .map-canvas .map-viewport {
   bottom:var(--bar);background:radial-gradient(circle,color-mix(in srgb,var(--grid) 66%,transparent) .9px,transparent 1.1px) 0 0/22px 22px;
 }
@@ -192,6 +191,20 @@
 .map-related small code {font-size:13px;}
 .map-references button > span {flex:1;font-size:14px;}
 .map-references button > code {font-size:12px;}
+[data-mode=dark] .map-sheet {background:var(--matte);box-shadow:var(--island-shadow);}
+[data-mode=dark] .map-graph {background:var(--matte);}
+[data-mode=dark] .map-mode .segments {border-color:var(--line);}
+[data-mode=dark] .map-line:not(:hover,[data-lit=true]) {stroke:color-mix(in srgb,var(--secondary) 70%,var(--stroke));}
+[data-mode=dark] .map-node {background:var(--tile);box-shadow:var(--ctrl-shadow);}
+[data-mode=dark] .map-node[data-map-root] {border-color:var(--rule);}
+[data-mode=dark] .map-node:is(:hover,:focus-visible) {background:var(--field);border-color:var(--stroke);box-shadow:var(--ctrl-shadow-hi);}
+[data-mode=dark] .map-node[aria-pressed=true] {
+  background:var(--ctrl-active);border-color:var(--rule);box-shadow:var(--focus),var(--ctrl-shadow);
+}
+[data-mode=dark] .map-flow-row[data-root=true] {border-color:var(--rule);background:var(--ctrl-active);}
+[data-mode=dark] :is(.map-object h3,.map-title h2,.map-message h2,.binding-project) {color:var(--heading-ink);}
+[data-mode=dark] .map-object pre {background:var(--field);color:var(--text);}
+[data-mode=dark] .map-source-actions {background:var(--panel);}
 
 @media (min-width:981px) {
   .map-sheet[data-files=false] {--tree:0px;}

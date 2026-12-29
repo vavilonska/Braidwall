@@ -5,13 +5,13 @@
   padding-inline:max(var(--edge),env(safe-area-inset-left)) max(var(--edge),env(safe-area-inset-right));
 }
 .top .limit,.brand,.view-switch,.clock,.top-actions {display:flex;align-items:center;}
-.top .limit {position:relative;height:clamp(62px,7.5vh,78px);gap:clamp(16px,1.65vw,32px);}
+.top .limit {--lotus-width:clamp(93px,10.5vw,184px);position:relative;height:clamp(62px,7.5vh,78px);gap:clamp(16px,1.65vw,32px);}
 .top .limit::after {
   content:"";position:absolute;left:var(--edge);right:var(--edge);bottom:0;
   border-top:3px double #345c95;pointer-events:none;
 }
 .top .limit::before {
-  position:absolute; content:""; z-index:1; width:clamp(93px,10.5vw,184px); height:26px; left:50%; bottom:-10px;
+  position:absolute; content:""; z-index:1; width:var(--lotus-width); height:26px; left:50%; bottom:-10px;
   transform:translateX(-50%); pointer-events:none;
   background:url('./motifs/lotus.svg') center/96% auto no-repeat,
     linear-gradient(to right,transparent,var(--base) 10% 90%,transparent) center/100% 7px no-repeat;
@@ -44,7 +44,7 @@
 .workspace::after {
   content:""; position:absolute; z-index:-2; pointer-events:none; inset:auto 0 0;
   height:min(32vw,55%,calc(100% - var(--over-h) - 60px)); background:var(--landscape) center bottom/100% 100% no-repeat;
-  transform:scaleX(-1); mix-blend-mode:multiply; opacity:var(--ink-density); filter:saturate(1.08);
+  transform:scaleX(-1); mix-blend-mode:var(--mountain-blend); opacity:var(--mountain-opacity); filter:var(--mountain-ink,saturate(1.08));
   mask-image:linear-gradient(90deg,#0009,#0006 13%,#0009 32%,#000f 76%,#000a 86%,#000b 94%,#000);
 }
 
@@ -166,18 +166,25 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 .new-board::after {left:auto;right:0;transform:scaleX(-1);}
 
-[data-mode=dark] .workspace::after {mix-blend-mode:screen;filter:var(--mountain-ink);opacity:calc(var(--ink-density) * .8);}
-[data-mode=dark] :is(.brand,.project-name h1) {color:var(--accent);}
-[data-mode=dark] .top .limit::after {border-color:#9a8157;}
-[data-mode=dark] .top .limit::before {
-  background:url('./motifs/lotus.svg') center/96% auto no-repeat,
-    linear-gradient(to right,transparent,white 10% 90%,transparent) center/100% 7px no-repeat;
-  filter:url(#gold-ink);
+[data-mode=dark] .brand {color:var(--brand-1);}
+[data-mode=dark] .project-name h1 {color:var(--heading-ink);}
+[data-mode=dark] .top .limit::after {border-color:var(--rule);}
+@media (min-width:768px) {
+  [data-mode=dark] .top .limit::after {
+    mask-image:linear-gradient(90deg,#000 calc(50% - var(--lotus-width) / 2),transparent 0 calc(50% + var(--lotus-width) / 2),#000 0);
+  }
+  [data-mode=dark] .top .limit::before {
+    background:url('./motifs/lotus.svg') center/96% auto no-repeat;
+    filter:url(#gold-ink);
+  }
 }
-[data-mode=dark] .slug {color:#bca887;}
+[data-mode=dark] .slug {color:var(--secondary);}
 
-[data-mode=dark] .timeline {border-color:#816d4a;}
-[data-mode=dark] .foot {text-shadow:0 0 4px #000,0 0 6px #000;}
+[data-mode=dark] .timeline {border-color:color-mix(in srgb,var(--accent) 42%,var(--line));}
+[data-mode=dark] .foot {text-shadow:0 0 4px var(--bg),0 0 6px var(--bg);}
+[data-mode=dark] .run:is(:hover,:focus-visible) {background:var(--field);color:var(--heading-ink);}
+[data-mode=dark] .search:not(:focus-within) {border-color:var(--ctrl-edge);box-shadow:var(--well-shadow);}
+[data-mode=dark] .chips button[aria-pressed=true] {background:var(--ctrl-active);border-color:var(--pill-active-edge);color:var(--accent);}
 [data-mode=dark] .new-board::before,[data-mode=dark] .new-board::after {filter:url(#gold-ink);}
 
 @media (min-width:768px) and (max-height:815px) {
@@ -247,10 +254,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
   .workspace {display:flex;flex-direction:column;gap:var(--gap);padding-bottom:calc(70px + env(safe-area-inset-bottom));}
   .workspace::after {
     height:min(36svh,305px); width:100%; bottom:auto; top:max(270px,64svh - 107px);
-    background-size:auto 100%; background-position:90% bottom; opacity:calc(var(--ink-density) * .37);
+    background-size:auto 100%; background-position:90% bottom; opacity:calc(var(--mountain-opacity) * .37);
     mask-image:linear-gradient(#000 72%,transparent);
   }
-  [data-mode=dark] .workspace::after {opacity:calc(var(--ink-density) * .42);}
   .summary {min-height:135px;padding:0 4px;gap:10px;justify-content:space-between;}
   .summary > .porcelain-mark,.art-link {width:31%;top:0;height:88%;}
   .identity {width:67%;}

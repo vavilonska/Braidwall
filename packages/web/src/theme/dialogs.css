@@ -7,7 +7,8 @@ body:has(dialog[open]) {overflow:hidden;}
 }
 .bw-dialog[open] {display:flex;flex-direction:column;}
 .bw-dialog::backdrop {background:#141f2f54;backdrop-filter:blur(2.5px);}
-[data-mode=dark] .bw-dialog::backdrop {background:#05050591;}
+[data-mode=dark] .bw-dialog::backdrop {background:color-mix(in srgb,var(--field) 70%,transparent);}
+[data-mode=dark] .bw-dialog {background:var(--matte);}
 .bw-dialog.drawer {
   margin:0 0 0 auto;inset:0 0 0 auto;height:100dvh;max-height:100dvh;
   width:min(709px,100vw);border-radius:0;border:none;border-left:1px solid var(--line);
@@ -22,7 +23,7 @@ body:has(dialog[open]) {overflow:hidden;}
 }
 .sheet-header h2:focus {outline:none;}
 .sheet-header h2 svg {color:var(--accent);}
-[data-mode=dark] .sheet-header {background:#1d1c1980;}
+[data-mode=dark] .sheet-header {background:var(--panel);}
 .bw-dialog-body {padding:var(--gutter);min-height:0;overflow-y:auto;overscroll-behavior:contain;}
 .drawer > .bw-dialog-body {padding:0;overflow:hidden;flex:1;}
 .bw-between {display:flex;align-items:center;justify-content:space-between;gap:10px;}
@@ -60,10 +61,9 @@ body:has(dialog[open]) {overflow:hidden;}
 }
 .bw-gate::before {
   position:absolute;content:"";z-index:-1;inset:auto 0 0;height:clamp(185px,34vw,68dvh);
-  background:var(--landscape) bottom center/cover no-repeat;mix-blend-mode:multiply;
-  opacity:var(--ink-density);pointer-events:none;
+  background:var(--landscape) bottom center/cover no-repeat;mix-blend-mode:var(--mountain-blend);
+  opacity:var(--mountain-opacity);filter:var(--mountain-ink,none);pointer-events:none;
 }
-[data-mode=dark] .bw-gate::before {mix-blend-mode:screen;filter:var(--mountain-ink);}
 .gate-brand {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:15px;border-bottom:3px double var(--accent);}
 .bw-gate section,.bw-gate form {display:grid;gap:19px;grid-template-columns:minmax(0,1fr);width:100%;}
 .bw-gate .bw-card {
@@ -77,6 +77,17 @@ body:has(dialog[open]) {overflow:hidden;}
 .bw-gate .primary {min-height:42px;}
 .bw-gate .segments button {min-height:36px;}
 .bw-gate button:not(.primary,.tool,.mode-switch,.segments button) {min-height:38px;color:var(--accent);background:var(--soft);}
+[data-mode=dark] .bw-gate .bw-card {background:var(--matte);box-shadow:var(--lift);}
+[data-mode=dark] .gate-brand {border-color:var(--rule);}
+[data-mode=dark] .bw-gate :is(h1,h2) {color:var(--heading-ink);}
+[data-mode=dark] .bw-gate input {box-shadow:var(--well-shadow);border-color:var(--ctrl-edge);}
+[data-mode=dark] .bw-gate input:focus-visible {border-color:var(--stroke);box-shadow:var(--focus);}
+[data-mode=dark] .bw-gate button:not(.primary,.tool,.mode-switch,.segments button) {
+  background:var(--ctrl-face);border:1px solid var(--ctrl-edge);box-shadow:var(--ctrl-shadow);
+}
+[data-mode=dark] .bw-gate button:not(.primary,.tool,.mode-switch,.segments button):enabled:hover {
+  background:var(--ctrl-active);border-color:var(--ctrl-edge-hi);
+}
 @media(max-height:815px) { .sheet-header {min-height:57px;padding-block:9px;} }
 @media(max-width:767px){
   .bw-dialog.drawer {width:100%;--gutter:18px;border:none;}

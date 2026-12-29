@@ -111,27 +111,26 @@
 .timeline-node .node-title { color:#102f58; }
 .duration { color:#4e6683; }
 .columns .today { background:linear-gradient(to bottom,#658ab532,#728eac17); }
-[data-mode=dark] .ruler {background:linear-gradient(90deg,#22211f,#1c1c1b 58%,#22211e);border-color:var(--line);}
-[data-mode=dark] .ruler time[aria-current] b {background:#d0b07a;color:#231b0f;}
-[data-mode=dark] .ruler time[aria-current] b::before {border-color:#33281875;}
+[data-mode=dark] .ruler {background:var(--panel);border-color:var(--line);}
+[data-mode=dark] .ruler time[aria-current] b {background:var(--accent);color:var(--on-accent);}
+[data-mode=dark] .ruler time[aria-current] b::before {border-color:color-mix(in srgb,var(--on-accent) 45%,transparent);}
 [data-mode=dark] .viewport {background:transparent;}
-[data-mode=dark] .lane-heading {text-shadow:0 0 4px #121213,0 0 8px #121213;}
-[data-mode=dark] .columns .today {background:linear-gradient(#d9bd8a20,#d9bd8a0a);}
+[data-mode=dark] .lane-heading {text-shadow:0 0 4px var(--bg),0 0 8px var(--bg);}
+[data-mode=dark] .columns .today {background:linear-gradient(color-mix(in srgb,var(--positive) 6%,transparent),transparent);}
 [data-mode=dark] .timeline-node {
-  border-color:#50483d; border-top-color:#a99470; background:var(--tile); box-shadow:var(--shadow);
+  border-color:var(--stroke); border-top-color:var(--muted); background:var(--tile); box-shadow:var(--card-shadow);
 }
-[data-mode=dark] .timeline-node::before {border-color:#e3c58710;}
+[data-mode=dark] .timeline-node::before {border-color:var(--hair);}
 [data-mode=dark] .timeline-node::after {filter:url(#gold-ink);}
 [data-mode=dark] .timeline-node:is([data-state=active],[data-state=running]) {
-  border-color:#a88d59; border-top-color:#e5c17f;
-  background:linear-gradient(120deg,#322c24,#29251f 56%,#30291f);
-  box-shadow:0 2px 10px #0004,0 0 0 2px #e7bf8411;
+  border-color:var(--stroke); border-top-color:var(--lane);
+  background:var(--field);
 }
 [data-mode=dark] .viewport:not(.is-dragging) .timeline-node:is(:hover,:focus-visible) {
-  border-color:var(--accent);box-shadow:0 3px 12px #0004,0 0 0 3px #e7bf8424;
+  border-color:var(--accent);box-shadow:var(--card-shadow-hi);
 }
-[data-mode=dark] .timeline-node .node-title {color:#f4eddc;}
-[data-mode=dark] .duration {color:#bcb4a8;}
+[data-mode=dark] .timeline-node .node-title {color:var(--heading-ink);}
+[data-mode=dark] .duration {color:var(--secondary);}
 
 .timeline-node .state {min-width:0;}
 .node-meta .duration,.branch-count {flex:none;}

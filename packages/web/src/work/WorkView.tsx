@@ -1,7 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
-  Activity, ArrowUpRight, Bell, ChevronDown, ChevronRight, Clock3, FolderKanban, GitBranch,
-  Layers, Orbit, Radio, RefreshCw, SquareTerminal, Timer, Triangle, TriangleAlert, WifiOff, X,
+  Activity, ArrowUpRight, Bell, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Clock3, CloudCog,
+  Eye, FolderKanban, GitBranch, Hourglass, Layers, MessageCircleQuestion, Orbit, Radio, RefreshCw,
+  ShieldQuestion, SquareTerminal, Timer, Triangle, TriangleAlert, Unplug, WifiOff, X,
 } from 'lucide-react';
 import {
   activityClients, activityPhases,
@@ -23,6 +24,10 @@ export const phaseLabel: Record<ActivityPhase, string> = {
 };
 
 const emblems = { AGY: Triangle, OMP: Orbit, Codex: SquareTerminal };
+const stamps = {
+  done: CircleCheck, approval: ShieldQuestion, waiting_user: MessageCircleQuestion,
+  upstream: Hourglass, async: CloudCog, lost: Unplug, observed: Eye,
+};
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
 const tokenCount = new Intl.NumberFormat('en-US');
 const shortCount = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
@@ -51,6 +56,7 @@ function formatDurationMs(ms: number) {
 
 function stoppedAt(agent: ActivityInstance): number | null {
   if (agent.phase === 'lost') return agent.lastSeenAt;
+  if (agent.phase === 'done') return agent.endedAt ?? agent.lastSeenAt;
   return agent.endedAt;
 }
 
@@ -60,7 +66,11 @@ function ClientMark({ client }: { client: ActivityClient }) {
 }
 
 function PhaseStamp({ phase }: { phase: ActivityPhase }) {
-  return <span className="wk-phase" data-phase={phase}>{phaseLabel[phase]}</span>;
+  const Icon = phase === 'running' ? null : stamps[phase];
+  return <span className="wk-phase" data-phase={phase}>
+    {Icon ? <Icon size={14} aria-hidden /> : <i className="wk-signal" aria-hidden><i /><i /><i /><i /></i>}
+    {phaseLabel[phase]}
+  </span>;
 }
 
 function Ticking({ start }: { start: number }) {
@@ -81,18 +91,46 @@ function VisibleTimer({ start }: { start: number }) {
   return <span className="wk-timer" ref={ref}>{visible ? <Ticking start={start} /> : '—'}</span>;
 }
 
+function Duration({ agent, short = false }: { agent: ActivityInstance; short?: boolean }) {
+  if (agent.startedAt === null) return null;
+  const stop = stoppedAt(agent);
+  return <span className="wk-duration" title={agent.phase === 'lost' ? '截至失联前最后心跳' : '历时'}>
+    {!short && (agent.phase === 'done' ? '历时 ' : <Timer size={14} aria-hidden />)}
+    {stop === null ? <VisibleTimer start={agent.startedAt} /> : formatDurationMs(stop - agent.startedAt)}
+  </span>;
+}
+
 function Readings({ agent }: { agent: ActivityInstance }) {
   const { startedAt, spend } = agent;
-  const stop = stoppedAt(agent);
   return <span className="wk-readings">
     {agent.phase === 'observed' ? <span>最近观测 {clockTime(agent.lastSeenAt)}</span> : <>
       <span title="开始时间"><Clock3 size={13} aria-hidden />{startedAt === null ? '开始未知' : clockTime(startedAt)}</span>
-      {startedAt !== null && <span title={agent.phase === 'lost' ? '截至失联前最后心跳' : '历时'}>
-        <Timer size={14} aria-hidden />{stop === null ? <VisibleTimer start={startedAt} /> : formatDurationMs(stop - startedAt)}
-      </span>}
+      <Duration agent={agent} />
     </>}
     <span className="wk-cost" title={`${spendKind[spend.kind]} · ${spend.note}`}>{spendText(spend)}</span>
   </span>;
+}
+
+function DoneStack({ box, stack, toggle }: {
+  box: WorkBox; stack: NonNullable<WorkBox['stack']>; toggle: () => void;
+}) {
+  const { expanded, count, project, latest, parent } = stack;
+  const hint = parent ? `父项 · ${parent.title}` : `最近 · ${latest.title}`;
+  const action = expanded ? '收起' : '展开';
+  const Chevron = expanded ? ChevronUp : ChevronDown;
+  return <button type="button" className="wk-stack" data-box={box.id} data-tone={box.projectTone}
+    style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
+    data-layers={Math.min(3, count)} aria-expanded={expanded} onClick={toggle}
+    aria-label={`${action}${project.name}的 ${count} 个已完成实例`} title={hint}>
+    <span className="wk-cover">
+      <span className="wk-stack-icon"><Layers size={21} aria-hidden /></span>
+      <span className="wk-stack-info">
+        <span className="wk-stack-label">已完成 <b>{count}</b></span>
+        {!expanded && <span className="wk-last-done">{hint}</span>}
+      </span>
+      <span className="wk-disclose">{action}<Chevron size={15} aria-hidden /></span>
+    </span>
+  </button>;
 }
 
 function WorkCard({ agent, box, standalone, canFold, select, fold, options, selected, lod, agents }: {
@@ -122,7 +160,7 @@ function WorkCard({ agent, box, standalone, canFold, select, fold, options, sele
   </span>;
 
   return <div className="wk-card" style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
-    data-tone={box.projectTone} data-row={row}
+    data-tone={box.projectTone} data-row={row} data-phase={phase}
     data-nested={time && box.depth > 0}
     data-short={short} data-context={box.context} data-selected={box.members.includes(selected)}
     data-fold={canFold ? (hidden && box.pending ? 'pending' : 'yes') : undefined}>
@@ -133,6 +171,7 @@ function WorkCard({ agent, box, standalone, canFold, select, fold, options, sele
         <ClientMark client={agent.client} /><strong className="cut">{title}</strong>
         {(time || row) && tags}
         <PhaseStamp phase={phase} />
+        {time && (phase === 'running' || phase === 'done') && <Duration agent={agent} short />}
         {time && <span className="wk-cost" title={`${spendKind[agent.spend.kind]} · ${agent.spend.note}`}>
           {spendText(agent.spend)}
         </span>}
@@ -269,6 +308,14 @@ function Timeline({ layout, agents, selected, select }: {
       </span>)}</div>
       {ticks}
       {boxes.map(box => {
+        if (box.stack) {
+          const { latest } = box.stack;
+          return <div key={box.id} className="wk-track" style={{ top: box.y, height: box.h }}>
+            <span className="wk-range-summary"><CircleCheck size={14} aria-hidden />
+              最后完成 <time>{clockTime(latest.endedAt ?? latest.lastSeenAt)}</time>
+            </span>
+          </div>;
+        }
         const agent = agents.get(box.id)!;
         const inspect = () => select(agent.instanceId);
         const last = point(axis, agent.lastSeenAt);
@@ -276,18 +323,19 @@ function Timeline({ layout, agents, selected, select }: {
           ? agent.segments
           : agent.startedAt !== null && agent.phase !== 'observed'
             ? [{ from: agent.startedAt, to: stoppedAt(agent), phase: agent.phase }]
-            : [];
-        return <div key={agent.instanceId} className="wk-track" data-selected={box.members.includes(selected)}
+            : agent.phase === 'done' ? [{ from: stoppedAt(agent)!, to: stoppedAt(agent), phase: agent.phase }] : [];
+        return <div key={agent.instanceId} className="wk-track" data-phase={agent.phase} data-selected={box.members.includes(selected)}
           style={{ top: box.y, height: box.h }}>
           {agent.phase === 'observed' ? <button type="button" tabIndex={-1} className="wk-point" onClick={inspect}
             style={{ left: last }} aria-label={`查看 ${agent.title} 最近观测`}>
             <i className="wk-band" data-phase="observed" />
             <span data-left={last > axis.width / 2}>最近观测 {clockTime(agent.lastSeenAt)} · 待确认</span>
-          </button> : segments.map(({ from, to, phase }) => {
+          </button> : segments.map(({ from, to: end, phase }, index) => {
+            const to = end ?? stoppedAt(agent);
             const label = `${intervalLabel[phase]} · ${clockTime(from)} — ${to === null ? '当前' : clockTime(to)}`;
             const left = Math.max(0, point(axis, from));
             const right = to === null ? undefined : Math.min(axis.width, point(axis, to));
-            return <button key={`${from}:${phase}`} type="button" className="wk-band" data-phase={phase} data-open={to === null}
+            return <button key={`${from}:${phase}:${index}`} type="button" className="wk-band" data-phase={phase} data-open={to === null}
               tabIndex={-1} onClick={inspect} title={label} aria-label={`${agent.title}，${label}`}
               style={{ left, width: right === undefined ? `max(4px, calc(var(--wk-now) - ${left}px))` : Math.max(4, right - left) }} />;
           })}
@@ -390,6 +438,9 @@ export function WorkView({
   const [phase, setPhase] = useState<ActivityPhase | 'all'>('all');
   const [selected, setSelected] = useState('');
   const [folded, setFolded] = useState<string[]>([]);
+  const [expandedDone, setExpandedDone] = useState(() => new Set<string>());
+  // Done-only starts open, with its own per-visit exceptions.
+  const [collapsedDone, setCollapsedDone] = useState(() => new Set<string>());
   const [showInbox, setShowInbox] = useState(false);
 
   useLayoutEffect(() => {
@@ -415,8 +466,8 @@ export function WorkView({
 
   const snapshot = connection.status === 'ready' ? connection.snapshot : null;
   const options: WorkOptions = useMemo(
-    () => ({ mode, project, client, phase, focus: selected, folded }),
-    [mode, project, client, phase, selected, folded],
+    () => ({ mode, project, client, phase, focus: selected, folded, expandedDone, collapsedDone }),
+    [mode, project, client, phase, selected, folded, expandedDone, collapsedDone],
   );
 
   const layout = useMemo(
@@ -432,10 +483,59 @@ export function WorkView({
   const onlineCollectors = snapshot?.collectors.filter(c => c.online).length ?? 0;
   const totalCollectors = snapshot?.collectors.length ?? 0;
 
+  // The camera must see the newly expanded scene before resolving a hidden id.
+  useLayoutEffect(() => {
+    if (selected) cameraApi.current?.locate(selected, true);
+  }, [selected]);
+
+  function changePhase(next: ActivityPhase | 'all') {
+    setSelected('');
+    if (phase === 'done') setCollapsedDone(new Set());
+    setPhase(next);
+  }
+
+  function showDone(key: string, open: boolean) {
+    const filtered = phase === 'done';
+    (filtered ? setCollapsedDone : setExpandedDone)(prev => {
+      if (prev.has(key) === (filtered ? !open : open)) return prev;
+      const next = new Set(prev);
+      if (filtered ? !open : open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }
+
+  function toggleStack(box: WorkBox) {
+    const { project, expanded } = box.stack!;
+    if (expanded && selectedAgent?.phase === 'done' && projectKeyOf(selectedAgent) === project.key) setSelected('');
+    if (!expanded && folded.length && phase !== 'done') {
+      // Open only those manual folds that would still conceal archived rows.
+      const reveal = new Set<string>();
+      for (const id of box.members) {
+        let item = agents.get(id);
+        while (item && projectKeyOf(item) === project.key && !reveal.has(item.instanceId)) {
+          reveal.add(item.instanceId);
+          item = item.parentId ? agents.get(item.parentId) : undefined;
+        }
+      }
+      setFolded(prev => prev.filter(id => !reveal.has(id)));
+    }
+    showDone(project.key, !expanded);
+  }
+
   function pick(id: string) {
+    const agent = agents.get(id);
+    if (!agent) return;
+    const key = projectKeyOf(agent);
+    if (!layout?.boxes.some(box => box.id === id || box.members.includes(id))) {
+      if (project !== 'all' && project !== key) setProject('all');
+      if (client !== 'all' && client !== agent.client) setClient('all');
+      if (phase !== 'all' && phase !== agent.phase) changePhase('all');
+    }
+    if (agent.phase === 'done') showDone(key, true);
+    if (selected === id) cameraApi.current?.locate(id, true);
     setSelected(id);
     setShowInbox(false);
-    cameraApi.current?.locate(id, true);
   }
 
   function toggleFold(id: string) {
@@ -463,7 +563,7 @@ export function WorkView({
         <FolderKanban size={14} aria-hidden />
         <span>{project === 'all' ? '全部项目' : layout?.projects.find(p => p.key === project)?.name ?? '项目'}</span>
         <ChevronDown size={13} aria-hidden />
-        <select aria-label="按项目筛选" value={project} onChange={e => setProject(e.target.value)}>
+        <select aria-label="按项目筛选" value={project} onChange={e => { setSelected(''); setProject(e.target.value); }}>
           <option value="all">全部项目</option>
           {(layout?.projects ?? []).map(p => <option key={p.key} value={p.key}>{p.name} ({p.slug})</option>)}
         </select>
@@ -472,7 +572,7 @@ export function WorkView({
       <label className="wk-choice">
         <span>{client === 'all' ? '全部客户端' : client}</span>
         <ChevronDown size={13} aria-hidden />
-        <select aria-label="按客户端筛选" value={client} onChange={e => setClient(e.target.value as ActivityClient | 'all')}>
+        <select aria-label="按客户端筛选" value={client} onChange={e => { setSelected(''); setClient(e.target.value as ActivityClient | 'all'); }}>
           <option value="all">全部客户端</option>
           {activityClients.map(c => <option key={c} value={c}>{c}</option>)}
         </select>
@@ -481,7 +581,7 @@ export function WorkView({
       <label className="wk-choice">
         <span>{phase === 'all' ? '全部状态' : phaseLabel[phase]}</span>
         <ChevronDown size={13} aria-hidden />
-        <select aria-label="按状态筛选" value={phase} onChange={e => setPhase(e.target.value as ActivityPhase | 'all')}>
+        <select aria-label="按状态筛选" value={phase} onChange={e => changePhase(e.target.value as ActivityPhase | 'all')}>
           <option value="all">全部状态</option>
           {activityPhases.map(p => <option key={p} value={p}>{phaseLabel[p]}</option>)}
         </select>
@@ -541,7 +641,7 @@ export function WorkView({
       </div>}
       {snapshot && layout && snapshot.instances.length > 0 && !layout.boxes.length && <div className="wk-empty" role="status">
         <strong>当前筛选条件下没有匹配的实例</strong>
-        <button type="button" className="subtle" onClick={() => { setProject('all'); setClient('all'); setPhase('all'); }}>
+        <button type="button" className="subtle" onClick={() => { setProject('all'); setClient('all'); changePhase('all'); }}>
           清除筛选
         </button>
       </div>}
@@ -555,18 +655,18 @@ export function WorkView({
         {lod => {
           const visibleParents = new Set<string>();
           for (const box of layout.boxes) {
-            const p = agents.get(box.id)?.parentId;
-            if (p) visibleParents.add(p);
+            if (box.parentId) visibleParents.add(box.parentId);
           }
           const focused = !!selected && layout.boxes.some(box => box.id === selected);
           return <div className="wk-scene" data-mode-work={mode} data-lod={lod}>
             {mode === 'tree' ? <ProjectIslands layout={layout} agents={agents} />
               : <Timeline layout={layout} agents={agents} selected={selected} select={pick} />}
             {layout.boxes.map(box => {
+              if (box.stack) return <DoneStack key={box.id} box={box} stack={box.stack} toggle={() => toggleStack(box)} />;
               const agent = agents.get(box.id)!;
               return <WorkCard key={box.id} agent={agent} agents={agents} box={box} options={options}
                 standalone={standaloneSlugs.has(box.projectSlug)}
-                canFold={!focused && (visibleParents.has(box.id) || box.members.length > 1)}
+                canFold={phase !== 'done' && !focused && (visibleParents.has(box.id) || box.members.length > 1)}
                 selected={selected} lod={lod} select={pick} fold={toggleFold} />;
             })}
           </div>;

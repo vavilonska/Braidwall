@@ -150,8 +150,12 @@
 }
 
 [data-mode=dark] .cam-root .cam-map button.cam-navigate {
-  background: rgba(12, 11, 10, .65);
-  border: 1px solid rgba(223, 191, 135, .16);
+  background: var(--field);
+  border-color: var(--ctrl-edge);
+}
+
+[data-mode=dark] .cam-root :is(.cam-controls, .cam-map) button:active:not(:disabled) {
+  background: var(--ctrl-active);
 }
 
 .cam-navigate > svg {

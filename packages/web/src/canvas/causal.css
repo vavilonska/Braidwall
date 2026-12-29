@@ -50,7 +50,7 @@
   backdrop-filter: blur(12px) saturate(1.06);
 }
 [data-mode=dark] :is(.wa-corner, .wa-date-rail, .wa-lane-rail) {
-  background: rgba(19, 17, 15, .86);
+  background: color-mix(in srgb, var(--bg) 89%, transparent);
 }
 .wa-corner {
   top: 0;
@@ -115,6 +115,9 @@
 }
 .wa-day-slot:is([data-cursor=true], :hover, :focus-within)::after {
   box-shadow: inset 0 -1.5px 0 var(--accent);
+}
+[data-mode=dark] .wa-day-slot:has(.wa-label b) {
+  background: color-mix(in srgb, var(--positive) 3%, transparent);
 }
 .wa-label {
   container-type: inline-size;
@@ -272,6 +275,14 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   width: 1px;
   background: linear-gradient(var(--wa-ink), var(--wa-rule) 25%, var(--wa-rule));
 }
+/* The time frontier stays in place when the trace cursor moves to a past day. */
+[data-mode=dark] .wa-pointer[data-frontier=true] {
+  background: linear-gradient(color-mix(in srgb, var(--positive) 6%, transparent),
+    color-mix(in srgb, var(--accent) 2%, transparent) 68%, transparent);
+  border-left: 1px solid color-mix(in srgb, var(--accent) 16%, transparent);
+  opacity: 1;
+}
+[data-mode=dark] .wa-pointer[data-frontier=true]::before { content: none; }
 .wa-row { z-index: 0; border-bottom: 1px solid var(--grid); pointer-events: none; }
 
 .wa-edges { inset: 0; z-index: 1; overflow: visible; }
@@ -288,6 +299,11 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
 .wa-edges path[data-bundle=true] { stroke-width: 2; }
 .wa-edges path.wa-skip { stroke: var(--pause); stroke-width: 2; stroke-dasharray: 2 5; }
 .wa-rest { opacity: .72; }
+[data-mode=dark] .wa-rest { opacity: .9; }
+[data-mode=dark] .wa-rest path[data-history=true] {
+  stroke: color-mix(in srgb, var(--stroke) 78%, var(--accent));
+  opacity: .62;
+}
 .wa-edges .wa-lit > path { stroke-width: 2.5; }
 .wa-edges .wa-lit > path:not([data-reverse=true], .wa-skip, .wa-pulse) { stroke: var(--accent); }
 .wa-scene[data-tracing=true] .wa-rest { opacity: .14; }
@@ -327,16 +343,36 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   pointer-events: none;
 }
 [data-mode=dark] .wa-face {
-  background: linear-gradient(150deg, #2b2722 0%, #211f1c 50%, #1a1816 100%);
-  border-color: color-mix(in srgb, var(--wa-tone) 34%, rgba(223, 191, 135, .20));
+  border-color: color-mix(in srgb, var(--wa-tone) 32%, var(--line));
   border-top-color: var(--wa-tone);
 }
-[data-mode=dark] .wa-face::after {
-  border-color: rgba(232, 200, 140, .10);
-}
 [data-mode=dark] :where(.wa-box:is([data-status=active], [data-status=running])) .wa-face {
-  background: linear-gradient(128deg, #372f23 0%, #27221b 56%, #31291e 100%);
-  border-color: color-mix(in srgb, var(--wa-tone) 48%, rgba(223, 191, 135, .36));
+  background: linear-gradient(135deg, #05080d, #080f17 62%, color-mix(in srgb, var(--wa-tone) 6%, var(--field)));
+  border-color: color-mix(in srgb, var(--wa-tone) 46%, var(--line));
+  border-top-color: var(--wa-tone);
+  --wa-relief: 0 6px 18px -8px #000c, inset 0 1px 0 color-mix(in srgb, var(--wa-tone) 16%, transparent);
+}
+[data-mode=dark] :is([data-status=active], [data-status=running]) .wa-sprig { opacity: .14; }
+
+/* Keep the slip's pin in the background: ::before extends the lifted hit area,
+   and ::after carries the readable stamp at the smallest camera scale. */
+[data-mode=dark] :where(.wa-box:is([data-status=done], [data-status=sealed])) .wa-face {
+  --wa-mini-rule: 1px;
+  background: linear-gradient(transparent, color-mix(in srgb, var(--accent) 55%, var(--stroke)), transparent)
+    left center / 2px 56% no-repeat color-mix(in srgb, var(--bg) 68%, transparent);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+  border: 1px solid color-mix(in srgb, var(--line) 66%, transparent);
+  box-shadow: none;
+}
+[data-mode=dark] :where(.wa-box:is([data-status=done], [data-status=sealed])) .wa-face::after {
+  content: none;
+  border: none;
+}
+[data-mode=dark] :is([data-status=done], [data-status=sealed]) .wa-sprig { display: none; }
+[data-mode=dark] :is([data-status=done], [data-status=sealed]) .wa-status {
+  color: var(--muted);
+  font-weight: 450;
 }
 .wa-sprig { position: absolute; bottom: 1px; right: 1px; color: var(--wa-tone); opacity: .105; pointer-events: none; }
 .wa-line, .wa-status, .wa-owner, .wa-warning, .wa-metrics, .wa-total {
@@ -386,21 +422,36 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
 .wa-box[data-related=true] .wa-face { border-color: var(--wa-tone); }
 .wa-face:is(:hover, :focus-visible) { border-color: color-mix(in srgb, var(--accent) 72%, var(--line)); --wa-relief: var(--card-shadow-hi); }
 [data-mode=dark] .wa-face:is(:hover, :focus-visible) {
-  border-color: color-mix(in srgb, var(--wa-tone) 46%, rgba(242, 214, 158, .38));
-  background: linear-gradient(150deg, #353028 0%, #27241f 52%, #1f1d19 100%);
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--line));
 }
 .wa-face:enabled:active { --wa-relief: var(--card-shadow-pressed); }
 .wa-box[data-selected=true] .wa-face {
   border-color: var(--accent);
   box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px var(--soft), var(--wa-layers, var(--wa-relief));
+}
+[data-mode=light] .wa-box[data-selected=true] .wa-face {
   background: linear-gradient(var(--soft), var(--soft)), var(--tile);
 }
 [data-mode=dark] .wa-box[data-selected=true] .wa-face {
-  background: linear-gradient(135deg, #3c3325 0%, #2a241c 100%);
+  box-shadow: 0 0 0 3px var(--soft), var(--wa-layers, var(--wa-relief));
 }
 .wa-scene[data-lod=detail] .wa-face:not(.wa-cluster) { padding: 5px 10px 4px; }
 .wa-scene[data-lod=detail] .wa-title { font-size: 15.5px; }
 .wa-scene[data-lod=detail] .wa-abstract { font-size: 11.5px; line-height: 1.25; }
+[data-mode=dark] .wa-scene:not([data-lod=mark]) :is([data-status=done], [data-status=sealed]) .wa-face {
+  padding-left: 14px;
+}
+[data-mode=dark] :is([data-status=done], [data-status=sealed]) .wa-title {
+  color: color-mix(in srgb, var(--text) 78%, var(--muted));
+  font-size: 15px;
+  font-weight: 500;
+}
+[data-mode=dark] :is([data-status=done], [data-status=sealed]):is(:hover, :focus-within, [data-selected=true]) .wa-face {
+  background-color: color-mix(in srgb, var(--bg) 48%, var(--base));
+}
+[data-mode=dark] :is([data-status=done], [data-status=sealed])[data-related=true] .wa-title {
+  color: var(--heading-ink);
+}
 
 .wa-cluster {
   border-color: color-mix(in srgb, var(--accent) 54%, var(--line));
@@ -416,9 +467,10 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   cursor: pointer;
 }
 [data-mode=dark] .wa-cluster {
-  background: linear-gradient(135deg, #342c21 0%, #24201a 56%, #1c1915 100%);
-  border-color: rgba(232, 200, 140, .42);
-  border-top-color: #ecd098;
+  --wa-edge: color-mix(in srgb, var(--accent) 26%, var(--stroke));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent) 5%, #0e1620), #111923);
+  border-color: var(--wa-edge);
+  border-top-color: var(--accent);
 }
 .wa-cluster .wa-burst-hint { opacity: .68; }
 .wa-cluster:is(:hover, :focus-visible) .wa-burst-hint { opacity: 1; }
@@ -452,7 +504,8 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   background: radial-gradient(ellipse at 50% 48%, rgb(250 252 253 / .08), rgb(207 225 240 / .38));
 }
 [data-mode=dark] .wa-burst-scrim {
-  background: radial-gradient(ellipse at 50% 48%, rgb(42 35 23 / .08), rgb(13 12 11 / .48));
+  background: radial-gradient(ellipse at 50% 48%, color-mix(in srgb, var(--base) 8%, transparent),
+    color-mix(in srgb, var(--field) 48%, transparent));
 }
 .wa-burst-bar {
   position: relative;
@@ -472,7 +525,7 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   box-shadow: var(--lift);
 }
 [data-mode=dark] .wa-burst-bar {
-  border-color: rgba(232, 200, 140, .36);
+  border-color: var(--ctrl-edge-hi);
 }
 .wa-burst-meta { display: inline-flex; align-items: center; gap: 8px; color: var(--heading-ink); }
 .wa-burst-meta svg { color: var(--accent); }
@@ -513,15 +566,17 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
 .wa-scene[data-lod=mark] .wa-box[data-gap=true] .wa-title { padding-right: 73px; }
 .wa-scene[data-lod=mark] .wa-cluster {
   align-items: center;
+  font-size: 18px;
+}
+[data-mode=light] .wa-scene[data-lod=mark] .wa-cluster {
   background: var(--accent);
   color: var(--on-accent);
   border-color: var(--accent);
-  font-size: 18px;
 }
 .wa-scene[data-lod=mark] .wa-total { flex: none; font-size: 30px; gap: 10px; line-height: 1.15; }
 .wa-scene[data-lod=mark] .wa-box[data-gap=true] .wa-cluster { align-items: start; }
 .cam-world[data-mini] .wa-face > * { display: none; }
-.cam-world[data-mini] .wa-face { padding: 0; justify-content: center; align-items: center; border-top-width: 6px; }
+.cam-world[data-mini] .wa-face { padding: 0; justify-content: center; align-items: center; border-top-width: var(--wa-mini-rule, 6px); }
 .cam-world[data-mini] .wa-face::after { content: attr(data-stamp); display: grid; place-items: center; font: 650 36px/1.2 var(--heading); }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -552,6 +607,7 @@ button.wa-label:is(:hover, :focus-visible) { background-color: var(--soft); colo
   .wa-scene .wa-cluster:active { --wa-step: 2px; }
   .wa-scene .wa-cluster:active .wa-burst-hint { scale: .9; rotate: 0deg; transition-duration: 80ms; }
   .wa-rest, .wa-box { transition: opacity .18s ease; }
+  .wa-title { transition: color .18s ease; }
   .wa-edges path.wa-pulse {
     display: inline; marker: none; stroke: var(--panel); stroke-width: 1.35;
     stroke-dasharray: 5 19; opacity: .58; animation: bw-flow 2.8s linear infinite;

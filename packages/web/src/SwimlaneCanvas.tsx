@@ -102,7 +102,7 @@ function Ink({ id }: { id: string }) {
   </defs>;
 }
 
-function WorldGuides({ layout, cursor }: { layout: CausalLayout; cursor: string }) {
+function WorldGuides({ layout, cursor, today }: { layout: CausalLayout; cursor: string; today: string }) {
   const first = layout.days[0];
   const left = layout.rows[0];
   if (!first || !left) return null;
@@ -114,6 +114,7 @@ function WorldGuides({ layout, cursor }: { layout: CausalLayout; cursor: string 
   return <>
     {layout.days.map(day => (
       <i key={day.date} className="wa-pointer" data-cursor={day.date === cursor}
+        data-frontier={day.date === today || day === end}
         style={{ left: day.x, top: 0, width: day.w, height: bottom }} aria-hidden />
     ))}
     {layout.rows.map(row => (
@@ -278,10 +279,10 @@ function BurstHeader({ board, spread, burstBoxes, onExpandDay, onSelectExternal,
 }
 
 function CausalScene({
-  board, layout, lod, burst, selectedId, hoveredId, onHoverNode, cursor, index: sharedIndex, onOpen, expand, reveal,
+  board, layout, lod, burst, selectedId, hoveredId, onHoverNode, guides, index: sharedIndex, onOpen, expand, reveal,
 }: {
   board: Board; layout: CausalLayout; lod: Lod; burst?: boolean; selectedId: string;
-  hoveredId?: string; onHoverNode?: (id: string) => void; cursor?: string;
+  hoveredId?: string; onHoverNode?: (id: string) => void; guides?: ReactElement;
   index?: ReturnType<typeof indexWall>;
   onOpen: (node: WallNode) => void; expand: (cell: SpreadCell) => void; reveal?: (node: WallNode) => void;
 }) {
@@ -294,7 +295,6 @@ function CausalScene({
   const setHovered = onHoverNode ?? setLocalHovered;
   const focus = selectedId || (ownIndex.boxes.has(hovered) ? hovered : '');
   const family = useMemo(() => focus ? causalLineage(board.nodes, focus) : null, [board.nodes, focus]);
-  const activeCursor = cursor ?? nodes.get(focus)?.date ?? layout.days.at(-1)?.date ?? '';
 
   const quiet: ReactElement[] = [];
   const lit: ReactElement[] = [];
@@ -307,9 +307,13 @@ function CausalScene({
       const boxB = ownIndex.boxes.get(b);
       return (status === 'running' || status === 'active') && !!boxA && !!boxB && boxA.x < boxB.x;
     });
+    const history = !edge.reverse && !flow && edge.pairs.every(([, to]) => {
+      const status = nodes.get(to)?.status;
+      return status === 'done' || status === 'sealed';
+    });
     const group = hit ? lit : quiet;
     const key = `${edge.from}:${edge.to}`;
-    group.push(<path key={key} d={edge.d} data-cross={edge.cross} data-flow={flow}
+    group.push(<path key={key} d={edge.d} data-cross={edge.cross} data-flow={flow} data-history={history}
       data-reverse={edge.reverse} data-bundle={edge.count > 1} />);
     if (flow && !edge.cross) group.push(<path key={`pulse:${key}`} d={edge.d} className="wa-pulse" />);
   }
@@ -324,7 +328,7 @@ function CausalScene({
   return <div className="wa-scene" data-lod={lod} data-tracing={!!family}
     data-burst={burst ? 'true' : undefined}
     style={{ width: layout.width, height: layout.height }}>
-    {!burst && <WorldGuides layout={layout} cursor={activeCursor} />}
+    {guides}
     <svg className="wa-edges" width={layout.width} height={layout.height} aria-hidden>
       <Ink id={ink} />
       <g fill="none" markerStart={`url(#${ink}-port)`} markerEnd={`url(#${ink}-arrow)`}>
@@ -360,6 +364,8 @@ function CausalScene({
           aria-label={tip} title={tip}
           onMouseEnter={() => { if (node) setHovered(node.id); }}
           onMouseLeave={() => setHovered('')}
+          onFocus={() => { if (node) setHovered(node.id); }}
+          onBlur={() => setHovered('')}
           onClick={e => node ? onOpen(node) : expand({
             origin: burstOrigin(e.currentTarget),
             laneId: box.laneId, date: box.date, clusterId: box.id, members: box.members,
@@ -499,7 +505,7 @@ export function SwimlaneCanvas({
           selectedId={selectedId}
           hoveredId={hoveredNode}
           onHoverNode={setHoveredNode}
-          cursor={wallCursor}
+          guides={<WorldGuides layout={layout} cursor={wallCursor} today={today} />}
           index={wallIndex}
           onOpen={onOpen}
           expand={openSpread}

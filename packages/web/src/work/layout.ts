@@ -1,5 +1,5 @@
 import type {
-  ActivityActionRecord, ActivityClient, ActivityInstance, ActivityPhase, ActivitySnapshot, Project,
+  ActivityClient, ActivityInstance, ActivityPhase, ActivitySnapshot, Project,
 } from '@braidwall/shared';
 import type { Box, Rect, Scene } from '../canvas/scene.ts';
 
@@ -23,9 +23,19 @@ export type WorkOptions = {
   phase: ActivityPhase | 'all';
   focus: string;
   folded: string[];
+  expandedDone?: ReadonlySet<string>;
+  collapsedDone?: ReadonlySet<string>;
 };
 
 export type WorkBox = Box & {
+  stack?: {
+    project: WorkProjectMeta;
+    expanded: boolean;
+    count: number;
+    latest: ActivityInstance;
+    parent?: ActivityInstance;
+  };
+  parentId?: string;
   depth: number;
   pending: number;
   context: boolean;
@@ -151,24 +161,94 @@ const groupGap = 5;
 const timeGap = 1;
 const minRowH = 26;
 
-function tallyProject(
-  project: WorkProjectMeta,
-  memberIds: string[],
-  agents: Map<string, ActivityInstance>,
-  actions: ActivityActionRecord[],
-) {
+function tallyProject(project: WorkProjectMeta, instances: ActivityInstance[], boxes: WorkBox[]) {
   let running = 0, actualCents = 0, tokensSum = 0, unlinked = 0;
-  const set = new Set(memberIds);
-  for (const id of set) {
-    const a = agents.get(id);
-    if (!a) continue;
+  for (const a of instances) {
     if (a.phase === 'running') running++;
     if (a.unlinked) unlinked++;
     if (a.spend.kind === 'actual') actualCents += Math.round(a.spend.value * 100);
     if (a.spend.kind === 'tokens') tokensSum += a.spend.value;
   }
-  const pending = actions.filter(ac => set.has(ac.instanceId)).length;
-  return { project, count: set.size, running, pending, actual: actualCents / 100, tokens: tokensSum, unlinked };
+  const pending = boxes.reduce((total, box) => total + box.pending, 0);
+  return { project, count: instances.length, running, pending, actual: actualCents / 100, tokens: tokensSum, unlinked };
+}
+
+// A closed stack owns the archived instances for camera lookup. Once opened it
+// is just a disclosure row: every real instance must have exactly one owner.
+function projectBoxes(project: WorkProjectMeta, instances: ActivityInstance[], agents: Map<string, ActivityInstance>,
+  matches: Set<string>, chain: Set<string>, folded: Set<string>, opts: WorkOptions, pending: Map<string, number>) {
+  const owner = new Map<string, WorkBox>();
+  const children = new Map<string, WorkBox[]>();
+  const roots: WorkBox[] = [];
+  const gaps = [0];
+  const base = {
+    projectSlug: project.slug, projectTone: project.tone, pending: 0,
+    depth: 0, compact: false, context: false, x: 0, y: 0, w: 0, h: 0,
+  };
+  const done = instances.filter(a => a.phase === 'done');
+  const expanded = opts.phase === 'done' ? !opts.collapsedDone?.has(project.key) : !!opts.expandedDone?.has(project.key);
+  let stack: WorkBox | undefined;
+  if (done.length) {
+    const latest = done.reduce((a, b) => (a.endedAt ?? a.lastSeenAt) > (b.endedAt ?? b.lastSeenAt) ? a : b);
+    stack = {
+      ...base, id: `@done:${project.key}`, members: expanded ? [] : done.map(a => a.instanceId),
+      stack: { project, expanded, latest, count: done.length },
+      context: done.every(a => !matches.has(a.instanceId)),
+    };
+  }
+
+  for (const agent of instances) {
+    const id = agent.instanceId;
+    const count = pending.get(id) ?? 0;
+    if (stack && !expanded && agent.phase === 'done') {
+      stack.pending += count;
+      owner.set(id, stack);
+      continue;
+    }
+    // The owner map is local to this island; cross-project links stay in the inspector.
+    const parent = agent.parentId ? owner.get(agent.parentId) : undefined;
+    if (parent && (folded.has(parent.id) || (!stack && parent.compact))) {
+      parent.pending += count;
+      parent.members.push(id);
+      owner.set(id, parent);
+      continue;
+    }
+    const box: WorkBox = {
+      ...base, id, members: [id], context: !matches.has(id),
+      compact: chain.size > 0 && !chain.has(id), pending: count,
+    };
+    owner.set(id, box);
+    if (!parent) {
+      roots.push(box);
+      continue;
+    }
+    const source = agents.get(agent.parentId!)!;
+    if (parent.stack) parent.stack.parent ??= source;
+    box.parentId = parent.id;
+    box.depth = parent.depth + 1;
+    const siblings = children.get(parent.id);
+    if (siblings) siblings.push(box);
+    else children.set(parent.id, [box]);
+    gaps[box.depth] = Math.max(gaps[box.depth] ?? 0, source.client !== agent.client ? dispatchGap : spawnGap);
+  }
+
+  // Lay out whole branches in preorder, including children reattached to the
+  // stack. Independent finished rows come immediately after the disclosure.
+  const boxes: WorkBox[] = [];
+  function visit(box: WorkBox) {
+    boxes.push(box);
+    children.get(box.id)?.forEach(visit);
+  }
+  if (stack) visit(stack);
+  if (expanded) for (const root of roots) {
+    if (agents.get(root.id)!.phase === 'done') visit(root);
+  }
+  for (const root of roots) {
+    if (!expanded || agents.get(root.id)!.phase !== 'done') visit(root);
+  }
+  const gapWidth = gaps.reduce((sum, gap) => sum + gap, 0);
+  const minWidth = Math.max(412, 2 * islandInset + 220 * gaps.length + gapWidth);
+  return { project, instances, boxes, children, gaps, gapWidth, minWidth, owner };
 }
 
 export function layoutLiveWork(
@@ -182,7 +262,6 @@ export function layoutLiveWork(
 ): WorkLayout {
   const ordered = preorderInstances(snapshot.instances);
   const projectList = buildWorkProjects(ordered, authorizedProjects, currentProjectId);
-  const projectMap = new Map(projectList.map(p => [p.key, p]));
   const agents = new Map(ordered.map(a => [a.instanceId, a]));
 
   if (!ordered.length) {
@@ -197,7 +276,6 @@ export function layoutLiveWork(
     };
   }
 
-  const parents = new Set<string>();
   const matches = new Set<string>();
   const visible = new Set<string>();
   function includeChain(id: string, set: Set<string>) {
@@ -208,25 +286,32 @@ export function layoutLiveWork(
     }
   }
   for (const agent of ordered) {
-    if (agent.parentId && agents.has(agent.parentId)) parents.add(agent.parentId);
     const key = projectKeyOf(agent);
     if (opts.project !== 'all' && opts.project !== key) continue;
     if (opts.client !== 'all' && opts.client !== agent.client) continue;
     if (opts.phase !== 'all' && opts.phase !== agent.phase) continue;
     matches.add(agent.instanceId);
-    includeChain(agent.instanceId, visible);
+    if (opts.phase === 'done') visible.add(agent.instanceId);
+    else includeChain(agent.instanceId, visible);
   }
 
   const chain = new Set<string>();
   if (visible.has(opts.focus)) includeChain(opts.focus, chain);
-  const folded = new Set(opts.folded);
-  const boxes: WorkBox[] = [];
-  const owner = new Map<string, WorkBox>();
+  const folded = new Set(chain.size || opts.phase === 'done' ? [] : opts.folded);
+  // Keep live path context, but don't turn filtered-out parents into archive
+  // entries. Their children remain reachable as roots and via the inspector.
+  const byProject = Map.groupBy(ordered.filter(a => a.phase === 'done'
+    ? matches.has(a.instanceId) : visible.has(a.instanceId)), projectKeyOf);
+  const pending = new Map<string, number>();
+  for (const { instanceId } of snapshot.actions) pending.set(instanceId, (pending.get(instanceId) ?? 0) + 1);
+  const groups = [];
+  for (const project of projectList) {
+    const instances = byProject.get(project.key);
+    if (instances) groups.push(projectBoxes(project, instances, agents, matches, chain, folded, opts, pending));
+  }
+  const boxes = groups.flatMap(group => group.boxes);
+  const islands: WorkIsland[] = [];
   const time = opts.mode === 'time';
-
-  const fixedH = timeScaleH + Math.max(1, projectList.length) * (timeGroupH + 4)
-    + Math.max(0, projectList.length - 1) * groupGap
-    + Math.max(0, ordered.length - projectList.length) * timeGap;
   const width = time ? Math.max(1060, viewportWidth) : Math.max(1080, viewportWidth);
   const focusStrip = time && chain.size > 0;
 
@@ -241,72 +326,33 @@ export function layoutLiveWork(
   const span = Math.max(300_000, latest - earliest);
   const pad = Math.round(span * 0.04);
   const axis = {
-    x: focusStrip ? 40 : 504,
-    width: Math.max(400, width - 544),
+    x: 504,
+    width: Math.max(400, width - 544 - (focusStrip ? 396 : 0)),
     start: earliest - pad,
     end: latest + pad,
   };
 
-  const byProject = new Map<string, WorkBox[]>();
-  for (const agent of ordered) {
-    const id = agent.instanceId;
-    if (!visible.has(id)) continue;
-    const key = projectKeyOf(agent);
-    const meta = projectMap.get(key)!;
-    const ancestor = agent.parentId ? owner.get(agent.parentId) : undefined;
-    // Only nest within the same project island.
-    const sameProjectAncestor = ancestor && ancestor.projectSlug === meta.slug ? ancestor : undefined;
-    if (sameProjectAncestor && (sameProjectAncestor.compact || (!chain.size && folded.has(sameProjectAncestor.id)))) {
-      sameProjectAncestor.members.push(id);
-      owner.set(id, sameProjectAncestor);
-      continue;
-    }
-    const depth = sameProjectAncestor ? sameProjectAncestor.depth + 1 : 0;
-    const compact = chain.size > 0 && !chain.has(id);
-    const box: WorkBox = {
-      id, depth, compact,
-      projectSlug: meta.slug,
-      projectTone: meta.tone,
-      members: [id],
-      pending: 0,
-      context: !matches.has(id),
-      x: 0, y: 0, w: 0, h: 0,
-    };
-    owner.set(id, box);
-    boxes.push(box);
-    const list = byProject.get(key);
-    if (list) list.push(box);
-    else byProject.set(key, [box]);
-  }
-  for (const action of snapshot.actions) {
-    const box = owner.get(action.instanceId);
-    if (box) box.pending++;
-  }
-
-  const orderedProjects = projectList.filter(p => byProject.has(p.key));
-  const islands: WorkIsland[] = [];
-
   if (time) {
-    const labelStart = focusStrip ? width - 464 : 16;
-    const rowH = Math.max(minRowH, Math.min(40, Math.floor((viewportHeight - fixedH) / Math.max(1, ordered.length))));
+    const fixedH = timeScaleH + groups.length * (timeGroupH + 4) + Math.max(0, groups.length - 1) * groupGap
+      + Math.max(0, boxes.length - groups.length) * timeGap;
+    const rowH = Math.max(minRowH, Math.min(40, Math.floor((viewportHeight - fixedH) / Math.max(1, boxes.length))));
     let y = timeScaleH;
-    for (const [idx, project] of orderedProjects.entries()) {
+    for (const [idx, { project, instances, boxes: groupBoxes }] of groups.entries()) {
       if (idx > 0) y += groupGap;
-      const groupBoxes = byProject.get(project.key)!;
       const topY = y;
       const headerY = y;
       y += timeGroupH + 2;
       for (const box of groupBoxes) {
-        box.x = labelStart + box.depth * 20;
-        box.w = Math.max(220, 448 - box.depth * 20);
-        box.h = focusStrip && !box.compact ? rowH + 18 : box.members.length > 1 && box.compact ? 40 : rowH;
+        const indent = Math.min(160, box.depth * 20);
+        box.x = 16 + indent;
+        box.w = 448 - indent;
+        box.h = box.stack ? (box.stack.expanded ? 34 : 46) : focusStrip && !box.compact ? rowH + 18 : rowH;
         box.y = y;
         y += box.h + timeGap;
       }
       y += 2 - timeGap;
-      const memberIds = groupBoxes.flatMap(b => b.members);
       islands.push({
-        ...tallyProject(project, memberIds, agents, snapshot.actions),
+        ...tallyProject(project, instances, groupBoxes),
         standalone: false,
         x: 0, y: topY, w: width, h: y - topY,
         headerY, headerH: timeGroupH, columns: [],
@@ -315,70 +361,62 @@ export function layoutLiveWork(
     return { boxes, axis, edges: [], islands, projects: projectList, width, height: Math.max(220, y) };
   }
 
-  // Tree mode: full-width responsive multi-project islands.
-  // With 2-3 projects, keep the classic 60/40 main-left + right-stack layout.
-  // With 4+ projects, balance islands evenly across two full-width columns so neither side sits empty.
-  const hasMultiple = orderedProjects.length > 1;
-  const primaryProject = hasMultiple
-    ? (orderedProjects.find(p => p.current)
-      ?? orderedProjects.reduce((best, p) => (byProject.get(p.key)!.length > byProject.get(best.key)!.length ? p : best), orderedProjects[0]!))
-    : orderedProjects[0];
-  const split = hasMultiple && !!primaryProject;
-  const balanced = split && orderedProjects.length >= 4;
-  const sideW = split ? Math.round(width * (balanced ? .492 : .397)) : width;
-  const leftW = split ? width - sideW - islandGap : width;
+  // Keep the existing 60/40 (or balanced) split when both columns fit.
+  // Deep trees need room for their real dispatch gaps as well as the cards.
+  const primary = groups.find(g => g.project.current)
+    ?? groups.reduce((best, g) => g.instances.length > best.instances.length ? g : best, groups[0]);
+  const balanced = groups.length >= 4;
+  const rightMin = Math.max(0, ...groups.filter(g => g !== primary).map(g => g.minWidth));
+  const leftMin = Math.max(primary?.minWidth ?? 0, balanced ? rightMin : 0);
+  const split = groups.length > 1 && leftMin + rightMin + islandGap <= width;
+  const sideW = split ? Math.min(width - islandGap - leftMin, Math.max(rightMin, Math.round(width * (balanced ? .492 : .397)))) : 0;
+  const leftW = split ? width - sideW - islandGap : Math.max(width, leftMin, rightMin);
   const extra = Math.max(0, Math.min(24, Math.floor((width - 1360) / 20), Math.floor((viewportHeight - 580) / 7)));
   let leftY = 12;
   let rightY = 12;
 
-  for (const project of orderedProjects) {
-    const groupBoxes = byProject.get(project.key)!;
-    const isPrimary = split && project.key === primaryProject?.key;
-    const placeLeft = !split || isPrimary || (balanced && leftY <= rightY);
-    const w = !split ? width : placeLeft ? leftW : sideW;
+  for (const group of groups) {
+    const { project, instances, boxes: groupBoxes, children, gaps, gapWidth } = group;
+    const isPrimary = split && group === primary;
+    const placeLeft = !split || isPrimary || (leftY < rightY && leftY > 12 && group.minWidth <= leftW);
+    const w = placeLeft ? leftW : sideW;
     const x = placeLeft ? 0 : width - w;
     const y = placeLeft ? leftY : rightY;
-    const standalone = groupBoxes.every(box => !parents.has(box.id) && !box.depth);
-    const lanes: WorkBox[][] = [];
-    for (const box of groupBoxes) {
-      (lanes[box.depth] ??= []).push(box);
-      const normalH = standalone ? 38 : isPrimary ? (box.depth < 2 ? 96 : 76) : (box.depth ? 68 : 96);
-      box.h = box.compact ? (standalone ? 36 : 44) : normalH + extra;
-    }
-    const headerH = !isPrimary && w < 860 ? 54 : 42;
+    const standalone = gaps.length === 1 && groupBoxes.every(box => box.stack || box.members.length === 1);
+    const headerH = w < 860 ? 54 : 42;
     const bodyTop = y + headerH + (standalone ? 10 : 28);
     const rowGap = standalone ? 6 : isPrimary ? 10 : 8;
-    const heights = lanes.map(lane => lane.reduce((h, box) => h + box.h + rowGap, -rowGap));
-    const bodyH = Math.max(40, ...heights);
-    const gaps = lanes.map((lane, depth) => {
-      if (!depth) return 0;
-      return lane.some(({ id }) => {
-        const agent = agents.get(id)!;
-        const parent = agent.parentId ? agents.get(agent.parentId) : undefined;
-        return parent ? parent.client !== agent.client : false;
-      }) ? dispatchGap : spawnGap;
-    });
-    const laneW = Math.max(180, (w - 2 * islandInset - gaps.reduce<number>((a, b) => a + b, 0)) / Math.max(1, lanes.length));
-    const columns: WorkIsland['columns'] = [];
+    const laneW = (w - 2 * islandInset - gapWidth) / gaps.length;
     let left = x + islandInset;
-    for (const [depth, lane] of lanes.entries()) {
-      left += gaps[depth]!;
-      const label = depth
-        ? (depth === 1 ? '一级分支' : `${depth} 级分支`)
-        : standalone ? '独立并行实例' : `${agents.get(lane[0]!.id)!.client} 主线`;
-      columns.push({ x: left, w: laneW, depth, label });
-      let top = bodyTop + (bodyH - heights[depth]!) / 2;
-      for (const box of lane) {
-        box.x = left;
-        box.y = top;
-        box.w = laneW;
-        top += box.h + rowGap;
-      }
+    const columns = gaps.map((gap, depth) => {
+      left += gap;
+      const label = depth ? (depth === 1 ? '一级分支' : `${depth} 级分支`)
+        : standalone ? (groupBoxes[0].stack?.count === instances.length ? '全部完成' : '独立并行实例')
+          : groupBoxes[0].stack ? '项目主线' : `${agents.get(groupBoxes[0].id)!.client} 主线`;
+      const column = { x: left, w: laneW, depth, label };
       left += laneW;
+      return column;
+    });
+
+    // Give each subtree its own vertical interval. A centered per-column
+    // layout can put the first stack below its children or cross other roots.
+    function place(box: WorkBox, top: number): number {
+      const branches = children.get(box.id);
+      box.x = columns[box.depth].x;
+      box.w = box.stack && !branches ? w - 2 * islandInset : laneW;
+      const normalH = standalone ? 38 : box.depth === 0 || isPrimary && box.depth === 1 ? 96 : 76;
+      box.h = box.stack ? (box.stack.expanded ? 38 : 64) : box.compact ? (standalone ? 36 : 44) : normalH + extra;
+      let end = top;
+      if (branches) for (const child of branches) end = place(child, end) + rowGap;
+      const height = Math.max(box.h, end - rowGap - top);
+      box.y = box.stack ? top : top + (height - box.h) / 2;
+      return top + height;
     }
-    const h = bodyTop - y + bodyH + 10;
+    let top = bodyTop;
+    for (const box of groupBoxes) if (!box.parentId) top = place(box, top) + rowGap;
+    const h = top - rowGap - y + 10;
     islands.push({
-      ...tallyProject(project, groupBoxes.flatMap(b => b.members), agents, snapshot.actions),
+      ...tallyProject(project, instances, groupBoxes),
       standalone,
       x, y, w, h, headerY: y, headerH, columns,
     });
@@ -387,12 +425,11 @@ export function layoutLiveWork(
   }
 
   const edges: WorkLayout['edges'] = [];
-  for (const child of boxes) {
-    if (!child.depth) continue;
+  for (const group of groups) for (const child of group.boxes) {
+    if (!child.parentId) continue;
     const agent = agents.get(child.id)!;
-    const parent = agent.parentId ? owner.get(agent.parentId) : undefined;
-    if (!parent || parent === child) continue;
-    const parentAgent = agents.get(parent.id);
+    const parent = group.owner.get(agent.parentId!)!;
+    const parentAgent = agents.get(agent.parentId!)!;
     const from = parent.x + parent.w, cy = parent.y + parent.h / 2, ty = child.y + child.h / 2;
     const branch = from + 11;
     const r = Math.sign(ty - cy) * Math.min(7, Math.abs(ty - cy) / 2);
@@ -400,11 +437,11 @@ export function layoutLiveWork(
       : `M${from} ${cy}H${branch - Math.abs(r)}Q${branch} ${cy} ${branch} ${cy + r}V${ty - r}Q${branch} ${ty} ${branch + Math.abs(r)} ${ty}H${child.x}`;
     edges.push({
       from: parent.id, to: child.id, d,
-      dispatch: parentAgent ? agent.client !== parentAgent.client : false,
+      dispatch: agent.client !== parentAgent.client,
       x: (branch + child.x) / 2 - 3, y: ty,
     });
   }
 
   const height = Math.max(240, ...islands.map(i => i.y + i.h)) + 16;
-  return { boxes, axis, edges, islands, projects: projectList, width, height };
+  return { boxes, axis, edges, islands, projects: projectList, width: Math.max(width, leftW), height };
 }

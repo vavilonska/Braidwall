@@ -42,6 +42,12 @@
 .display-job strong { font-size:clamp(15px,1.25vw,24px); }
 .display-job time { font:clamp(13px,1vw,19px) var(--mono); margin-left:auto; color:var(--secondary); }
 .display-job .expired {margin-left:auto;}
+[data-mode=dark] .view-tv .display-head h1,
+[data-mode=dark] .display-strip h2 span,
+[data-mode=dark] .display-job strong {color:var(--heading-ink);}
+[data-mode=dark] .display-strip > div {background:var(--matte);}
+[data-mode=dark] .display-job {background:var(--live-face);}
+[data-mode=dark] .display-job:is(:hover,:focus-visible) {background:var(--ctrl-active);border-color:var(--stroke);}
 @media (min-width:768px) {
   .display-strip > div:has(.display-job:nth-child(4)) {
     grid-auto-flow:row;

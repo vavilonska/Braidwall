@@ -36,9 +36,9 @@ function Pigments() {
       <filter id="gold-ink" colorInterpolationFilters="sRGB">
         <feColorMatrix type="saturate" values="0"/>
         <feComponentTransfer>
-          <feFuncR type="table" tableValues="1 .95 .78 .51 .29 .08"/>
-          <feFuncG type="table" tableValues=".91 .81 .61 .38 .22 .075"/>
-          <feFuncB type="table" tableValues=".70 .54 .34 .19 .12 .068"/>
+          <feFuncR type="table" tableValues="0.796 0.753 0.361 0.216 0.120 0.039"/>
+          <feFuncG type="table" tableValues="0.725 0.697 0.439 0.270 0.157 0.063"/>
+          <feFuncB type="table" tableValues="0.580 0.573 0.510 0.321 0.195 0.090"/>
         </feComponentTransfer>
       </filter>
     </defs>

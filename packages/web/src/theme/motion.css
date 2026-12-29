@@ -28,7 +28,7 @@
   :root :is(.primary,.subtle,.filter-button,.mode-switch,.record-switch > button,.enter-display,.leave-display):enabled:active {
     transition-duration:80ms; transition-timing-function:ease-out; transform:translateY(1px) scale(.978);
   }
-  :root .primary::after {
+  :root:not([data-mode=dark]) .primary::after {
     content:""; pointer-events:none; position:absolute; inset:0; z-index:-1;
     border-radius:inherit; background:linear-gradient(112deg,#ffffff25,#ffffff08 30%,transparent 52%) 80% 0/160% 100%;
     opacity:0; transition:opacity .24s ease, background-position .42s var(--glide);

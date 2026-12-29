@@ -40,8 +40,9 @@ export function applyAppearance({ dark, grain, ink }: Appearance) {
   const root = document.documentElement;
   root.dataset.mode = dark ? 'dark' : 'light';
   root.style.colorScheme = dark ? 'dark' : 'light';
-  root.style.backgroundColor = dark ? '#101011' : '#f3f7f9';
+  const background = dark ? '#0b1118' : '#f3f7f9';
+  root.style.backgroundColor = background;
   root.style.setProperty('--grain', String(grain / 100));
   root.style.setProperty('--ink-density', String(ink / 100));
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#101011' : '#f3f7f9');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', background);
 }
