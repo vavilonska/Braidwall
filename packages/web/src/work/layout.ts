@@ -318,33 +318,38 @@ export function layoutLiveWork(
   }
 
   // Tree mode: full-width responsive multi-project islands.
-  // Pick the primary island (current board project, or largest tree project when >1 projects).
+  // With 2-3 projects, keep the classic 60/40 main-left + right-stack layout.
+  // With 4+ projects, balance islands evenly across two full-width columns so neither side sits empty.
   const hasMultiple = orderedProjects.length > 1;
   const primaryProject = hasMultiple
     ? (orderedProjects.find(p => p.current)
       ?? orderedProjects.reduce((best, p) => (byProject.get(p.key)!.length > byProject.get(best.key)!.length ? p : best), orderedProjects[0]!))
     : orderedProjects[0];
   const split = hasMultiple && !!primaryProject;
-  const sideW = split ? Math.round(width * .397) : width;
+  const balanced = split && orderedProjects.length >= 4;
+  const sideW = split ? Math.round(width * (balanced ? .492 : .397)) : width;
+  const leftW = split ? width - sideW - islandGap : width;
   const extra = Math.max(0, Math.min(24, Math.floor((width - 1360) / 20), Math.floor((viewportHeight - 580) / 7)));
-  let sideY = 0;
+  let leftY = 0;
+  let rightY = 0;
 
   for (const project of orderedProjects) {
     const groupBoxes = byProject.get(project.key)!;
-    const main = split && project.key === primaryProject?.key;
-    const w = main ? width - sideW - islandGap : split ? sideW : width;
-    const x = main || !split ? 0 : width - w;
-    const y = main || !split ? 0 : sideY;
+    const isPrimary = split && project.key === primaryProject?.key;
+    const placeLeft = !split || isPrimary || (balanced && leftY <= rightY);
+    const w = !split ? width : placeLeft ? leftW : sideW;
+    const x = placeLeft ? 0 : width - w;
+    const y = placeLeft ? leftY : rightY;
     const standalone = groupBoxes.every(box => !parents.has(box.id) && !box.depth);
     const lanes: WorkBox[][] = [];
     for (const box of groupBoxes) {
       (lanes[box.depth] ??= []).push(box);
-      const normalH = standalone ? 38 : main ? (box.depth < 2 ? 96 : 76) : (box.depth ? 68 : 96);
+      const normalH = standalone ? 38 : isPrimary ? (box.depth < 2 ? 96 : 76) : (box.depth ? 68 : 96);
       box.h = box.compact ? (standalone ? 36 : 44) : normalH + extra;
     }
-    const headerH = !main && w < 860 ? 54 : 42;
+    const headerH = !isPrimary && w < 860 ? 54 : 42;
     const bodyTop = y + headerH + (standalone ? 10 : 28);
-    const rowGap = standalone ? 6 : main ? 10 : 8;
+    const rowGap = standalone ? 6 : isPrimary ? 10 : 8;
     const heights = lanes.map(lane => lane.reduce((h, box) => h + box.h + rowGap, -rowGap));
     const bodyH = Math.max(40, ...heights);
     const gaps = lanes.map((lane, depth) => {
@@ -379,7 +384,8 @@ export function layoutLiveWork(
       standalone,
       x, y, w, h, headerY: y, headerH, columns,
     });
-    if (split && !main) sideY = y + h + 12;
+    if (placeLeft) leftY = y + h + 12;
+    else rightY = y + h + 12;
   }
 
   const edges: WorkLayout['edges'] = [];

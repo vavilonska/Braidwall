@@ -143,7 +143,7 @@ function WorkCard({ agent, box, standalone, canFold, select, fold, options, sele
       {full && <Readings agent={agent} />}
       {!time && !row && !short && <span className="wk-foot">
         {tags}
-        {lod === 'detail' && !box.context && box.w >= (canFold ? 370 : 300) && <span className="wk-workspace">{agent.projectName}</span>}
+        {lod === 'detail' && !box.context && box.w >= (canFold ? 370 : 300) && <span className="wk-card-workspace">{agent.projectName}</span>}
         {!canFold && count && <span className="wk-count">{count}</span>}
       </span>}
     </button>

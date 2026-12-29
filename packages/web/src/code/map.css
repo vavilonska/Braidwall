@@ -1,6 +1,7 @@
-/* Three equal navigation tracks keep the moving rule aligned with the longer admin-only view. */
+/* Equal navigation tracks keep the moving rule aligned with all desktop views. */
 @media (min-width:768px) {
   .top .view-switch:has(button:nth-child(3)) {display:grid;grid-template-columns:repeat(3,1fr);white-space:nowrap;}
+  .top .view-switch:has(button:nth-child(4)) {display:grid;grid-template-columns:repeat(4,1fr);white-space:nowrap;}
 }
 .code-view {
   --map-hair:color-mix(in srgb,var(--separator) 70%,transparent);

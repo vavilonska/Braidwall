@@ -2,6 +2,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  width: 100%;
   min-height: 0;
   min-width: 0;
   flex: 1;
@@ -385,7 +386,7 @@
 .wk-tags > :not(.wk-mode, .wk-host) { padding: 0 3px; border-radius: 4px; background: var(--soft); border: 1px solid var(--hair); }
 .wk-mode { color: var(--secondary); }
 .wk-tags b { color: var(--pause); border-color: color-mix(in srgb, var(--pause) 26%, transparent); }
-.wk-workspace { margin-left: auto; color: var(--proj); font-weight: 550; }
+.wk-card-workspace { margin-left: auto; color: var(--proj); font-weight: 550; }
 .wk-count { color: var(--seal); font-size: 12px; font-weight: 600; }
 .wk-fold {
   position: absolute; right: 6px; bottom: 3px; gap: 2px; font-size: 12px; line-height: 22px; padding: 0 5px;
