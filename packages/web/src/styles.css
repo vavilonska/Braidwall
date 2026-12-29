@@ -3,6 +3,9 @@
 @import './theme/controls.css';
 @import './theme/board.css';
 @import './canvas/wall.css';
+@import './canvas/infinite-camera.css';
+@import './canvas/causal.css';
+@import './work/work.css';
 @import './theme/display.css';
 @import './theme/feed.css';
 @import './theme/dialogs.css';

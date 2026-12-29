@@ -1,5 +1,6 @@
 import type { NowItem, Snapshot } from './schema.ts';
 export * from './schema.ts';
+export * from './activity.ts';
 export * from './code.ts';
 export * from './code-source.ts';
 export * from './ssh.ts';

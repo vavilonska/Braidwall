@@ -1,10 +1,19 @@
-import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { ArrowRightToLine, CalendarDays, Clock3, Focus, GitFork, Minus, Plus } from 'lucide-react';
-import type { Board, Lane, WallNode } from '@braidwall/shared';
-import { ActorChips, dayName, elapsed, pad, StatusBadge } from './ui.tsx';
-import { classes, Tool, tone } from './controls.tsx';
-import { installCamera, type Camera } from './canvas/camera.ts';
-import { measureEdges, timeline, type Edge } from './canvas/timeline.ts';
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactElement, type RefObject } from 'react';
+import {
+  Archive, ArrowDownLeft, ArrowRightToLine, ArrowUpRight, BookOpen, CalendarDays, ChevronsRight,
+  CircleCheck, CircleDashed, CirclePause, CircleX, Clock3, Expand, Eye, Focus, Layers, Minus, Plus,
+  Sparkles, TriangleAlert, UserRound, X,
+} from 'lucide-react';
+import type { Board, Lane, Status, WallNode } from '@braidwall/shared';
+import { classes, Tool } from './controls.tsx';
+import type { Camera } from './canvas/camera.ts';
+import {
+  causalLineage, layoutCausalWall, routeGap,
+  type CausalBox, type CausalLayout, type SpreadCell,
+} from './canvas/causal.ts';
+import { InfiniteCamera } from './canvas/InfiniteCamera.tsx';
+import type { CameraApi, Lod, Rect } from './canvas/scene.ts';
+import { dayName, elapsed, indexBoard, label as statusTextOf } from './ui.tsx';
 
 type Controls = { camera: RefObject<Camera | null>; readout: RefObject<HTMLSpanElement | null> };
 
@@ -22,133 +31,453 @@ export function Zoom({ camera, readout, graph }: Controls & { graph?: boolean })
   </div>;
 }
 
+const statusIcons = {
+  active: CircleDashed, running: ChevronsRight, paused: CirclePause,
+  done: CircleCheck, sealed: Archive, rejected: CircleX,
+};
+
+const place = ({ x, y, w, h }: Rect) => ({ left: x, top: y, width: w, height: h });
+const shortDate = (date: string) => date.slice(5).replace('-', '/');
+
+function burstOrigin(button: HTMLButtonElement) {
+  const rect = button.getBoundingClientRect();
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+type RulerIndex = {
+  lanes: Map<string, { count: number; active: number }>;
+  cells: Map<string, Map<string, number>>;
+};
+
+function indexWall(layout: CausalLayout, nodes: Map<string, WallNode>) {
+  const boxes = new Map<string, CausalBox>();
+  const lanes: RulerIndex['lanes'] = new Map();
+  const cells: RulerIndex['cells'] = new Map();
+  const clusters = new Map<string, Map<Status, number>>();
+  const incoming = new Map<string, number>();
+  for (const box of layout.boxes) {
+    const counts = box.kind === 'cluster' ? new Map<Status, number>() : null;
+    for (const id of box.members) {
+      boxes.set(id, box);
+      if (counts) {
+        const status = nodes.get(id)?.status;
+        if (status) counts.set(status, (counts.get(status) ?? 0) + 1);
+      }
+    }
+    if (counts) clusters.set(box.id, counts);
+    const lane = lanes.get(box.laneId) ?? { count: 0, active: 0 };
+    lane.count += box.members.length;
+    lane.active += box.active;
+    lanes.set(box.laneId, lane);
+    const day = cells.get(box.date) ?? new Map<string, number>();
+    day.set(box.laneId, (day.get(box.laneId) ?? 0) + box.members.length);
+    cells.set(box.date, day);
+  }
+  for (const edge of layout.edges) incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + edge.count);
+  const skipped = new Map<string, Set<string>>();
+  const paths = layout.gaps.map(gap => {
+    const from = boxes.get(gap.from);
+    const to = boxes.get(gap.to);
+    if (!from || !to) return { ...gap, d: '' };
+    const via = skipped.get(to.id) ?? new Set<string>();
+    for (const id of gap.via) via.add(id);
+    skipped.set(to.id, via);
+    return { ...gap, d: from === to ? '' : routeGap(from, to) };
+  });
+  return { boxes, lanes, cells, incoming, skipped, paths, clusters };
+}
+
+function Ink({ id }: { id: string }) {
+  return <defs>
+    <marker id={`${id}-arrow`} markerWidth="8" markerHeight="8" refX="7.5" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="context-stroke" d="M0 0.5 7.5 4 0 7.5 1.8 4Z" />
+    </marker>
+    <marker id={`${id}-port`} markerWidth="8" markerHeight="8" refX="4" refY="4" markerUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="2.7" fill="var(--panel)" stroke="context-stroke" strokeWidth="1.4" />
+    </marker>
+    <symbol id={`${id}-sprig`} viewBox="0 0 68 44" fill="currentColor">
+      <path fill="none" stroke="currentColor" strokeWidth="1.1" d="M71 47Q49 19 15 21M59 34Q46 27 42 6M45 26Q35 23 20 31M63 39Q58 27 63 11" />
+      <path d="M49 25Q34 17 32 6Q43 12 49 25M44 14Q39 8 43 0Q48 8 44 14M46 20Q46 11 54 6Q52 16 46 20M41 25Q28 25 17 37Q32 34 41 25M33 23Q23 13 11 15Q23 23 33 23M24 21Q12 18 1 26Q15 27 24 21M55 31Q39 27 33 41Q48 38 55 31M61 34Q61 24 52 17Q52 27 61 34M62 24Q57 14 64 5Q67 12 62 24M62 32Q63 22 71 20L71 26Z" />
+    </symbol>
+  </defs>;
+}
+
+function Ruler({ lanes, layout, today, expand, index, cursor }: {
+  lanes: Lane[]; layout: CausalLayout; today: string;
+  expand: (cell: SpreadCell) => void; index: RulerIndex; cursor: string;
+}) {
+  const first = layout.days[0];
+  const left = layout.rows[0];
+  if (!first || !left || !first.h || !left.w) return null;
+  const last = layout.rows[layout.rows.length - 1]!;
+  const end = layout.days[layout.days.length - 1]!;
+  const bottom = last.y + last.h;
+  const year = first.date.slice(0, 4);
+  const lastYear = end.date.slice(0, 4);
+
+  return <>
+    <div className="wa-year" style={{ left: left.x, top: first.y, width: left.w, height: first.h }}>
+      <CalendarDays size={16} aria-hidden />{year === lastYear ? `${year} 年` : `${year}–${lastYear}`}
+    </div>
+    {layout.days.map(day => {
+      const counts = index.cells.get(day.date);
+      let lane: Lane | undefined;
+      let max = 0;
+      for (const item of lanes) {
+        const count = counts?.get(item.id) ?? 0;
+        if (count > max) { lane = item; max = count; }
+      }
+      const laneId = lane?.id;
+      const tip = lane ? `原位展开 ${day.date} · ${lane.name} · ${max} 项` : day.date;
+      const caption = <>
+        <time dateTime={day.date}>{shortDate(day.date)}</time>
+        <span>{dayName(day.date)}</span>
+        {day.date === today ? <b>今天</b> : day.date === end.date && <b>最新</b>}
+      </>;
+      return <div className="wa-day" key={day.date} style={place(day)} data-cursor={day.date === cursor}>
+        {laneId ? <button type="button" className="wa-label" data-box={`day:${day.date}`} aria-label={tip} title={tip}
+          onClick={e => expand({ laneId, date: day.date, origin: burstOrigin(e.currentTarget) })}>
+          {caption}<BookOpen className="wa-open" size={15} aria-hidden />
+        </button> : <div className="wa-label">{caption}</div>}
+        {day.gap > 1 && <span className="wa-leap" aria-label={`距前一日 ${day.gap} 天`}>+{day.gap} 天</span>}
+        <i className="wa-pointer" style={{ height: bottom - day.y - day.h }} aria-hidden />
+      </div>;
+    })}
+    {layout.rows.map(row => {
+      const position = lanes.findIndex(item => item.id === row.laneId);
+      const lane = lanes[position];
+      if (!lane) return null;
+      const tally = index.lanes.get(row.laneId);
+      return <div key={row.laneId} className="wa-row" style={{ ...place(row), width: end.x + end.w - row.x }}>
+        <div className="wa-lane" style={{ width: row.w }}>
+          <h3><i>{String(position + 1).padStart(2, '0')}</i><span className="cut" title={lane.name}>{lane.name}</span></h3>
+          {lane.description && <p title={lane.description}>{lane.description}</p>}
+          <span>{!!tally?.active && <em>活跃 {tally.active}</em>}共 {tally?.count ?? 0} 项</span>
+        </div>
+      </div>;
+    })}
+  </>;
+}
+
+function NodeFace({ node, box, board, ownerLabel, lod, ink, hasGap }: {
+  node: WallNode; box: CausalBox; board: Board; ownerLabel: string; lod: Lod; ink: string; hasGap: boolean;
+}) {
+  const Icon = statusIcons[node.status];
+  const mark = lod === 'mark';
+  return <>
+    {!mark && <svg className="wa-sprig" width="65" height="42" aria-hidden><use href={`#${ink}-sprig`} /></svg>}
+    <span className="wa-line">
+      <span className="wa-status"><Icon size={mark ? 24 : 14} aria-hidden />{statusTextOf(board.project, node.status)}</span>
+      {!mark && node.durationMs !== null && <span className="duration"><Clock3 size={12} aria-hidden />{elapsed(node.durationMs)}</span>}
+    </span>
+    <strong className="wa-title cut">{node.title}</strong>
+    {lod === 'detail' && node.summary && <span className="wa-abstract cut">{node.summary}</span>}
+    {!mark && <span className="wa-line wa-foot">
+      {box.warning ? <span className="wa-warning"><TriangleAlert size={13} aria-hidden />{box.warning}</span>
+        : <span className="wa-owner"><i><UserRound size={12} aria-hidden /></i><span className="cut">{ownerLabel}</span></span>}
+      {!hasGap && box.wave !== undefined && <span className="wa-wave">第 {box.wave} 层</span>}
+    </span>}
+  </>;
+}
+
+function ClusterFace({ box, counts, incoming, lod, linked, hasGap }: {
+  box: CausalBox; counts: Map<Status, number>; incoming: number; lod: Lod; linked: number; hasGap: boolean;
+}) {
+  if (lod === 'mark') return <>
+    <strong className="wa-total"><Layers size={25} aria-hidden />{box.members.length} 项</strong>
+    <span>活跃 {box.active}{!hasGap && ` · 入边 ${incoming}`}</span>
+  </>;
+  return <>
+    <span className="wa-line"><Layers size={16} aria-hidden /><strong className="cut">{box.label}</strong><Sparkles className="wa-burst-hint" size={14} aria-hidden /></span>
+    <span className="wa-metrics">活跃 {box.active}<span>入边 {incoming}</span>
+      {!hasGap && (linked ? <b>关联 {linked}</b> : <span>{box.wave == null ? '多层' : `层 ${box.wave}`}</span>)}
+    </span>
+    <span className="wa-strip" aria-hidden>{Array.from(counts, ([status, count]) =>
+      <i key={status} data-status={status} style={{ flex: count }} />)}</span>
+  </>;
+}
+
+function BurstHeader({ board, spread, burstBoxes, onExpandDay, onSelectExternal, onClose }: {
+  board: Board; spread: SpreadCell; burstBoxes: CausalBox[];
+  onExpandDay: () => void; onSelectExternal: (node: WallNode) => void; onClose: () => void;
+}) {
+  const lane = board.lanes.find(l => l.id === spread.laneId);
+  const allInDay = board.nodes.filter(n => n.laneId === spread.laneId && n.date === spread.date);
+  const inside = new Set(burstBoxes.flatMap(b => b.members));
+  const upstream: WallNode[] = [];
+  const downstream: WallNode[] = [];
+  const upSet = new Set<string>();
+  for (const node of board.nodes) {
+    if (inside.has(node.id)) {
+      for (const p of node.parents) if (!inside.has(p)) upSet.add(p);
+    } else if (node.parents.some(p => inside.has(p))) {
+      downstream.push(node);
+    }
+  }
+  for (const node of board.nodes) if (upSet.has(node.id)) upstream.push(node);
+  const partialCluster = !!spread.members?.length && spread.members.length < allInDay.length;
+
+  return <div className="wa-burst-bar" role="toolbar" aria-label="原位爆炸展开控制">
+    <div className="wa-burst-meta">
+      <Sparkles size={15} aria-hidden/>
+      <strong>{spread.members && spread.label ? spread.label : `${shortDate(spread.date)} · ${lane?.name ?? ''}`}</strong>
+      <span className="wa-burst-count">{spread.members && spread.label && spread.members.length === inside.size ? '' : `${inside.size} 项`}原位展开</span>
+    </div>
+    {(upstream.length > 0 || downstream.length > 0) && <div className="wa-burst-links">
+      {upstream.slice(0, 2).map(n => <button key={'u:' + n.id} type="button" className="wa-burst-chip" onClick={() => onSelectExternal(n)}
+        title={`来自 ${n.date} · ${n.title}`}>
+        <ArrowDownLeft size={13} aria-hidden/><span>{n.title}</span>
+      </button>)}
+      {downstream.slice(0, 2).map(n => <button key={'d:' + n.id} type="button" className="wa-burst-chip" onClick={() => onSelectExternal(n)}
+        title={`去往 ${n.date} · ${n.title}`}>
+        <ArrowUpRight size={13} aria-hidden/><span>{n.title}</span>
+      </button>)}
+    </div>}
+    <div className="wa-burst-actions">
+      {partialCluster && <button type="button" className="wa-burst-btn" onClick={onExpandDay}>
+        <Expand size={14} aria-hidden/>展开本日全部 {allInDay.length} 项
+      </button>}
+      <button type="button" className="wa-burst-btn wa-burst-close" onClick={onClose}>
+        <X size={14} aria-hidden/>收起 <kbd>Esc</kbd>
+      </button>
+    </div>
+  </div>;
+}
+
+function CausalScene({ board, lanes, layout, today, lod, burst, selectedId, onOpen, expand, reveal }: {
+  board: Board; lanes: Lane[]; layout: CausalLayout; today: string; lod: Lod; burst?: boolean; selectedId: string;
+  onOpen: (node: WallNode) => void; expand: (cell: SpreadCell) => void; reveal?: (node: WallNode) => void;
+}) {
+  const ink = useId();
+  const { actors } = useMemo(() => indexBoard(board), [board]);
+  const nodes = useMemo(() => new Map(board.nodes.map(node => [node.id, node])), [board.nodes]);
+  const index = useMemo(() => indexWall(layout, nodes), [layout, nodes]);
+  const [hovered, setHovered] = useState('');
+  const focus = selectedId || (index.boxes.has(hovered) ? hovered : '');
+  const family = useMemo(() => focus ? causalLineage(board.nodes, focus) : null, [board.nodes, focus]);
+  const cursor = nodes.get(focus)?.date ?? layout.days.at(-1)?.date ?? today;
+
+  const quiet: ReactElement[] = [];
+  const lit: ReactElement[] = [];
+  for (const edge of layout.edges) {
+    const hit = family && edge.pairs.some(([a, b]) => family.has(a) && family.has(b));
+    const flow = !edge.reverse && edge.pairs.some(([a, b]) => {
+      if (family && !(family.has(a) && family.has(b))) return false;
+      const status = nodes.get(b)?.status;
+      const boxA = index.boxes.get(a);
+      const boxB = index.boxes.get(b);
+      return (status === 'running' || status === 'active') && !!boxA && !!boxB && boxA.x < boxB.x;
+    });
+    const group = hit ? lit : quiet;
+    const key = `${edge.from}:${edge.to}`;
+    group.push(<path key={key} d={edge.d} data-cross={edge.cross} data-flow={flow}
+      data-reverse={edge.reverse} data-bundle={edge.count > 1} />);
+    if (flow && !edge.cross) group.push(<path key={`pulse:${key}`} d={edge.d} className="wa-pulse" />);
+  }
+  for (const path of index.paths) {
+    if (!path.d) continue;
+    const hit = family && family.has(path.from) && family.has(path.to) && path.via.every(id => family.has(id));
+    (hit ? lit : quiet).push(<path key={`gap:${path.from}:${path.to}:${path.via.join('/')}`} className="wa-skip" d={path.d} />);
+  }
+
+  const cx = layout.width / 2;
+  const cy = layout.height / 2;
+  return <div className="wa-scene" data-lod={lod} data-tracing={!!family}
+    data-burst={burst ? 'true' : undefined}
+    style={{ width: layout.width, height: layout.height }}>
+    {!burst && <Ruler lanes={lanes} layout={layout} today={today} expand={expand} index={index} cursor={cursor} />}
+    <svg className="wa-edges" width={layout.width} height={layout.height} aria-hidden>
+      <Ink id={ink} />
+      <g fill="none" markerStart={`url(#${ink}-port)`} markerEnd={`url(#${ink}-arrow)`}>
+        <g className="wa-rest">{quiet}</g><g className="wa-lit">{lit}</g>
+      </g>
+    </svg>
+    {layout.boxes.map((box, idx) => {
+      const node = box.kind === 'node' ? nodes.get(box.id) : undefined;
+      const via = index.skipped.get(box.id);
+      const hiddenId = via?.values().next().value;
+      const hiddenNode = hiddenId ? nodes.get(hiddenId) : undefined;
+      const active = !!selectedId && box.members.includes(selectedId);
+      const linked = family ? box.members.reduce((n, id) => n + Number(family.has(id)), 0) : 0;
+      const incoming = index.incoming.get(box.id) ?? 0;
+      const counts = index.clusters.get(box.id);
+      const ownerLabel = node
+        ? node.actors.map(id => actors.get(id)?.name).filter(Boolean).slice(0, 2).join(' · ') || '未署名'
+        : '';
+      const tip = node
+        ? `${node.title} · ${statusTextOf(board.project, node.status)} · ${ownerLabel}${node.summary ? `\n${node.summary}` : ''}${box.warning ? `\n${box.warning}` : ''}`
+        : `点击原位爆开 ${box.label} · 活跃 ${box.active} · 入边 ${incoming}\n${Array.from(counts!, ([s, n]) => `${statusTextOf(board.project, s)} ${n}`).join(' · ')}`;
+      const burstStyle: CSSProperties = burst ? {
+        ...place(box),
+        '--bx': `calc(var(--origin-x, ${cx}px) - ${box.x + box.w / 2}px)`,
+        '--by': `calc(var(--origin-y, ${cy}px) - ${box.y + box.h / 2}px)`,
+        '--bi': `${Math.min(idx, 18) * 6}ms`,
+      } as CSSProperties : place(box);
+      return <div className={burst ? 'wa-box wa-burst-item' : 'wa-box'} style={burstStyle} key={box.id}
+        data-status={node?.status} data-related={!!linked} data-selected={active} data-gap={!!hiddenNode}>
+        <button type="button" className={node ? 'wa-face' : 'wa-face wa-cluster'} data-box={box.id}
+          aria-pressed={node ? active : undefined}
+          data-stamp={node ? node.title.slice(0, 4) : `${box.members.length} 项`}
+          aria-label={tip} title={tip}
+          onMouseEnter={() => { if (node) setHovered(node.id); }}
+          onMouseLeave={() => setHovered('')}
+          onClick={e => node ? onOpen(node) : expand({
+            origin: burstOrigin(e.currentTarget),
+            laneId: box.laneId, date: box.date, clusterId: box.id, members: box.members,
+            label: `${shortDate(box.date)} · ${box.label}`,
+          })}>
+          {node ? <NodeFace node={node} box={box} board={board} ownerLabel={ownerLabel} lod={lod} ink={ink} hasGap={!!hiddenNode} />
+            : <ClusterFace box={box} counts={counts!} incoming={incoming} lod={lod} linked={linked} hasGap={!!hiddenNode} />}
+        </button>
+        {hiddenNode && via && reveal && <button type="button" className="wa-reveal" data-box={`via:${box.id}`}
+          onClick={() => reveal(hiddenNode)}
+          title={`清除筛选并查看 ${hiddenNode.title}`} aria-label={`隔 ${via.size} 项，清除筛选并查看 ${hiddenNode.title}`}>
+          <Eye size={13} aria-hidden />隔 {via.size} 项
+        </button>}
+      </div>;
+    })}
+  </div>;
+}
+
 type Props = Controls & {
   board: Board;
   nodes: WallNode[];
   lanes: Lane[];
   tv: boolean;
   today: string;
+  filtered?: boolean;
+  selectedId?: string;
   onOpen: (node: WallNode) => void;
+  onReveal?: (node: WallNode) => void;
 };
 
-const Card = memo(function Card({ node, lane, board, branch, related, latest, onOpen, highlight }: {
-  node: WallNode;
-  lane: Lane;
-  board: Board;
-  branch?: string;
-  related: boolean;
-  latest: boolean;
-  onOpen: Props['onOpen'];
-  highlight: (id: string | null) => void;
-}) {
-  return <button type="button" data-node-id={node.id} data-state={node.status} data-latest={latest || undefined}
-    className={classes('timeline-node', related && 'lit')}
-    onMouseEnter={() => highlight(node.id)} onMouseLeave={() => highlight(null)}
-    onFocus={e => { if (e.currentTarget.matches(':focus-visible')) highlight(node.id); }} onBlur={() => highlight(null)}
-    onClick={() => onOpen(node)}>
-    <span className="sr">{lane.name}，{node.date}，</span>
-    <span className="node-title cut" title={node.title}>{node.title}</span>
-    <span className="node-summary cut" title={node.summary}>{node.summary}</span>
-    <span className="node-meta">
-      <StatusBadge project={board.project} status={node.status}/>
-      {node.durationMs !== null && <span className="duration"><Clock3 size={12} aria-hidden/>{elapsed(node.durationMs)}</span>}
-    </span>
-    <span className="node-bottom">
-      <ActorChips board={board} ids={node.actors}/>
-      {(branch || node.parents.length > 1) && <span className="branch-count"
-        title={branch ? '派生自 ' + branch : node.parents.length + ' 个上游节点'}>
-        <GitFork size={13} aria-hidden/>{node.parents.length}
-      </span>}
-    </span>
-  </button>;
-});
+export function SwimlaneCanvas({
+  board, nodes, lanes, tv, today, filtered = false, selectedId = '', onOpen, onReveal, camera, readout,
+}: Props) {
+  const innerCamera = useRef<CameraApi | null>(null);
+  const burstCamera = useRef<CameraApi | null>(null);
+  const [spread, setSpread] = useState<SpreadCell | null>(null);
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<number | undefined>(undefined);
 
-export function SwimlaneCanvas({ board, nodes, lanes, tv, today, onOpen, camera, readout }: Props) {
-  const viewport = useRef<HTMLDivElement>(null);
-  const stage = useRef<HTMLDivElement>(null);
-  const body = useRef<HTMLDivElement>(null);
-  const live = useRef<HTMLSpanElement>(null);
-  const previous = useRef({ nodes, lanes, version: board.project.boardVersion });
-  const marker = useId();
-  const [active, highlight] = useState<string | null>(null);
-  const [edges, setEdges] = useState<Edge[]>([]);
-  const graph = useMemo(() => timeline(board.nodes, nodes, lanes), [board.nodes, nodes, lanes]);
-  const { dates, rows, byId } = graph;
-  const related = useMemo(() => active && nodes.some(n => n.id === active) ? graph.lineage(active) : null, [active, graph, nodes]);
-
-  useLayoutEffect(() => {
-    const control = installCamera(viewport.current!, stage.current!, readout.current!, live.current!);
-    camera.current = control;
-    return () => {
-      control.dispose();
-      camera.current = null;
+  // Sync the outer toolbar Zoom ref (`Camera`) with the active InfiniteCamera (`CameraApi`).
+  useEffect(() => {
+    camera.current = {
+      layout: () => {},
+      fit: () => (spread ? burstCamera.current : innerCamera.current)?.fit(),
+      latest: () => (spread ? burstCamera.current : innerCamera.current)?.latest(),
+      zoomBy: (delta: number) => (spread ? burstCamera.current : innerCamera.current)?.zoomBy(delta),
+      dispose: () => {},
     };
-  }, [camera, readout]);
+    return () => { camera.current = null; };
+  }, [camera, spread]);
 
-  useLayoutEffect(() => {
-    const prev = previous.current;
-    const version = board.project.boardVersion;
-    const filtered = version === prev.version && (nodes.length !== prev.nodes.length || lanes.length !== prev.lanes.length ||
-      nodes.some((n, i) => prev.nodes[i].id !== n.id) || lanes.some((l, i) => prev.lanes[i].id !== l.id));
-    previous.current = { nodes, lanes, version };
-    // Presentation is a resize. Preserve manual pan and zoom during view changes.
-    camera.current!.layout(filtered);
-    const container = body.current!;
-    // Fonts, actor wraps and changing column widths can resize one cell without
-    // changing the whole wall. Watch cards as well as rows, not the SVG paths.
-    const measure = () => setEdges(measureEdges(container, byId));
-    measure();
-    const observer = new ResizeObserver(measure);
-    container.querySelectorAll('[data-node-id], [data-lane-row]').forEach(el => observer.observe(el));
-    return () => observer.disconnect();
-  }, [byId, tv, lanes, nodes, board.project.boardVersion, camera]);
+  // Reset burst overlay when project switches.
+  useEffect(() => {
+    window.clearTimeout(closeTimer.current);
+    setSpread(null);
+    setClosing(false);
+  }, [board.project.id]);
 
-  const multipleYears = dates[0].slice(0, 4) !== dates.at(-1)!.slice(0, 4);
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
+  function dismissBurst() {
+    if (!spread || closing) return;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setSpread(null);
+      return;
+    }
+    setClosing(true);
+    closeTimer.current = window.setTimeout(() => {
+      setSpread(null);
+      setClosing(false);
+    }, 170);
+  }
+
+  useEffect(() => {
+    if (!spread) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissBurst();
+      }
+    }
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
+  }, [spread, closing]);
+
+  const layout = useMemo(
+    () => layoutCausalWall(board.nodes, nodes, lanes, { selected: selectedId, spread: null, filtered }),
+    [board.nodes, nodes, lanes, selectedId, filtered],
+  );
+  const burstLayout = useMemo(
+    () => spread ? layoutCausalWall(board.nodes, nodes, lanes, { selected: selectedId, spread, filtered }) : null,
+    [board.nodes, nodes, lanes, selectedId, spread, filtered],
+  );
+
+  const latestId = useMemo(() => {
+    const lastDay = layout.days.at(-1)?.date;
+    if (!lastDay) return '';
+    return layout.boxes.findLast(b => b.date === lastDay)?.id ?? '';
+  }, [layout]);
+
+  const filterKey = `${board.project.id}:${nodes.length}:${lanes.length}:${filtered}`;
+
   return <div className={classes('frame', tv && 'cw-tv')}>
-    <div ref={viewport} role="region" aria-label="项目演进泳道画布。方向键平移，加减键缩放，0 重置缩放，Home 全览，End 最新。Tab 聚焦节点，回车查看详情。"
-      tabIndex={0} className="viewport canvas-viewport">
-      <div ref={stage} className="stage canvas-stage" style={{ '--days': dates.length, '--tracks': lanes.length } as CSSProperties}>
-        <div className="canvas-sticky-y ruler">
-          <div className="canvas-sticky-x corner"><CalendarDays size={15}/>{dates[0].slice(0,4) + (multipleYears ? ' – ' + dates.at(-1)!.slice(0,4) : '')} 年</div>
-          {dates.map(date => <time key={date} dateTime={date} aria-current={date === today ? 'date' : undefined}>
-            <span>{date.slice(5).replace('-', ' / ')}</span><small>{multipleYears ? date.slice(0,4) : dayName(date)}</small>{date === today && <b>今天</b>}
-          </time>)}
-        </div>
-        <div ref={body} className={classes('surface', !!related && 'tracing')}>
-          <div className="columns" aria-hidden>
-            {dates.map(date => <i key={date} className={date === today ? 'today' : undefined}/>)}
-          </div>
-          <svg className="routes" width="100%" height="100%" aria-hidden>
-            <defs>
-              <marker id={marker+'port'} orient="auto" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10">
-                <circle cx="5" cy="5" r="3" fill="var(--panel)" stroke="context-stroke" strokeWidth="1.6"/>
-              </marker>
-              <marker id={marker+'arrive'} orient="auto" refX="8" refY="4" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="8">
-                <path d="M0 0L8 4L0 8L2 4Z" fill="context-stroke"/>
-              </marker>
-            </defs>
-            {edges.map(({ from: source, to: target, d, color, cross }) =>
-              <path key={source+'/'+target} data-from={source} data-to={target} d={d} style={tone(color)} stroke="var(--lane)" markerStart={'url(#'+marker+'port)'} markerEnd={'url(#'+marker+'arrive)'}
-                className={classes('route', cross && 'across', !!related?.has(source) && related.has(target) && 'lit')}/>)}
-          </svg>
-          {rows.map(({ lane, occupied }, index) => <div key={lane.id} data-lane-row={lane.id} className="lane-row" style={tone(lane.color)} role="group" aria-label={lane.name}>
-            <div className="canvas-sticky-x lane-heading">
-              <div className="lane-title"><span className="lane-index">{pad(index + 1)}</span>
-                <strong className="cut" title={lane.name}>{lane.name}</strong>
-              </div>
-              <span className="lane-note" title={lane.description}>{lane.description}</span>
-              <StatusBadge project={board.project} status={lane.status} plain/>
-            </div>
-            {occupied.map(({ date, skip, cards }) => <div key={date} className="cell"
-              style={{ marginLeft: 'calc(var(--day-w) * ' + skip + ')' }}>
-              {cards.map(node => <Card key={node.id} node={node} board={board} lane={lane}
-                latest={date === dates.at(-1)} related={!!related?.has(node.id)} highlight={highlight} onOpen={onOpen}
-                branch={byId.get(node.parents.find(id => byId.get(id)?.laneId !== lane.id) ?? '')?.title}/>)}
-            </div>)}
-          </div>)}
-        </div>
-      </div>
+    <div className={classes('wa-wall-backdrop', !!spread && 'is-blurred')} inert={!!spread || undefined}>
+      <InfiniteCamera
+        api={innerCamera}
+        readout={spread ? undefined : readout}
+        scene={layout}
+        selected={selectedId}
+        latest={latestId}
+        variant="wall"
+        filter={filterKey}>
+        {lod => <CausalScene
+          board={board} lanes={lanes} layout={layout} today={today} lod={lod}
+          selectedId={selectedId} onOpen={onOpen} expand={cell => {
+            window.clearTimeout(closeTimer.current);
+            setClosing(false);
+            setSpread(cell);
+          }} reveal={onReveal} />}
+      </InfiniteCamera>
     </div>
-    <span ref={live} className="sr" role="status" aria-live="polite"/>
+
+    {spread && burstLayout && <div className={classes('wa-burst-overlay', closing && 'is-closing')}
+      role="dialog" aria-modal="false" aria-label="原位集群展开">
+      <div className="wa-burst-scrim" onClick={dismissBurst} aria-hidden />
+      <BurstHeader
+        board={board}
+        spread={spread}
+        burstBoxes={burstLayout.boxes}
+        onExpandDay={() => setSpread({ laneId: spread.laneId, date: spread.date, origin: spread.origin })}
+        onSelectExternal={node => {
+          setSpread(null);
+          setClosing(false);
+          onOpen(node);
+          innerCamera.current?.locate(node.id, true);
+        }}
+        onClose={dismissBurst}
+      />
+      <div className="wa-burst-stage">
+        <InfiniteCamera
+          api={burstCamera}
+          readout={readout}
+          scene={burstLayout}
+          selected={selectedId}
+          latest={burstLayout.boxes.at(-1)?.id ?? ''}
+          variant="spread"
+          filter={`${spread.laneId}:${spread.date}:${spread.members?.length ?? 'all'}`}
+          origin={spread.origin}>
+          {lod => <CausalScene
+            board={board} lanes={lanes} layout={burstLayout} today={today} lod={lod} burst
+            selectedId={selectedId}
+            onOpen={node => onOpen(node)}
+            expand={setSpread}
+            reveal={node => { setSpread(null); onReveal?.(node); }} />}
+        </InfiniteCamera>
+      </div>
+    </div>}
   </div>;
 }

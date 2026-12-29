@@ -11,6 +11,7 @@ export type Config = {
 };
 export interface Hub {
   publish(projectId: string, boardVersion: number): void;
+  publishActivity(activityVersion: number): void;
   revoke(sessionIds: string[]): void;
   revokeRole(role: Identity['role']): void;
   close(): void;

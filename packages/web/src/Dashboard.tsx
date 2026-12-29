@@ -7,6 +7,7 @@ import { ServerClock, useToday } from './clock.tsx';
 import { CodeMapView, home as mapHome, type MapRoute } from './code/CodeMapView.tsx';
 import { LinkedCode, useCodeLinks } from './code/Links.tsx';
 import { FilterTools, Header, initialFilters, ViewSwitch, type Filters, type View } from './Header.tsx';
+import { useLiveActivity } from './live-activity.ts';
 import { useLiveBoard } from './live.ts';
 import { MobileFeed } from './MobileFeed.tsx';
 import { NodeDialog } from './NodeDialog.tsx';
@@ -14,6 +15,7 @@ import { OverviewNow, Summary } from './OverviewNow.tsx';
 import { SwimlaneCanvas, Zoom } from './SwimlaneCanvas.tsx';
 import { GateFrame } from './theme/Appearance.tsx';
 import { indexBoard, label } from './ui.tsx';
+import { WorkView } from './work/WorkView.tsx';
 
 const narrow = window.matchMedia('(max-width: 767.98px)');
 function subscribeWidth(change: () => void) {
@@ -69,6 +71,8 @@ interface BoardProps {
   filter: (changes: Partial<Filters>) => void;
   activeCount: number;
   manage?: Manage;
+  initialNodeId?: string;
+  onConsumedNode?: () => void;
 }
 
 function Empty({ board, manage, reset }: Pick<BoardProps, 'board' | 'manage'> & { reset: () => void }) {
@@ -142,7 +146,7 @@ function useMapRoute(view: View, chooseView: BoardProps['chooseView'], admin: bo
   return { route, navigate };
 }
 
-function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, filter, activeCount, manage }: BoardProps) {
+function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, filter, activeCount, manage, initialNodeId, onConsumedNode }: BoardProps) {
   const today = useToday();
   const tv = view === 'tv', feed = view === 'feed', map = view === 'map' && !!manage;
   const camera = useRef<Camera | null>(null), readout = useRef<HTMLSpanElement>(null);
@@ -156,6 +160,13 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
     }
   }, [tv]);
   const [detail, setDetail] = useState<Detail | null>(null);
+  useEffect(() => {
+    if (!initialNodeId) return;
+    if (board.nodes.some(node => node.id === initialNodeId)) {
+      setDetail({ nodeId: initialNodeId });
+      onConsumedNode?.();
+    }
+  }, [initialNodeId, board.nodes, onConsumedNode]);
   const { route, navigate } = useMapRoute(view, chooseView, !!manage, setDetail);
   const { nodes, lanes, runs } = useMemo(() => map ? { nodes: [], lanes: [], runs: [] }
     : filterBoard(board, filters, today), [map, board, filters, today]);
@@ -192,10 +203,12 @@ function ProjectBoard({ board, projects, switchTo, view, chooseView, filters, fi
       {!nodes.length ? <Empty board={board} manage={tv ? undefined : manage} reset={reset}/>
         : feed ? <MobileFeed board={board} nodes={nodes} onOpen={openNode}/>
         : <SwimlaneCanvas board={board} nodes={nodes} lanes={lanes} tv={tv} today={today}
-          camera={camera} readout={readout} onOpen={openNode}/>}
+          filtered={filtered} selectedId={detail && 'nodeId' in detail ? detail.nodeId : ''}
+          camera={camera} readout={readout} onOpen={openNode}
+          onReveal={node => { reset(); setDetail({ nodeId: node.id }); }}/>}
     </section>
     {!tv && <footer className="foot">
-      <span>{feed ? '按日期倒序排列 · 点击记录追溯上下游' : '拖动平移　·　Ctrl / ⌘ + 滚轮缩放　·　悬停查看上下游'}</span>
+      <span>{feed ? '按日期倒序排列 · 点击记录追溯上下游' : '拖动平移　·　滚轮缩放　·　点击叠层原位爆开　·　悬停查看因果脉络'}</span>
       <span>按 / 搜索</span>
     </footer>}
   </main>}
@@ -218,10 +231,13 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
   const [editor, setEditor] = useState<Editor | null>(null);
   const [bindingVersion, setBindingVersion] = useState(0);
   const [choice, chooseView] = useState<View | null>(identity.role === 'tv_session' ? 'tv' : null);
+  const [pendingNode, setPendingNode] = useState<{ projectId: string; nodeId: string } | null>(null);
   const small = useSyncExternalStore(subscribeWidth, () => narrow.matches);
   const view = choice ?? (small ? 'feed' : 'wall');
+  const activity = useLiveActivity(identity, invalidate, view === 'work' && !signingOut);
   const [selection, setSelection] = useState<{ projectId: string; filters: Filters } | null>(null);
   const refresh = useCallback((id?: string) => controls.current?.refresh(id), [controls]);
+  const clearPendingNode = useCallback(() => setPendingNode(null), []);
   const board = typeof connection === 'string' ? null : connection.board;
   const activeCount = useMemo(() => board?.nodes.reduce((count, node) =>
     count + Number(node.status === 'active' || node.status === 'running'), 0) ?? 0, [board]);
@@ -256,14 +272,30 @@ export function Dashboard({ identity, invalidate, onLogin, onLogout, signingOut,
   const manage: Manage | undefined = admin ? target => setEditor({ identity, target }) : undefined;
   const settings = () => manage?.(board?.lanes.length
     ? { section:'泳道', item:board.lanes[0] } : { section:'项目' });
-  return <ServerClock offset={clockOffset}>
+  const effectiveOffset = view === 'work' && activity.state.status === 'ready'
+    ? activity.state.clockOffset : clockOffset;
+  return <ServerClock offset={effectiveOffset}>
     <div className={'app view-' + view}>
       <Header identity={identity} view={view} setView={chooseView} project={board?.project.name}
         onAdmin={settings} onLogin={onLogin} onLogout={onLogout} signingOut={signingOut}/>
       {error && <p className="global-error" role="alert">{error}</p>}
       {signingOut ? <main className="empty limit" role="status">正在退出登录…</main>
+        : view === 'work' ? <WorkView
+          connection={activity.state}
+          retry={activity.retry}
+          projects={projects}
+          currentProjectId={selected}
+          board={board}
+          onJumpNode={(projectId, nodeId) => {
+            setPendingNode({ projectId, nodeId });
+            if (projectId !== selected) refresh(projectId);
+            chooseView('wall');
+          }}
+        />
         : board ? <ProjectBoard key={`${board.project.id}/${bindingVersion}`} board={board} projects={projects} switchTo={refresh}
-        view={view} chooseView={chooseView} filters={filters} filter={filter} activeCount={activeCount} manage={manage}/>
+        view={view} chooseView={chooseView} filters={filters} filter={filter} activeCount={activeCount} manage={manage}
+        initialNodeId={pendingNode?.projectId === board.project.id ? pendingNode.nodeId : undefined}
+        onConsumedNode={clearPendingNode}/>
         : <main className="empty limit">
           <p role="status">{selected ? '正在同步看板…' : '暂无可展示的项目。'}</p>
           {admin && !selected && <button type="button" className="primary" onClick={settings}>管理项目</button>}

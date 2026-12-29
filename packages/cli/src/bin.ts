@@ -14,6 +14,7 @@ import { snapshot } from './commands/snapshot.ts';
 import { kitVersion, whoami } from './commands/whoami.ts';
 import { serve } from './mcp.ts';
 import type { Operation } from './operations.ts';
+import { processAgyHookEvent, runRelayDaemon } from './relay/index.ts';
 import { repository } from './repository.ts';
 
 function once(value: string, previous?: string) {
@@ -355,6 +356,45 @@ cli.command('mcp').description('Serve MCP over stdio, bound to one identity and 
     if (!opts.project || opts.idempotencyKey !== undefined) throw new Error('MCP requires --project ID. Set idempotencyKey per tool call.');
     const client = await connect(repository(), opts, { target: 'write' });
     await serve(client, workspaceId.optional().parse(workspace));
+  });
+
+cli.command('relay').description('Collect local AGY, OMP and Codex live activity (read-only) and push sanitized telemetry to Braidwall.')
+  .option('--interval <seconds>', 'polling interval in seconds (default: 5)', Number)
+  .option('--once', 'collect and push once, then exit')
+  .option('--collector-id <id>', 'stable collector identifier (default: host:<hostname>)', once)
+  .option('--label <name>', 'collector display label (default: hostname)', once)
+  .option('--map <dir=projectId>', 'explicit local directory to projectId mapping (repeatable)', (val: string, prev: string[] = []) => [...prev, val], [])
+  .option('--mapped-only', 'skip sessions whose directory is not mapped to an authorized Braidwall project')
+  .option('--window-min <minutes>', 'include recent sessions active within this many minutes (default: 60)', Number)
+  .action(async fields => {
+    const opts = options();
+    const client = await connect(repository(), opts, { target: 'site', admin: 'allowed' });
+    try {
+      const result = await runRelayDaemon(client, {
+        intervalSec: fields.interval,
+        once: Boolean(fields.once),
+        collectorId: fields.collectorId,
+        label: fields.label,
+        maps: fields.map,
+        mappedOnly: Boolean(fields.mappedOnly),
+        windowMin: fields.windowMin,
+      });
+      if (fields.once) print(result);
+    } finally {
+      await client.logout?.();
+    }
+  });
+
+cli.command('relay-hook').description('Process one Antigravity lifecycle hook payload on stdin and update the local sanitized spool.')
+  .action(async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    try {
+      await processAgyHookEvent(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      // Lifecycle hooks fail open so they never block the host agent.
+    }
+    process.stdout.write('{}');
   });
 
 try {

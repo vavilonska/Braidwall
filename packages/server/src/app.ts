@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
+import { registerActivity } from './activity.ts';
 import { createHub, registerAuth } from './auth.ts';
 import { rateLimiter } from './auth/rate-limit.ts';
 import { cleanupRequests, registerMachineRequests } from './auth/requests.ts';
@@ -75,6 +76,7 @@ export function createApp(config: Config, withSeed = false) {
     registerAuth(api, services);
     registerCode(api, services);
     registerBoard(api, services);
+    registerActivity(api, services);
     cleanupRequests(db, Date.now());
     cleanup = setInterval(() => {
       try {

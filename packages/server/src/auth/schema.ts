@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from '../core.ts';
+import { initializeActivity, validateActivity } from '../activity.ts';
 import { initializeCode } from '../domain/code.ts';
 import { createTables } from '../domain/store.ts';
 import { ensureObjects } from '../schema.ts';
@@ -7,7 +8,7 @@ import { bootstrapPasswords } from './crypto.ts';
 import { initializeRequests, validateRequests, validProjects } from './request-schema.ts';
 
 // v1 left SQLite's application-managed user_version at zero.
-const schemaVersion = 5;
+const schemaVersion = 6;
 const permissions = {
   all_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
   can_create_projects: 'INTEGER NOT NULL DEFAULT 0 CHECK(can_create_projects IN (0,1))',
@@ -134,7 +135,7 @@ function validateAuth(db: DatabaseSync) {
 export function initializeSchema(db: DatabaseSync, config: Config): void {
   if (!db.isTransaction) throw new Error('Schema initialization requires a transaction');
   const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== schemaVersion) {
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== schemaVersion) {
     throw new Error(`Unsupported database schema version: ${version}`);
   }
   const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").get();
@@ -155,6 +156,7 @@ export function initializeSchema(db: DatabaseSync, config: Config): void {
     throw new Error('Incompatible database schema: unexpected repository ACL');
   }
   ensureObjects(db, version < 5, [accessTable]);
+  initializeActivity(db, version < 6);
   const hadViewer = Boolean(db.prepare("SELECT 1 FROM passwords WHERE role='viewer'").get());
   bootstrapPasswords(db, config);
   if (db.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') throw new Error('Database integrity check failed');
@@ -163,5 +165,6 @@ export function initializeSchema(db: DatabaseSync, config: Config): void {
   initializeAccess(db, config, version < 5, hadViewer);
   validateAuth(db);
   validateRequests(db);
+  validateActivity(db);
   if (version !== schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);
 }

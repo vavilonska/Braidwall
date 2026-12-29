@@ -1,5 +1,6 @@
 import type { Hono } from 'hono';
 import { id, type Identity } from '@braidwall/shared';
+import { activityVersion } from './activity.ts';
 import { fail, type Env, type Hub, type Services } from './core.ts';
 
 const encoder = new TextEncoder();
@@ -9,9 +10,12 @@ const archived = encoder.encode('event: archived\ndata: {}\n\n');
 function message(projectId: string, boardVersion: number) {
   return encoder.encode(`data: ${JSON.stringify({ projectId, boardVersion })}\n\n`);
 }
+function activityMessage(version: number) {
+  return encoder.encode(`data: ${JSON.stringify({ activityVersion: version })}\n\n`);
+}
 
 interface Subscription {
-  projectId: string;
+  projectId: string | null;
   role: Identity['role'];
   sessionId?: string;
   expiresAt?: number;
@@ -81,7 +85,9 @@ class StreamHub implements Hub {
           }, 25_000).unref();
         }
         this.armExpiry(client);
-        if (this.clients.has(client)) this.send(client, message(client.projectId, version));
+        if (this.clients.has(client)) {
+          this.send(client, client.projectId === null ? activityMessage(version) : message(client.projectId, version));
+        }
       },
       cancel: () => { this.remove(client); },
     }, { highWaterMark: 16 });
@@ -95,6 +101,14 @@ class StreamHub implements Hub {
       // The management list includes archives, but the board endpoint never does.
       if (!(visible ??= this.isPublished(projectId))) this.end(client, archived);
       else this.send(client, data ??= message(projectId, boardVersion));
+    }
+  }
+
+  publishActivity(version: number) {
+    let data: Uint8Array | undefined;
+    for (const client of this.clients) {
+      if (client.projectId !== null) continue;
+      this.send(client, data ??= activityMessage(version));
     }
   }
 
@@ -140,6 +154,20 @@ export function registerStream(app: Hono<Env>, { db, hub }: Services) {
     const expiresAt = sessionId ? Number(db.prepare('SELECT expires_at FROM sessions WHERE id=?').get(sessionId)?.expires_at) : undefined;
     if (sessionId && !expiresAt) fail(401, 'Authentication failed');
     const stream = hub.subscribe({ projectId, role, sessionId, expiresAt, signal: c.req.raw.signal }, Number(row.board_version));
+    return c.body(stream, 200, {
+      'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no', 'Content-Encoding': 'identity',
+    });
+  });
+  app.get('/activity/stream', c => {
+    const { role, sessionId } = c.get('principal');
+    if (role === 'actor' || role === 'write_key') fail(403, 'Browser session required');
+    const query = new URL(c.req.url).searchParams;
+    if (query.size !== 0) fail(400, 'Unexpected query parameters');
+    if (c.req.method === 'HEAD') return c.body(null);
+    const expiresAt = sessionId ? Number(db.prepare('SELECT expires_at FROM sessions WHERE id=?').get(sessionId)?.expires_at) : undefined;
+    if (sessionId && !expiresAt) fail(401, 'Authentication failed');
+    const stream = hub.subscribe({ projectId: null, role, sessionId, expiresAt, signal: c.req.raw.signal }, activityVersion(db));
     return c.body(stream, 200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
       'X-Accel-Buffering': 'no', 'Content-Encoding': 'identity',

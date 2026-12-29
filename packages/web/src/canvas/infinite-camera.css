@@ -1,0 +1,199 @@
+.cam-root,
+.cam-stage {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+}
+
+.cam-root {
+  isolation: isolate;
+  container-type: size;
+}
+
+.cam-stage {
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  outline: none;
+}
+
+.cam-stage:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.cam-world {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: 0 0;
+}
+
+.cam-stage[data-hand] *,
+.cam-stage[data-drag],
+.cam-stage[data-drag] * {
+  cursor: grabbing !important;
+}
+
+.cam-stage[data-hand]:not([data-drag]) * {
+  cursor: grab !important;
+}
+
+.cam-controls,
+.cam-map:not([hidden]) {
+  position: absolute;
+  bottom: 14px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border: 1px solid var(--ctrl-edge);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--glass-panel);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--island-shadow);
+  user-select: none;
+}
+
+.cam-controls:is(:hover, :focus-within),
+.cam-map:not([hidden]):is(:hover, :focus-within) {
+  border-color: var(--ctrl-edge-hi);
+}
+
+.cam-controls {
+  left: 16px;
+  gap: 2px;
+}
+
+.cam-controls > span {
+  height: 16px;
+  width: 1px;
+  margin: 0 4px;
+  background: var(--hair);
+}
+
+.cam-root :is(.cam-controls, .cam-map) button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 32px;
+  height: 32px;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--secondary);
+  background: none;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.cam-root :is(.cam-controls, .cam-map) button:is(:hover, [aria-pressed="true"]):not(:disabled) {
+  background: var(--pill-active-bg);
+  box-shadow: var(--ctrl-shadow-hi);
+  border-color: var(--ctrl-edge-hi);
+  color: var(--accent);
+}
+
+.cam-root .cam-controls button[aria-pressed="true"]:not(:hover) {
+  border-color: var(--pill-active-edge);
+  box-shadow: var(--ctrl-shadow);
+}
+
+.cam-root :is(.cam-controls, .cam-map) button:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: var(--ctrl-shadow-pressed);
+}
+
+.cam-root :is(.cam-controls, .cam-map) button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.cam-root .cam-controls button:disabled {
+  cursor: default;
+  opacity: .42;
+}
+
+.cam-root .cam-controls button.cam-ratio {
+  width: 55px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cam-controls svg,
+.cam-fold svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.8;
+}
+
+.cam-controls .cam-follow[aria-pressed="true"] svg {
+  stroke-width: 2.3;
+}
+
+.cam-map {
+  right: 16px;
+  gap: 4px;
+}
+
+.cam-root .cam-map button.cam-navigate {
+  width: clamp(122px, 13cqw, 168px);
+  height: clamp(60px, 11cqh, 80px);
+  box-shadow: var(--well-shadow);
+  touch-action: none;
+  cursor: crosshair;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+[data-mode=dark] .cam-root .cam-map button.cam-navigate {
+  background: rgba(12, 11, 10, .65);
+  border: 1px solid rgba(223, 191, 135, .16);
+}
+
+.cam-navigate > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  fill: color-mix(in srgb, var(--text) 48%, transparent);
+  pointer-events: none;
+}
+
+.cam-navigate .cam-picked {
+  fill: var(--seal);
+}
+
+.cam-navigate .cam-boundary {
+  stroke: var(--accent);
+  stroke-width: 2.5px;
+  fill: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.cam-root .cam-map button.cam-navigate:active {
+  cursor: grabbing;
+}
+
+.cam-root .cam-map button.cam-fold[aria-expanded="true"] {
+  width: 24px;
+  height: auto;
+  align-self: stretch;
+  color: var(--muted);
+}
+
+.cam-root .cam-map:has([aria-expanded="false"]) .cam-navigate,
+.cam-fold[aria-expanded="false"] svg:first-child,
+.cam-fold[aria-expanded="true"] svg:last-child {
+  display: none;
+}
+
+@media (prefers-reduced-motion:no-preference) {
+  .cam-controls, .cam-map {
+    transition: opacity .2s ease, border-color .21s ease, box-shadow .3s var(--settle);
+  }
+  .cam-fold svg { animation: cam-fold-in .25s var(--settle); }
+  @keyframes cam-fold-in { from { opacity: .35; scale: .78; rotate: -12deg; } }
+}

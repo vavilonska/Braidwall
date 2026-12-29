@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import {
-  Filter, GitBranch, List, LogIn, LogOut, Minimize, Network, RotateCcw, Search, Settings2, SlidersHorizontal, X, type LucideIcon,
+  Activity, Filter, GitBranch, List, LogIn, LogOut, Minimize, Network, RotateCcw, Search, Settings2, SlidersHorizontal, X, type LucideIcon,
 } from 'lucide-react';
 import { statuses, type Board, type Identity, type Status } from '@braidwall/shared';
 import { useNow } from './clock.tsx';
@@ -16,9 +16,14 @@ export interface Filters {
   search: string;
 }
 export const initialFilters: Filters = { actor: '', status: '', lane: '', days: 0, search: '' };
-export type View = 'wall' | 'feed' | 'map' | 'tv';
+export type View = 'wall' | 'work' | 'feed' | 'map' | 'tv';
 
-const views: [View, LucideIcon, string][] = [['wall', GitBranch, '泳道墙'], ['feed', List, '动态流'], ['map', Network, '代码地图']];
+const views: [View, LucideIcon, string][] = [
+  ['wall', GitBranch, '泳道墙'],
+  ['work', Activity, '工作现场'],
+  ['feed', List, '动态流'],
+  ['map', Network, '代码地图'],
+];
 
 function Clock() {
   return <span className="clock" title="当前时间"><i className="signal"/><time>{timeOf(useNow())}</time></span>;

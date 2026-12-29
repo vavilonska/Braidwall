@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  actorColor, artifactUrl, codeBind, color, duration, icon, isStale, localDate, matchSshDefault, nowSchema,
-  profileName, sshDefault, sshState, status,
+  activityReportSchema, actorColor, artifactUrl, codeBind, color, duration, icon, isLiveActivityPhase, isStale,
+  localDate, matchSshDefault, nowSchema, profileName, sshDefault, sshState, status,
 } from '../src/index.ts';
 import { randomUUID } from 'node:crypto';
 
@@ -88,4 +88,48 @@ test('elapsed and stale transitions use server instants; date changes at local m
   const midnight = new Date(2028, 2, 1).getTime();
   assert.equal(localDate(midnight - 1), '2028-02-29');
   assert.equal(localDate(midnight), '2028-03-01');
+});
+
+test('activity report schema validates live fleet batches and rejects malformed or duplicate instances', () => {
+  const now = Date.now();
+  const valid = activityReportSchema.parse({
+    collector: {
+      collectorId: 'host:dev-pc',
+      label: 'Dev PC',
+      staleAfterSec: 45,
+      sources: [{ client: 'OMP', ok: true, detail: '2 active' }],
+    },
+    reportedAt: now,
+    instances: [{
+      instanceId: 'omp:sess-1',
+      client: 'OMP',
+      title: '发布校验',
+      host: 'Tern',
+      mode: '冲刺',
+      projectId: null,
+      workspaceLabel: 'local',
+      parentId: 'agy:conv-1',
+      unlinked: false,
+      nodeIds: [],
+      phase: 'running',
+      startedAt: now - 30_000,
+      lastSeenAt: now,
+      spend: { kind: 'actual', value: 1.42, note: 'OMP 实付' },
+      segments: [{ from: now - 30_000, to: null, phase: 'running' }],
+      events: [{ at: now - 30_000, label: '开始执行' }],
+      actions: [],
+      staleAfterSec: 60,
+    }],
+  });
+  assert.equal(valid.replaceCollector, true);
+  assert.equal(isLiveActivityPhase(valid.instances[0].phase), true);
+  assert.equal(isLiveActivityPhase('done'), false);
+  assert.equal(activityReportSchema.safeParse({
+    ...valid,
+    instances: [valid.instances[0], valid.instances[0]],
+  }).success, false);
+  assert.equal(activityReportSchema.safeParse({
+    ...valid,
+    instances: [{ ...valid.instances[0], startedAt: now, lastSeenAt: now - 60_000 }],
+  }).success, false);
 });

@@ -66,10 +66,15 @@ function expectRollback(config: Config, cause?: RegExp) {
 }
 
 function checkUpgrade(db: DatabaseSync) {
-  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 6);
   assert.deepEqual(db.prepare('SELECT * FROM site_access').all().map(row => ({ ...row })), [
     { id: 1, mode: 'protected', viewer_enabled: 0, managed: 0, version: 1 },
   ]);
+  assert.deepEqual(db.prepare('SELECT * FROM activity_meta').all().map(row => ({ ...row })), [
+    { id: 1, version: 0 },
+  ]);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity_collectors'").get());
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='activity_instances'").get());
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('code_access','code_grants','code_grants_actor')").get(), undefined);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='code_links'").get());
   assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
@@ -351,7 +356,7 @@ test('fresh and partially upgraded stores enforce binary permissions and positiv
 
 test('startup rejects incompatible versions, columns and integrity violations without stamping a migration', t => {
   for (const change of [
-    'PRAGMA user_version=6',
+    'PRAGMA user_version=7',
     'PRAGMA user_version=1',
     'ALTER TABLE tokens ADD COLUMN all_projects TEXT NOT NULL DEFAULT 0 CHECK(all_projects IN (0,1))',
     'ALTER TABLE tokens ADD COLUMN all_projects INTEGER DEFAULT 0 CHECK(all_projects IN (0,1))',
@@ -380,7 +385,7 @@ test('a v1.1 store cannot skip migration by claiming version 2', t => {
   expectRollback(config);
 });
 
-test('2 → 5 adds private links and site access without resetting the enrollment window or historical rows', t => {
+test('2 → 6 adds private links, site access and activity without resetting the enrollment window or historical rows', t => {
   const config = configFor(t);
   const before = onDisk(config, db => {
     populate(db, 1);
@@ -391,11 +396,14 @@ test('2 → 5 adds private links and site access without resetting the enrollmen
   restart(config);
   restart(config);
   onDisk(config, db => {
-    const { version, rows: { site_access, ...rows } } = snapshot(db);
-    assert.equal(version, 5);
+    const { version, rows: { site_access, activity_meta, activity_collectors, activity_instances, ...rows } } = snapshot(db);
+    assert.equal(version, 6);
     assert.deepEqual(site_access.map(row => ({ ...row })), [
       { id: 1, mode: 'protected', viewer_enabled: 0, managed: 0, version: 1 },
     ]);
+    assert.deepEqual(activity_meta.map(row => ({ ...row })), [{ id: 1, version: 0 }]);
+    assert.deepEqual(activity_collectors, []);
+    assert.deepEqual(activity_instances, []);
     assert.deepEqual(rows, { ...before, code_links: [] });
   });
 });
@@ -434,7 +442,7 @@ function populateV3(db: DatabaseSync) {
   return child.id;
 }
 
-test('3 → 5 removes only repository ACLs and preserves private links across restarts', t => {
+test('3 → 6 removes only repository ACLs and preserves private links across restarts', t => {
   const config = configFor(t);
   const childId = onDisk(config, populateV3);
   const before = onDisk(config, snapshot);
@@ -442,14 +450,15 @@ test('3 → 5 removes only repository ACLs and preserves private links across re
   assert.equal(code_access[0].version, 7);
   assert.equal(code_grants[0].source, 1);
   const schema = before.schema.filter(row => row.tbl_name !== 'code_access' && row.tbl_name !== 'code_grants');
+  const added = new Set(['site_access', 'activity_meta', 'activity_collectors', 'activity_instances']);
   for (let pass = 0; pass < 2; pass++) {
     restart(config);
     onDisk(config, db => {
       checkUpgrade(db);
       const current = snapshot(db);
-      const { site_access, ...rows } = current.rows;
+      const { site_access, activity_meta, activity_collectors, activity_instances, ...rows } = current.rows;
       assert.deepEqual(rows, retained);
-      assert.deepEqual(current.schema.filter(row => row.tbl_name !== 'site_access'), schema);
+      assert.deepEqual(current.schema.filter(row => !added.has(String(row.tbl_name))), schema);
     });
   }
   onDisk(config, db => {
@@ -480,7 +489,7 @@ test('3 → 5 rejects incompatible ACLs and rolls back both tables if the second
   }
 });
 
-test('4 → 5 preserves all previous rows and inherits existing viewer credentials and the temporary open mode', t => {
+test('4 → 6 preserves all previous rows and inherits existing viewer credentials and the temporary open mode', t => {
   const config = { ...configFor(t), open: true };
   const before = onDisk(config, db => {
     populateV4(db);
@@ -488,12 +497,16 @@ test('4 → 5 preserves all previous rows and inherits existing viewer credentia
     db.prepare("INSERT INTO sessions VALUES(?,'viewer',NULL,?)").run(digest(secret()), Date.now() + 600_000);
     return snapshot(db);
   });
+  const added = new Set(['site_access', 'activity_meta', 'activity_collectors', 'activity_instances']);
   for (const open of [true, false]) {
     restart({ ...config, open });
-    const { version, schema, rows: { site_access, ...rows } } = onDisk(config, snapshot);
-    assert.equal(version, 5);
-    assert.deepEqual(schema.filter(row => row.tbl_name !== 'site_access'), before.schema);
+    const { version, schema, rows: { site_access, activity_meta, activity_collectors, activity_instances, ...rows } } = onDisk(config, snapshot);
+    assert.equal(version, 6);
+    assert.deepEqual(schema.filter(row => !added.has(String(row.tbl_name))), before.schema);
     assert.deepEqual(rows, before.rows);
+    assert.deepEqual(activity_meta.map(row => ({ ...row })), [{ id: 1, version: 0 }]);
+    assert.deepEqual(activity_collectors, []);
+    assert.deepEqual(activity_instances, []);
     assert.deepEqual(site_access.map(row => ({ ...row })), [
       { id: 1, mode: open ? 'open' : 'protected', viewer_enabled: 1, managed: 0, version: open ? 1 : 2 },
     ]);
@@ -555,9 +568,14 @@ test('a saved site policy survives restart, late viewer bootstrap and subsequent
   }
 });
 
-test('version 5 is revalidated instead of silently repaired or reset', t => {
+test('version 6 is revalidated instead of silently repaired or reset', t => {
   for (const change of [
-    'PRAGMA user_version=6',
+    'PRAGMA user_version=7',
+    'PRAGMA user_version=5',
+    'DROP TABLE activity_meta',
+    'DELETE FROM activity_meta',
+    'DROP TABLE activity_instances',
+    'DROP TABLE activity_collectors',
     'PRAGMA user_version=4',
     'DROP TABLE site_access',
     'DELETE FROM site_access',
