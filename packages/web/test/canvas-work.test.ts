@@ -93,6 +93,14 @@ test('live work layout frames distinct projects into full-width islands with cro
   assert.equal(tree.edges[0]!.dispatch, true, 'AGY -> OMP edge must be flagged as cross-client dispatch');
   assert.ok(tree.width >= 1320);
 
+  const aligned = layoutLiveWork(snapshot, projects, 'p1', {
+    mode: 'tree', project: 'all', client: 'all', phase: 'all', focus: '', folded: [],
+  }, now, 1896, 1083);
+  assert.equal(aligned.width, 1896, 'tree layout fills exact header content width');
+  const open2560 = opening(aligned, { w: 2560, h: 1083 }, 'tree');
+  assert.equal(open2560.z, 1);
+  assert.equal(open2560.x, 332, 'default opening aligns left/right edges to centered header on ultrawide');
+
   const time = layoutLiveWork(snapshot, projects, 'p1', {
     mode: 'time', project: 'all', client: 'all', phase: 'all', focus: '', folded: [],
   }, now, 1440, 760);

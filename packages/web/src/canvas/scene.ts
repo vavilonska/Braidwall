@@ -63,13 +63,15 @@ export function opening(scene: Scene, { w, h }: Size, variant: Variant): View {
   const availH = Math.max(1, h - insetT);
   const wall = variant === 'wall';
   if (variant === 'tree' || variant === 'time') {
-    const fit = overview(scene, { w, h });
-    if (fit.z >= .82) return fit;
+    const z = scene.width <= availW
+      ? 1
+      : Math.min(1, Math.max(.78, (availW - 24) / Math.max(1, scene.width)));
+    const x = Math.round(Math.max(0, (availW - scene.width * z) / 2));
+    return { x, y: 0, z, follow: false };
   }
   const span = Math.max(1, scene.width);
   const safeH = Math.max(1, scene.height);
-  const floor = variant === 'time' ? .82 : .78;
-  const z = Math.min(1, Math.max(floor, Math.min((availW - 28) / span, wall ? (availH - 40) / safeH : 1)));
+  const z = Math.min(1, Math.max(.78, Math.min((availW - 28) / span, wall ? (availH - 40) / safeH : 1)));
   const spareX = availW - scene.width * z;
   const spareY = availH - scene.height * z;
   let x = wall && insetL ? insetL : insetL + Math.max(0, spareX / 2);
@@ -77,9 +79,7 @@ export function opening(scene: Scene, { w, h }: Size, variant: Variant): View {
     // Anchor on the latest columns when the timeline extends past one viewport.
     x = Math.min(insetL, Math.max(insetL + spareX - 12, w - scene.width * z - 12));
   }
-  const y = wall && insetT
-    ? insetT
-    : insetT + (variant === 'time' ? Math.max(0, Math.min(16, (spareY - 42) / 2)) : Math.max(0, (spareY - 42) / 2));
+  const y = wall && insetT ? insetT : insetT + Math.max(0, (spareY - 42) / 2);
   return { x: Math.round(x), y: Math.round(y), z, follow: false };
 }
 

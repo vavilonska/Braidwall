@@ -227,9 +227,7 @@ export function layoutLiveWork(
   const fixedH = timeScaleH + Math.max(1, projectList.length) * (timeGroupH + 4)
     + Math.max(0, projectList.length - 1) * groupGap
     + Math.max(0, ordered.length - projectList.length) * timeGap;
-  const minTimeH = fixedH + minRowH * Math.max(1, ordered.length);
-  const fit = Math.min(1, Math.max(.8, viewportHeight / Math.max(1, minTimeH)));
-  const width = time ? Math.max(1060, (viewportWidth - 28) / fit) : Math.max(1320, viewportWidth - 28);
+  const width = time ? Math.max(1060, viewportWidth) : Math.max(1080, viewportWidth);
   const focusStrip = time && chain.size > 0;
 
   let earliest = nowMs - 300_000;
@@ -310,7 +308,7 @@ export function layoutLiveWork(
       islands.push({
         ...tallyProject(project, memberIds, agents, snapshot.actions),
         standalone: false,
-        x: 4, y: topY, w: width - 8, h: y - topY,
+        x: 0, y: topY, w: width, h: y - topY,
         headerY, headerH: timeGroupH, columns: [],
       });
     }
@@ -330,8 +328,8 @@ export function layoutLiveWork(
   const sideW = split ? Math.round(width * (balanced ? .492 : .397)) : width;
   const leftW = split ? width - sideW - islandGap : width;
   const extra = Math.max(0, Math.min(24, Math.floor((width - 1360) / 20), Math.floor((viewportHeight - 580) / 7)));
-  let leftY = 0;
-  let rightY = 0;
+  let leftY = 12;
+  let rightY = 12;
 
   for (const project of orderedProjects) {
     const groupBoxes = byProject.get(project.key)!;
@@ -407,6 +405,6 @@ export function layoutLiveWork(
     });
   }
 
-  const height = Math.max(240, ...islands.map(i => i.y + i.h));
+  const height = Math.max(240, ...islands.map(i => i.y + i.h)) + 16;
   return { boxes, axis, edges, islands, projects: projectList, width, height };
 }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity, ArrowUpRight, Bell, ChevronDown, ChevronRight, Clock3, FolderKanban, GitBranch,
   Layers, Orbit, Radio, RefreshCw, SquareTerminal, Timer, Triangle, TriangleAlert, WifiOff, X,
@@ -381,6 +381,7 @@ export function WorkView({
   onJumpNode: (projectId: string, nodeId: string) => void;
 }) {
   const cameraApi = useRef<CameraApi | null>(null);
+  const barInnerRef = useRef<HTMLDivElement>(null);
   const fieldRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ w: 1440, h: 714 });
   const [mode, setMode] = useState<WorkMode>('tree');
@@ -391,13 +392,24 @@ export function WorkView({
   const [folded, setFolded] = useState<string[]>([]);
   const [showInbox, setShowInbox] = useState(false);
 
-  useEffect(() => {
-    const el = fieldRef.current;
-    if (!el) return;
-    const update = () => setViewport({ w: Math.max(640, el.clientWidth), h: Math.max(360, el.clientHeight) });
+  useLayoutEffect(() => {
+    const field = fieldRef.current;
+    const barInner = barInnerRef.current;
+    if (!field) return;
+    const update = () => {
+      let contentW = field.clientWidth;
+      if (barInner) {
+        const cs = getComputedStyle(barInner);
+        const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const innerW = Math.round(barInner.clientWidth - padX);
+        if (innerW > 0) contentW = innerW;
+      }
+      setViewport({ w: Math.max(640, contentW), h: Math.max(360, field.clientHeight) });
+    };
     update();
     const observer = new ResizeObserver(update);
-    observer.observe(el);
+    observer.observe(field);
+    if (barInner) observer.observe(barInner);
     return () => observer.disconnect();
   }, []);
 
@@ -437,6 +449,7 @@ export function WorkView({
 
   return <main className="wk-workspace">
     <div className="wk-bar">
+      <div className="wk-bar-inner limit" ref={barInnerRef}>
       <div className="wk-modes" role="group" aria-label="现场布局">
         <button type="button" aria-pressed={mode === 'tree'} onClick={() => setMode('tree')}>
           <GitBranch size={14} aria-hidden />分项目树
@@ -508,6 +521,7 @@ export function WorkView({
         <span>未计入实付 · {snapshot.totals.unpriced} 项</span>
         <span>Token <b>{tokenCount.format(snapshot.totals.tokens)}</b></span>
       </div>}
+      </div>
     </div>
 
     <div className="wk-field" ref={fieldRef}>

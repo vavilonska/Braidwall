@@ -12,15 +12,29 @@
 .wk-bar {
   position: relative;
   z-index: 12;
+  width: 100%;
+  flex: none;
+}
+
+.wk-bar-inner {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
   min-height: 54px;
-  padding: 8px var(--edge);
-  border-bottom: 1px solid var(--hair);
-  background: var(--glass-bar);
-  backdrop-filter: var(--glass-blur);
+  padding-block: 10px 8px;
+}
+
+.wk-bar-inner::after {
+  content: '';
+  position: absolute;
+  left: max(var(--edge), env(safe-area-inset-left));
+  right: max(var(--edge), env(safe-area-inset-right));
+  bottom: 0;
+  height: 1px;
+  background: var(--hair);
+  pointer-events: none;
 }
 
 .wk-modes {
