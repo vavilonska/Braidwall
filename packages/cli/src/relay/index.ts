@@ -84,7 +84,11 @@ export async function runRelayDaemon(client: Client, opts: RelayRunOptions = {})
 
   const intervalMs = Math.max(2, Math.min(300, Math.floor(opts.intervalSec ?? 5))) * 1000;
   let stopping = false;
-  const onSignal = () => { stopping = true; };
+  let wake: (() => void) | null = null;
+  const onSignal = () => {
+    stopping = true;
+    wake?.();
+  };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
 
@@ -99,12 +103,14 @@ export async function runRelayDaemon(client: Client, opts: RelayRunOptions = {})
       }
       if (stopping) break;
       await new Promise<void>(resolve => {
-        const timer = setTimeout(resolve, intervalMs);
-        timer.unref();
-        const check = setInterval(() => {
-          if (stopping) { clearTimeout(timer); clearInterval(check); resolve(); }
-        }, 200);
-        check.unref();
+        const done = () => {
+          clearTimeout(timer);
+          wake = null;
+          resolve();
+        };
+        // Keep the timer referenced so Node's top-level await stays alive between polls.
+        const timer = setTimeout(done, intervalMs);
+        wake = done;
       });
     }
   } finally {
