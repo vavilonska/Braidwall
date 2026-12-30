@@ -81,7 +81,8 @@ function Panel({ initial, reload, projects, draft, setDraft, onPolicy }: Props &
           reload();
           throw new Error('设置已变更或仍有关联记录。正在重新读取，请核对后再操作。');
         }
-        const text = status === 400 ? '请检查 SSH 站点、密钥、组织列表和仓库地址。' : failureText(status);
+        const text = status !== 400 ? failureText(status) : input.action === 'setDefault'
+          ? '请检查 SSH 站点、默认密钥和适用范围。' : '请检查 SSH 站点、密钥和仓库地址。';
         if (!reading && (status === 0 || status >= 500)) {
           reload();
           throw new Error(text + '操作结果未确认，请核对刷新后的状态。');

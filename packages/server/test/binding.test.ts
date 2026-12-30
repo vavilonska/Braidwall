@@ -88,10 +88,12 @@ test('a fixed project needs both live actor privileges for first binding, not me
     await denied(bind(auth));
     await denied(get(code + '/binding', auth));
   }
+  const setDefault = { action: 'setDefault', expectedVersion: 1, origin: 'ssh://forge', keyId: randomUUID() };
   for (const auth of [...restricted, full.headers]) {
     await denied(get(sshPath, auth));
     await denied(write(sshPath, { action: 'generate', expectedVersion: 1, name: 'deploy' }, auth));
-    await denied(write(sshPath, { action: 'setDefault', expectedVersion: 1, origin: 'ssh://forge', keyId: randomUUID(), organizations: ['team'] }, auth));
+    await denied(write(sshPath, { ...setDefault, organizations: ['team'] }, auth));
+    await denied(write(sshPath, { ...setDefault, scope: 'machine' }, auth));
     await denied(write(sshPath, { action: 'removeDefault', expectedVersion: 1, origin: 'ssh://forge' }, auth));
   }
   await denied(bind({ Cookie: admin.Cookie }));
@@ -300,11 +302,14 @@ test('SSH administration exposes only public keys and checks live projects befor
   await denied(write(sshPath, generate), 409);
   const target = { projectId: project.id, remote: 'ssh://git@forge.example.invalid:2222/team/notes.git' };
   const probe = { ...target, expectedVersion: saved.version, keyId: saved.keys[0].id };
-  const rule = { action: 'setDefault', origin: 'ssh://forge.example.invalid:2222', organizations: ['team'],
+  const common = { action: 'setDefault', origin: 'ssh://forge.example.invalid:2222',
     expectedVersion: saved.version, keyId: saved.keys[0].id };
+  const rule = { ...common, organizations: ['team'] };
+  await denied(write(sshPath, { ...rule, scope: 'machine' }), 400);
   await denied(write(sshPath, { ...rule, organizations: ['*'] }), 400);
   await denied(write(sshPath, { ...rule, projectId: project.id }), 400);
   assert.deepEqual(await ok(write(sshPath, rule)), { kind: 'failure', reason: 'notApproved' });
+  assert.deepEqual(await ok(write(sshPath, { ...common, scope: 'machine' })), { kind: 'failure', reason: 'notApproved' });
   assert.deepEqual(await ok(write(sshPath, { ...probe, action: 'test' })), { kind: 'failure', reason: 'notApproved' });
   await ok(write(base, { expectedVersion: project.version }, admin, 'DELETE'));
   for (const action of ['test', 'map']) {

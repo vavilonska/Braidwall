@@ -39,7 +39,9 @@ export function SshMappings({ state, send, projects, draft, setDraft, check, onP
   const approved = origin && state.origins.includes(origin);
   const trusted = approved && state.hosts.some(host => host.origin === origin);
   const existing = state.mappings.find(item => item.projectId === projectId && item.remote === remote);
-  const source = existing ?? (trusted ? matchSshDefault(state.defaults, remote) : undefined);
+  const matched = !existing && trusted ? matchSshDefault(state.defaults, remote) : undefined;
+  const source = existing ?? matched;
+  const scope = matched?.scope === 'machine' ? '机器密钥' : '指定组织 · 只读机器人';
   // A key chosen before the address was known is not an instruction to override its credential.
   const override = source && manual?.version === state.version ? manual.keyId : '';
   const keyId = override || source?.keyId || draft.keyId || state.keys[0]?.id || '';
@@ -84,7 +86,7 @@ export function SshMappings({ state, send, projects, draft, setDraft, check, onP
         </select></label>
         <label>SSH 密钥<select value={source ? override : key?.id ?? ''} onChange={e => source
           ? change(draft, e.target.value) : change({ ...draft, keyId: e.target.value })}>
-          {source ? <option value="">{existing ? '已保存映射' : '站点默认'} · {sourceName}</option>
+          {source ? <option value="">{existing ? '已保存映射' : `站点默认 · ${scope}`} · {sourceName}</option>
             : !key && <option value="" disabled>{state.keys.length ? '请选择密钥' : '请先生成密钥'}</option>}
           {state.keys.map(item => item.id !== existing?.keyId &&
             <option key={item.id} value={item.id}>{source && '手动指定 · '}{item.name}</option>)}
@@ -98,7 +100,7 @@ export function SshMappings({ state, send, projects, draft, setDraft, check, onP
         : null)}
       <p className="adm-info">{override ? `手动覆盖：保存后，此项目将固定使用「${key?.name}」，替代${existing ? '原映射' : '站点默认密钥'}「${sourceName}」。`
         : existing ? `已保存单仓库映射「${sourceName}」，优先于站点默认密钥。`
-        : source ? `自动匹配站点默认密钥「${sourceName}」，无需另建映射。如需覆盖，请在 SSH 密钥中手动指定。`
+        : matched ? `自动匹配站点默认密钥「${sourceName}」（${scope}），无需另建映射。如需覆盖，请在 SSH 密钥中手动指定。`
         : '保存只授权所选项目使用此原文地址和密钥，不会绑定仓库。'}</p>
       <div className="ssh-test">
         {verified && <Branches result={verified}/>}

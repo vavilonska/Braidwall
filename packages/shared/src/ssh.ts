@@ -17,20 +17,26 @@ const host = hostKey.extend({ origin });
 const target = { projectId: id, remote: sshRemote };
 const mapping = z.strictObject({ ...target, keyId });
 const organization = z.string().max(64).regex(/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/);
-export const sshDefault = z.strictObject({
-  origin, keyId, organizations: z.array(organization).min(1).max(64).refine(names => new Set(names).size === names.length),
+// Existing rules omit scope. Only an explicit machine rule may omit the allowlist.
+const organizationDefault = z.strictObject({
+  origin, keyId, scope: z.literal('organizations').optional(),
+  organizations: z.array(organization).min(1).max(64).refine(names => new Set(names).size === names.length),
 });
+const machineDefault = z.strictObject({ origin, keyId, scope: z.literal('machine') });
+export const sshDefault = z.discriminatedUnion('scope', [organizationDefault, machineDefault]);
 export type SshDefault = z.infer<typeof sshDefault>;
 
-// The host and default port are canonicalized, but a namespace is literal.
-// Do not let a rule for an owner implicitly authorize subgroups or path prefixes.
+// Both scopes pin the exact SSH origin. Organization names remain literal,
+// never authorizing a subgroup or path prefix.
 export function matchSshDefault(defaults: readonly SshDefault[], remote: string) {
   if (!defaults.length || remote.endsWith('/')) return;
   const parsed = parseGitRemote(remote);
   if (!parsed?.ssh) return;
-  const [owner, repo, extra] = parsed.path.split('/');
-  if (!repo || extra !== undefined || ['', '.', '..'].includes(repo.replace(/\.git$/, ''))) return;
-  return defaults.find(rule => rule.origin === parsed.origin && rule.organizations.includes(owner));
+  const rule = defaults.find(item => item.origin === parsed.origin);
+  if (!rule) return;
+  const parts = parsed.path.split('/');
+  if (parts.length < 2 || ['', '.', '..'].includes(parts.at(-1)!.replace(/\.git$/, ''))) return;
+  if (rule.scope === 'machine' || (parts.length === 2 && rule.organizations.includes(parts[0]))) return rule;
 }
 
 export const sshState = z.strictObject({
@@ -44,12 +50,13 @@ export type SshHostKey = z.infer<typeof hostKey>;
 export type SshMapping = z.infer<typeof mapping>;
 
 const change = { expectedVersion: version };
+const setDefault = { action: z.literal('setDefault'), ...change };
 export const sshAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('generate'), ...change, name }),
   z.strictObject({ action: z.enum(['prepareRotation', 'activateRotation', 'cancelRotation', 'deleteKey']), ...change, keyId }),
   z.strictObject({ action: z.enum(['discover', 'forget']), ...change, origin }),
   z.strictObject({ action: z.literal('trust'), ...change, origin, fingerprint }),
-  sshDefault.extend({ action: z.literal('setDefault'), ...change }),
+  z.discriminatedUnion('scope', [organizationDefault.extend(setDefault), machineDefault.extend(setDefault)]),
   z.strictObject({ action: z.literal('removeDefault'), ...change, origin }),
   z.strictObject({ action: z.enum(['test', 'map']), ...change, ...target, keyId }),
   z.strictObject({ action: z.literal('unmap'), ...change, ...target }),

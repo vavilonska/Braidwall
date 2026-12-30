@@ -134,7 +134,10 @@ export class SshVault {
     const keyId = input.action === 'setDefault' ? input.keyId : current?.keyId;
     if (!keys.some(key => key.id === keyId)) throw changed();
     const next = defaults.filter(rule => rule.origin !== origin);
-    if (input.action === 'setDefault') next.push({ origin, keyId: input.keyId, organizations: input.organizations });
+    if (input.action === 'setDefault') {
+      const { action, expectedVersion, ...rule } = input;
+      next.push(rule);
+    }
     if (current) {
       for (const target of active()) {
         if (this.external(target)) continue;

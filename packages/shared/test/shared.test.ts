@@ -56,7 +56,7 @@ test('Git and Gitea accept SSH clone addresses, not shell options, credentials o
   }
 });
 
-test('SSH defaults require a literal organization and one approved site, never a path prefix', () => {
+test('organization defaults require a literal organization and one approved site, never a path prefix', () => {
   const keyId = randomUUID();
   const rule = sshDefault.parse({ origin: 'ssh://forge.example:22', keyId, organizations: ['Studio', 'data-lab.tools'] });
   const legacy = { kind: 'state', version: 1, origins: [], hosts: [], keys: [], mappings: [] };
@@ -74,6 +74,25 @@ test('SSH defaults require a literal organization and one approved site, never a
     'git@forge.example:Studio/../app', 'git@forge.example:Studio%2fother/app', 'git@forge.example:Studio/.git',
     'git@forge.example:Studio/app/', 'ssh://forge.example/Studio//app']) {
     assert.equal(matchSshDefault([rule], remote), undefined, remote);
+  }
+});
+
+test('machine defaults require explicit selection and cover only repositories on the same SSH origin', () => {
+  const site = { origin: 'ssh://forge.example', keyId: randomUUID() };
+  const machine = sshDefault.parse({ ...site, scope: 'machine' });
+  for (const invalid of [{}, { scope: 'other' }, { scope: 'organizations' }, { scope: 'machine', organizations: ['team'] }]) {
+    assert.equal(sshDefault.safeParse({ ...site, ...invalid }).success, false);
+  }
+  const team = sshDefault.parse({ ...site, organizations: ['team'] });
+  assert.equal(sshState.safeParse({ kind: 'state', version: 1, origins: [], hosts: [], keys: [], mappings: [],
+    defaults: [team, machine] }).success, false);
+  for (const remote of ['git@FORGE.example:alice/private.git', 'ssh://git@forge.example:22/team/app',
+    'ssh://forge.example/group/subgroup/示例.git']) {
+    assert.equal(matchSshDefault([machine], remote), machine, remote);
+  }
+  for (const remote of ['https://forge.example/alice/app', 'ssh://forge.example:2222/alice/app', 'git@other:alice/app',
+    'git@forge.example:app', 'git@forge.example:alice/../app', 'git@forge.example:team/nested/.git', 'git@forge.example:alice/app/']) {
+    assert.equal(matchSshDefault([machine], remote), undefined, remote);
   }
 });
 

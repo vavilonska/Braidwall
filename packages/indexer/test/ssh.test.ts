@@ -207,7 +207,7 @@ test('SSH mappings require pinned hosts and live reads; rotation must work on ev
   assert.deepEqual(state.mappings, []);
 });
 
-test('organization defaults probe actual access, pin HEAD and protect active repositories across restarts', async t => {
+test('organization and machine defaults probe actual access, pin HEAD and protect active repositories across restarts', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bw-default-'));
   const index = join(root, 'index');
   const forge = await startSshFixture(root);
@@ -247,10 +247,14 @@ test('organization defaults probe actual access, pin HEAD and protect active rep
   const keyId = state.keys[0].id;
   const rule = { origin, keyId, organizations: ['team'] };
   const set = { action: 'setDefault', ...rule } as const;
+  const machine = { origin, keyId, scope: 'machine' } as const;
+  const useMachine = { action: 'setDefault', ...machine } as const;
   await change(set, 'notApproved');
+  await change(useMachine, 'notApproved');
   const { version, pollSeconds, workspaceTtlSeconds } = await site.post<CodeIndexSettings>('settings');
   await site.post('settings', { expectedVersion: version, pollSeconds, workspaceTtlSeconds, gitOrigins: [origin] });
   await change(set, 'notTrusted');
+  await change(useMachine, 'notTrusted');
   await change({ action: 'trust', origin, fingerprint: forge.fingerprint });
   await change(set);
   assert.deepEqual(state.defaults, [rule]);
@@ -272,6 +276,29 @@ test('organization defaults probe actual access, pin HEAD and protect active rep
   await change({ action: 'map', ...target, keyId: exact.id });
   forge.revoke(exact.active.publicKey);
   await rejected('git_remote_unreadable', input, target.projectId);
+
+  const personal = { ...input, remote: forge.move('alice') };
+  const project = { projectId: 'personal' };
+  await rejected('ssh_mapping_missing', personal, project.projectId);
+  await change(useMachine);
+  assert.deepEqual(state.defaults, [machine]);
+  const account = codeBindingResult.parse(await site.post('bind', personal, project));
+  assert.ok(account.binding);
+  assert.equal(account.binding.repository, 'alice/project');
+  await site.whenIdle();
+  assert.equal((await site.post<CodeStatus>('status', {}, project)).revision, forge.revision);
+  await site.close();
+  site = startIndexer(config, index);
+  assert.deepEqual(await ssh({}), state);
+  await change({ action: 'removeDefault', origin }, 'inUse');
+  await change(set, 'inUse');
+  await site.post('rebind', { expectedRepositoryId: account.binding.repositoryId, binding: null }, project);
+
+  // The machine key can read this repository, but cannot rescue a broken override.
+  forge.move('team');
+  await rejected('git_remote_unreadable', input, 'operator');
+  await rejected('git_remote_unreadable', input, target.projectId);
+  await change(set);
   await rejected('git_branch_missing', { ...input, branch: 'missing' });
   forge.setHead('missing');
   await rejected('git_default_missing');

@@ -129,7 +129,7 @@ function bindingFailure({ status, reason }: BindingError, ssh: boolean, migratin
     switch (reason) {
       case 'git_origin_denied': return '此 Git 站点未获批准。请在「管理 → 索引设置 → 同步策略」中核对协议、主机和端口。';
       case 'ssh_host_untrusted': return '此 SSH 主机尚未受信任。请在「索引设置 → SSH 凭据」中向 Git 服务管理员独立核实指纹后再信任。';
-      case 'ssh_mapping_missing': return '没有可用的 SSH 凭据。请在「索引设置 → SSH 凭据」中核对站点默认密钥的组织范围，或为此项目和完整仓库地址测试并保存映射。';
+      case 'ssh_mapping_missing': return '没有可用的 SSH 凭据。请在「索引设置 → SSH 凭据」中核对站点默认密钥的适用范围，或为此项目和完整仓库地址测试并保存映射。';
       case 'git_remote_unreadable': return '无法读取远端仓库。请核对仓库地址、索引服务的网络连接和仓库读取权限。';
       case 'git_branch_missing': return migrating ? '新地址缺少当前跟踪分支。请核对地址和分支名，迁移不能更改分支。'
         : '远端没有此分支。请核对分支名和大小写，或留空使用远端默认分支。';
@@ -138,7 +138,7 @@ function bindingFailure({ status, reason }: BindingError, ssh: boolean, migratin
       case 'git_default_missing': return '无法从远端 HEAD 确认默认分支。请手动指定已有的跟踪分支。';
       case 'git_empty': return '远端仓库尚无可跟踪的分支。请先在仓库中创建分支并提交代码。';
       default: return '请核对 origin 地址和「管理 → 索引设置」中的可信 Git 站点。' +
-        (ssh ? '请在「SSH 凭据」中核对主机指纹、站点默认密钥的组织范围或此项目的完整地址映射。' : '');
+        (ssh ? '请在「SSH 凭据」中核对主机指纹、站点默认密钥的适用范围或此项目的完整地址映射。' : '');
     }
   }
   if (migrating && status === 400) return '新仓库地址无效或与原地址相同，请核对后再试。';
@@ -296,7 +296,7 @@ function BindingForm({ current, mapping, project, close, save, saving, error, mi
               setRemote(e.target.value); setInvalid('');
             }}/></label>
           <p className="adm-info">原样填写仓库的 HTTPS 或 SSH origin 地址，勿填密码、令牌或密钥。<br/>
-            SSH 示例：ssh://git@host:2222/<wbr/>team/repo.git 或 git@host:<wbr/>team/repo.git。优先使用项目的完整地址映射，否则按站点和组织匹配默认密钥。</p>
+            SSH 示例：ssh://git@host:2222/<wbr/>team/repo.git 或 git@host:<wbr/>team/repo.git。优先使用项目的完整地址映射，否则按站点规则匹配组织或机器密钥。</p>
         </div>}
         <div className="binding-field">
           <label>跟踪分支<input spellCheck={false} autoCapitalize="none" maxLength={255} value={branch}
