@@ -136,7 +136,13 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
   let edges: CodeEdge[] = [];
   let outcome: CodeAnswer['outcome'] = 'hit';
   const unresolved = intent === 'chain' && plan.ambiguous;
-  if (unresolved) {
+  if (plan.fileMiss) {
+    const reason = plan.fileMiss === 'absent' ? '所选版本未覆盖此路径，请直接在本地按路径查找，无需重试同一路径'
+      : plan.fileMiss === 'constraint' ? '路径已收录，但符号或行号不匹配，请在本地核对该文件'
+      : '未命中：限定名可改用裸符号或本地 LSP 核对；若指文件，同名路径不在所选版本，请直接在本地按路径查找';
+    coverage = (unresolved ? `第 ${plan.issue} 个端点：` : '') + reason;
+    outcome = mode === 'precise' && !unresolved ? 'unconfirmed' : 'miss';
+  } else if (unresolved) {
     coverage = `第 ${plan.issue ?? 1} 个端点缺失、重复或有歧义，请用 symbol 或 path:line 限定`;
     outcome = 'miss';
   } else if (!roots.length) {
@@ -145,6 +151,10 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
   } else if (intent === 'topic') {
     coverage = plan.ambiguous ? '主题定位 · 候选入口，请用 symbol 或 path:line 缩小范围' : '主题定位';
     if (plan.ambiguous) outcome = 'unconfirmed';
+    else if (plan.call) {
+      coverage += plan.sources ? ' · 标识符命中调用点，不代表已确认行为' : ' · 相关调用示例';
+      edges = [plan.call];
+    }
   } else if (plan.ambiguous) {
     coverage = '候选位置，请用 symbol 或 path:line 消歧';
     outcome = 'unconfirmed';
@@ -182,7 +192,7 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
       } else if (edges.some(edge => edge.evidence === 'name')) coverage += '；name 仅按名称推断。';
     }
   }
-  if (mode === 'precise' && !unresolved) {
+  if (mode === 'precise' && !unresolved && !plan.fileMiss) {
     // A definition alone cannot prove a reference. Traversal already filtered non-SCIP edges.
     const evidence = plan.expand ? edges.length > 0 : roots.every(node => node.evidence === 'scip');
     if (outcome !== 'hit' || !evidence) {
@@ -191,5 +201,5 @@ export function explore(graph: GraphView, input: CodeExplore, allowSource: boole
       coverage = `${reason}缺少匹配版本的充分 SCIP 证据，未确认，请用本地 LSP 核对。`;
     } else coverage += plan.expand ? '；仅列 SCIP 已确认关系，不保证穷尽。' : '；SCIP 已确认定义。';
   }
-  return answer(graph, input, allowSource && !unresolved, { mode, intent, roots, coverage, edges, outcome, truncated });
+  return answer(graph, input, allowSource && !unresolved, { mode, intent, roots, coverage, edges, outcome, truncated, sources: plan.sources });
 }

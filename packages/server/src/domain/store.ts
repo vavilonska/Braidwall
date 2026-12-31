@@ -229,12 +229,15 @@ export function boardSummary(db: DatabaseSync, { id, slug, name, boardVersion }:
   const filters = (key: 'id' | 'run_id') =>
     (match === undefined ? '' : ' AND slug=?') + (target === undefined ? '' : ` AND ${key}=?`);
   const fields = `slug,json_extract(payload,'$.title') AS title,version,lane_id AS laneId,submitted_by_actor_id AS submittedBy`;
+  // A targeted readback verifies a promotion without fetching the full board or its code links.
+  const milestone = match !== undefined || target !== undefined
+    ? `,json_extract(payload,'$.status') AS status,json_extract(payload,'$.date') AS date` : '';
   return {
     project: { id, slug, name, boardVersion },
     lanes: db.prepare(`SELECT id,json_extract(payload,'$.name') AS name FROM lanes WHERE project_id=? ORDER BY slug`).all(id),
     now: db.prepare(`SELECT run_id AS runId,${fields} FROM now_items
       WHERE project_id=? AND state='active'${filters('run_id')} ORDER BY slug`).all(...args),
-    nodes: db.prepare(`SELECT id,${fields} FROM nodes WHERE project_id=?${filters('id')}
+    nodes: db.prepare(`SELECT id,${fields}${milestone} FROM nodes WHERE project_id=?${filters('id')}
       ORDER BY json_extract(payload,'$.date') DESC,rowid DESC LIMIT 10`).all(...args),
   };
 }

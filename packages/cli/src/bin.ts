@@ -1,7 +1,7 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { connect, containsCredential, message, publicJson, type Access, type Options } from './client.ts';
 import { workspaceId } from '@braidwall/shared';
-import { bindCode, codeOperations } from './commands/code.ts';
+import { bindCode, codeLines, codeOperations } from './commands/code.ts';
 import { syncCode } from './code-sync.ts';
 import { enroll } from './commands/enroll.ts';
 import { lane } from './commands/lane.ts';
@@ -47,35 +47,6 @@ const cli = new Command('braidwall')
 const options = () => cli.opts<Options>();
 function print(result: unknown) { console.log(publicJson(result)); }
 
-function printLines(result: unknown) {
-  // Check the intact answer before creating boundaries that could hide a credential.
-  publicJson(result);
-  if (!result || typeof result !== 'object' || !('text' in result) || typeof result.text !== 'string') {
-    throw new Error('Invalid code answer.');
-  }
-  const { text, ...metadata } = result;
-  const textChunks: string[] = [];
-  for (const [line] of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
-    if (Buffer.byteLength(JSON.stringify(line)) <= 720) {
-      textChunks.push(line);
-      continue;
-    }
-    let start = 0, end = 0, bytes = 2; // JSON string delimiters
-    for (const point of line) {
-      const size = Buffer.byteLength(JSON.stringify(point)) - 2;
-      if (bytes + size > 720) {
-        textChunks.push(line.slice(start, end));
-        start = end;
-        bytes = 2;
-      }
-      bytes += size;
-      end += point.length;
-    }
-    textChunks.push(line.slice(start));
-  }
-  console.log(JSON.stringify({ ...metadata, textChunks }, null, 2));
-}
-
 for (const [command, description, run] of [
   ['request', 'Request approval and wait here for an administrator to verify the code.', request],
   ['enroll', 'Create a profile from BRAIDWALL_JOIN_TOKEN or hidden stdin.', enroll],
@@ -116,11 +87,11 @@ separate approval. Linking grants no permission to bind or transfer source.`)
     if (!opts.project) throw new Error('Specify --project ID.');
     const repo = repository();
     const linked = await link(repo, await connect(repo, opts, { target: 'read' }), file);
-    print({ ...linked, agentHint: `Braidwall ${linked.serverUrl} project ${linked.projectId}: load the braidwall skill. `
-      + 'Check base code_status once after linking; linking neither binds code nor authorizes uploads. Stop on mismatched scope or denial. '
-      + 'Go direct for known literals. Reuse matching handoffs; the lead uses code_explore once before broad reads or shared discovery. '
-      + 'Ask feature questions naturally with authorized source:true when needed; name both endpoints for a path. '
-      + 'Narrow ambiguity once; verify gaps and precise changes locally with LSP. Track substantive work, not read-only questions.' });
+    print({ ...linked, agentHint: `Braidwall ${linked.serverUrl} project ${linked.projectId}: confirm scope; stop on denial or mismatch. `
+      + 'After linking, check base code_status once. Never bind or upload without approval. '
+      + 'The lead uses the braidwall skill for NOW on substantive work and code_explore before broad discovery. '
+      + 'Reuse same-version handoffs. Known locations or unindexed files: go direct. '
+      + 'Treat sufficient current excerpts as read; use LSP for precise references and check edits locally.' });
   });
 
 function addField(command: Command, field: string) {
@@ -128,8 +99,11 @@ function addField(command: Command, field: string) {
   switch (field) {
     case 'id': case 'runId': case 'idempotencyKey': return;
     case 'unlinkChildren': command.option(flag, 'explicitly detach downstream references'); return;
-    case 'source': command.option(flag, 'include authorized excerpts'); return;
-    case 'budget': case 'depth': case 'sourceLines':
+    case 'source': command.option(flag, 'include authorized excerpts (off by default)'); return;
+    case 'sourceLines': command.option(`${flag} <integer>`, 'lines per excerpt with --source (1–40; default 3)', Number); return;
+    case 'lines': command.option(flag, 'narrow JSON: textChunks instead of text; does not enable --source'); return;
+    case 'depth': command.option(`${flag} <integer>`, 'graph hops (1–4); use 1 for direct callers', Number); return;
+    case 'budget': command.option(`${flag} <integer>`, 'answer tokens, excluding JSON (128–8192)', Number); return;
     case 'expectedVersion': case 'nodeVersion': case 'staleAfterSec':
       command.option(`${flag} <integer>`, field, Number); return;
     case 'actors': case 'parents':
@@ -144,7 +118,14 @@ function addField(command: Command, field: string) {
 
 function register(group: Command, name: string, op: Operation, access: Access) {
   const command = group.command(name).description(op.description);
-  if (group.name() === 'code' && name === 'explore') command.option('--lines', 'print reversible textChunks for narrow terminals');
+  if (group.name() === 'code' && name === 'explore') command.addHelpText('after', `
+  Locate:        --query "saveNote" --mode quick
+  Understand:    --query "How does draft validation work?" --mode explore --source --source-lines 8
+  Direct callers: --query "callers of saveNote" --mode explore --depth 1
+  Trace:         --query "submitDraft -> saveNote" --mode explore --source --source-lines 8
+  Narrow once by name, symbol ID or path:line. Skip known unindexed files.
+  With --lines, join textChunks with no separator; otherwise read text.
+  Keep revision and warnings. Check only uncovered or changed ranges locally.`);
   const target = 'runId' in op.input.shape ? 'runId' : 'id' in op.input.shape ? 'id' : undefined;
   if (target) command.argument(`<${target}>`);
   for (const field of Object.keys(op.input.shape)) {
@@ -157,8 +138,7 @@ function register(group: Command, name: string, op: Operation, access: Access) {
   }
   command.action(async (...argv: unknown[]) => {
     const opts = options();
-    const { lines, ...optionsForOperation } = command.opts();
-    let fields = optionsForOperation;
+    let fields = command.opts();
     if ('promote' in op.input.shape) {
       const { expectedVersion, promote, nodeVersion, codeRefs, ...details } = fields;
       if (!promote && (nodeVersion !== undefined || Object.keys(details).length)) throw new Error('Specify --promote SLUG for node fields.');
@@ -170,7 +150,7 @@ function register(group: Command, name: string, op: Operation, access: Access) {
     const client = await connect(repository(), opts, access);
     try {
       const result = await op.execute(client, args);
-      if (lines) printLines(result);
+      if (fields.lines) console.log(codeLines(result));
       else print(result);
     }
     finally { await client.logout?.(); }
@@ -229,10 +209,12 @@ the authorized task, never credentials, receipts, raw code or public board text:
   revision=FULL workspace=base|NAME+workspaceRevision focus=#1 symbol=ID
   path:line=RELATIVE:LINE read=RANGES evidence=scip|ast|name
   status=outcome/truncation/drift conclusion=FINDING gap=BRANCH-QUESTION
-Do not reuse across identities, projects, revisions, workspaces or local edits.
-Branches reuse coverage; ask once for an independent gap and narrow ambiguity
-once before focused local verification. Share an unavailable/unbound result;
-do not retry until binding or publication changes are confirmed.`);
+Reuse only within the same identity, project, revision and workspace. Invalidate
+changed ranges. A complete handoff needs no repeat lookup or source reread.
+Use LSP on known symbols for precise references; an incomplete index is not
+proof of no callers. For a file outside this snapshot go straight to local tools.
+Share outages and retry only when conditions change. After a real local fallback
+send the receipt with --fallback-for on the next related query only.`);
 for (const [name, op] of Object.entries(codeOperations())) register(code, name, op, { target: 'read' });
 code.command('bind').description('Bind an approved source to an unbound base. Requires explicit --project ID; never uploads files.')
   .requiredOption('--provider <local|git|gitea>', 'explicit source type; never inferred from the checkout', once)
@@ -313,8 +295,9 @@ board housekeeping or opted-out tasks. The primary session owns one run;
 subagents and retries share it. Use --profile PROFILE --project ID.
 
   1. Check project board --summary for active runs and lane IDs. Filter by
-     --slug or --target ID. Only fetch a full board for missing details:
-     it may include private codeRefs. Reuse the task's run or now start once;
+     --slug or --target ID to verify milestone status, date and attribution.
+     A full board is unfiltered and may include private codeRefs.
+     Reuse the task's run or now start once;
      keep runId and version outside source history.
   2. Use now update on phase changes and now heartbeat before staleAfterSec.
      Where authorized, --code-refs takes a JSON array of indexed revision,

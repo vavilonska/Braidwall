@@ -1,6 +1,6 @@
-import { isCodeFile, type CodeExplore, type CodeSymbol } from '@braidwall/shared';
+import { isCodeFile, type CodeEdge, type CodeExplore, type CodeSymbol } from '@braidwall/shared';
 import type { GraphView } from '../model.ts';
-import { strength, type Traversal } from './graph.ts';
+import { adjacency, strength, type Traversal } from './graph.ts';
 
 const maxRoots = 8, maxTerms = 16;
 const filler = new Set(('an and are at between by can class code definition defined does do file files find for from function how in is it '
@@ -50,7 +50,7 @@ function qualify(graph: GraphView, terms: Term[], prose = false) {
   return terms;
 }
 
-function mentions(graph: GraphView, query: string, syntax: string, question: boolean): Mentions {
+function mentions(graph: GraphView, query: string, syntax: string, question: boolean, verifyAction: boolean): Mentions {
   function literal(text: string) {
     const value = declaration.exec(text)?.[1] ?? text;
     const direct = term(graph, value);
@@ -71,7 +71,8 @@ function mentions(graph: GraphView, query: string, syntax: string, question: boo
       }
       for (const raw of word.replace(/([\p{Script=Han}]+)/gu, ' $1 ').replace(stop, ' ').split(/\s+/)) {
         const value = raw.replace(/[.:]+$/, '');
-        if (!value || filler.has(value.toLowerCase()) || (question && /^(work|works|feature|behavior)$/i.test(value))) continue;
+        if (!value || (filler.has(value.toLowerCase()) && !(verifyAction && /^verify$/i.test(value)))
+          || (question && /^(work|works|feature|behavior)$/i.test(value))) continue;
         terms.push(term(graph, value));
       }
     }
@@ -127,8 +128,12 @@ function order(a: CodeSymbol, b: CodeSymbol) {
   return a.line - b.line || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1);
 }
 
-interface Matches { roots: CodeSymbol[]; truncated: boolean; ambiguous: boolean; issue?: number }
-interface Target extends Term { key: string; score: number; hits: CodeSymbol[]; pin?: CodeSymbol }
+interface Matches {
+  roots: CodeSymbol[]; truncated: boolean; ambiguous: boolean; issue?: number;
+  fileMiss?: 'absent' | 'constraint' | 'dotted'; call?: CodeEdge;
+  sources?: ReadonlyMap<string, string | undefined>;
+}
+interface Target extends Term { key: string; score: number; hits: CodeSymbol[]; pin?: CodeSymbol; indexed?: boolean }
 
 function locate(graph: GraphView, slots: Term[][], precise: boolean, symbol?: string): Matches {
   const targets: Target[] = [], scan: Target[] = [];
@@ -165,6 +170,7 @@ function locate(graph: GraphView, slots: Term[][], precise: boolean, symbol?: st
     else if (name.endsWith('.' + target.key) || target.key.endsWith('.' + name) || target.key.endsWith('::' + name)) accept(target, node, 30);
   }
   function matchFile(target: Target, path: string) {
+    target.indexed = true;
     const bucket = graph.fileNodes(path);
     if (target.file) {
       const idMatch = graph.nodes.has(target.value);
@@ -200,6 +206,7 @@ function locate(graph: GraphView, slots: Term[][], precise: boolean, symbol?: st
     if (direct) accept(target, direct, 100);
     else if (graph.files.has(path)) matchFile(target, path);
     else if (target.file || target.line !== undefined || fileTerm(graph, target)) {
+      target.indexed = false;
       const key = path.toLowerCase();
       for (const candidate of graph.files.keys()) {
         const folded = candidate.toLowerCase();
@@ -232,67 +239,111 @@ function locate(graph: GraphView, slots: Term[][], precise: boolean, symbol?: st
   }
   if (symbol && !narrowed) issue ??= 1;
   for (const target of targets) for (const node of target.hits) include(node);
-  return { roots, truncated, issue, ambiguous: issue !== undefined || truncated };
+  const missing = issue && groups[issue - 1]?.length === 1 ? groups[issue - 1][0] : undefined;
+  // A dotted spelling alone can be a qualified name or a non-indexable filename.
+  let fileMiss: Matches['fileMiss'];
+  if (missing && !missing.hits.length) {
+    if (missing.indexed !== undefined) fileMiss = missing.indexed ? 'constraint' : 'absent';
+    else if (missing.value.includes('.')) fileMiss = 'dotted';
+  }
+  return { roots, truncated, issue, ambiguous: issue !== undefined || truncated, fileMiss };
 }
 
-function pieces(value: string) {
+function phrase(value: string) {
   return value.replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(word => word.length >= 2);
+    .toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
 }
+
+function count(mask: number) {
+  let n = 0;
+  for (; mask; mask &= mask - 1) n++;
+  return n;
+}
+
+const implementation = /^(function|method|class|route|component)$/;
+const testPath = /(?:^|\/)(?:tests?\/|__tests__\/|test_[^/]*$)|\.(?:test|spec)\.[^/]+$/i;
 
 interface Entry {
-  node: CodeSymbol; coverage: number; preferred: number; score: number; kind: number;
-  direct: boolean; tied: boolean;
+  node: CodeSymbol; named: number; coverage: number; direct: number; preferred: number;
+  context: number; metadata: number; caller: number; call?: CodeEdge; tied: boolean;
 }
 function rank(a: Entry, b: Entry) {
-  return b.coverage - a.coverage || b.preferred - a.preferred || b.score - a.score;
+  if (!a.direct && !b.direct) return b.context - a.context || b.metadata - a.metadata || b.preferred - a.preferred;
+  return b.named - a.named || b.coverage - a.coverage || b.preferred - a.preferred || b.direct - a.direct
+    || b.context - a.context || b.metadata - a.metadata || b.caller - a.caller;
 }
 function compare(a: Entry, b: Entry) {
-  return rank(a, b) || b.kind - a.kind || strength[b.node.evidence] - strength[a.node.evidence] || order(a.node, b.node);
+  return rank(a, b) || strength[b.node.evidence] - strength[a.node.evidence] || order(a.node, b.node);
 }
 
-function ranked(graph: GraphView, terms: Term[], query: string, allowSource: boolean): Matches {
-  const words = new Map<string, string[]>();
+function locatedCall(edge: CodeEdge, source: CodeSymbol) {
+  return edge.kind === 'calls' && edge.evidence !== 'name' && edge.source !== edge.target
+    && edge.line !== undefined && source.line <= edge.line && edge.line <= source.end;
+}
+
+function ranked(graph: GraphView, terms: Term[], input: CodeExplore, allowSource: boolean, expand: boolean): Matches {
+  const words = new Set<string>(), identifiers = new Set<string>();
   for (const { value } of terms) {
-    const key = value.toLowerCase();
-    if (key.length < 2 || words.has(key)) continue;
-    words.set(key, [...new Set([key, ...pieces(value)])]);
+    if (/^(a|before|after|while|then|during|into|through|without)$/i.test(value)) continue;
+    const key = phrase(value);
+    if (!key || key.length === 1 && !graph.byName.has(value)) continue;
+    words.add(` ${key} `);
     if (words.size > maxTerms) break;
+    if (/[._$]|::|[a-z\d][A-Z]/.test(value)) identifiers.add(value.toLowerCase());
   }
-  const parts = [...words.values()].slice(0, maxTerms), best: Entry[] = [];
-  const tests = /测试|\b(?:tests?|spec)\b/i.test(query);
-  if (parts.length) for (const path of graph.files.keys()) {
-    const lower = path.toLowerCase();
-    const preferred = Number(tests === /(?:^|\/)(?:tests?\/|__tests__\/|test_[^/]*$)|\.(?:test|spec)\.[^/]+$/.test(lower));
-    const pathHits = parts.map(variants => variants.some(key => lower.includes(key)));
+  // One bit per independent concept, not per spelling, path occurrence or
+  // identifier fragment. In particular, "order_id" + "id" is not two votes.
+  const concepts = [...words].slice(0, maxTerms).filter((key, _, all) => !all.some(other => other !== key && other.includes(key)))
+    .map((key, i) => ({ key, head: key.slice(1, key.indexOf(' ', 1)), bit: 1 << i, han: han.test(key) }));
+  function hits(text?: string) {
+    if (!text) return 0;
+    const lower = text.toLowerCase();
+    let mask = 0, normalized: string | undefined;
+    for (const concept of concepts) {
+      if (!lower.includes(concept.head)) continue;
+      if (concept.han ? lower.includes(concept.key.trim()) : (normalized ??= ` ${phrase(text)} `).includes(concept.key)) {
+        mask |= concept.bit;
+      }
+    }
+    return mask;
+  }
+  const tests = /测试|\b(?:tests?|spec)\b/i.test(input.query);
+  function corroborate(entry: Entry, own: number) {
+    const { node } = entry, { incoming, outgoing } = adjacency(graph);
+    for (const list of [outgoing.get(node.id), incoming.get(node.id)]) {
+      if (!list) continue;
+      for (const edge of list) {
+        if (edge.kind !== 'calls') continue;
+        const caller = edge.source === node.id;
+        const other = graph.nodes.get(caller ? edge.target : edge.source);
+        if (!other || !implementation.test(other.kind) || !tests && testPath.test(other.path)) continue;
+        if (!locatedCall(edge, caller ? node : other)) continue;
+        const partner = hits(other.name);
+        if (!partner) continue;
+        const coverage = count(own | partner);
+        if (coverage < 2 || coverage < entry.coverage) continue;
+        if (coverage === entry.coverage && entry.call && strength[edge.evidence] <= strength[entry.call.evidence]) continue;
+        entry.coverage = coverage;
+        entry.caller = Number(caller && coverage > entry.direct);
+        entry.call = edge;
+      }
+    }
+  }
+  const best: Entry[] = [];
+  if (concepts.length) for (const path of graph.files.keys()) {
+    const preferred = Number(tests === testPath.test(path)), scope = hits(path);
     let winner: Entry | undefined;
     for (const { id } of graph.fileNodes(path)) {
       const node = graph.nodes.get(id)!;
-      const name = node.name.toLowerCase();
-      let tokens: string[] | undefined, metadata: string | undefined;
-      let coverage = 0, score = 0, direct = false, specific = false;
-      for (let i = 0; i < parts.length; i++) {
-        let points = pathHits[i] ? 4 : 0;
-        for (const key of parts[i]) {
-          if (name === key) { points = 8; break; }
-          if (name.includes(key)) {
-            const boundary = name.startsWith(key) || (tokens ??= pieces(node.name)).includes(key);
-            points = Math.max(points, boundary ? 6 : 5);
-          } else if (!points && allowSource) {
-            metadata ??= `${node.signature ?? ''} ${node.doc ?? ''}`.toLowerCase();
-            if (metadata.includes(key)) points = 3;
-          }
-        }
-        if (points) {
-          score += points;
-          coverage++;
-          direct ||= points >= 4;
-          specific ||= points !== 4;
-        }
-      }
-      if (!coverage || (!specific && node.kind !== 'file')) continue;
-      const kind = /^(function|method|class)$/.test(node.kind) ? 2 : Number(node.kind === 'file');
-      const entry: Entry = { node, coverage, preferred, score, kind, direct, tied: false };
+      const own = node.kind === 'file' ? 0 : hits(node.name);
+      const detail = allowSource ? (hits(node.signature) | hits(node.doc)) & ~own : 0;
+      if (!own && !detail && !(scope && node.kind === 'file')) continue;
+      const direct = implementation.test(node.kind) ? count(own) : 0;
+      const entry: Entry = {
+        node, direct, preferred, coverage: direct, named: Number(!!direct && identifiers.has(node.name.toLowerCase())),
+        context: count(scope | own), metadata: count(detail), caller: 0, tied: false,
+      };
+      if (expand && direct && concepts.length > 1) corroborate(entry, own);
       if (winner && !rank(entry, winner)) winner.tied = entry.tied = true;
       if (!winner || compare(entry, winner) < 0) winner = entry;
     }
@@ -304,10 +355,91 @@ function ranked(graph: GraphView, terms: Term[], query: string, allowSource: boo
   }
   const first = best[0];
   const unique = first && !first.tied && (!best[1] || rank(first, best[1]) !== 0);
-  const confident = unique && ((first.coverage >= 2 && first.direct)
-    || (words.size === 1 && first.node.name.toLowerCase() === parts[0][0]));
-  return { roots: best.slice(0, 3).map(entry => entry.node), ambiguous: !confident,
-    truncated: best.length > 3 || words.size > maxTerms };
+  const confident = unique && first.direct > 0 && (first.named || first.coverage >= 2 || first.metadata > 0);
+  if (!confident && first?.direct && expand && input.source && allowSource && identifiers.size && concepts.length > 1) {
+    const compounds = concepts.reduce((mask, concept) => concept.key.trim().includes(' ') ? mask | concept.bit : mask, 0);
+    if (compounds) {
+      const match = callSite(graph, best, tests, hits, compounds, identifiers);
+      if (match) return { ...match, ambiguous: false, truncated: words.size > maxTerms };
+    }
+  }
+  const candidates = confident ? best.filter(entry => entry.node.name === first.node.name) : best;
+  return { roots: candidates.slice(0, 3).map(entry => entry.node), ambiguous: !confident,
+    call: confident ? first.call : undefined, truncated: candidates.length > 3 || words.size > maxTerms };
+}
+
+// Only an unresolved, source-authorized question reaches this pass. Seek to
+// actual call lines, never search the bodies of every lexical match.
+function callSite(graph: GraphView, seeds: Entry[], tests: boolean, hits: (text: string) => number,
+  compounds: number, identifiers: Set<string>) {
+  const { incoming, outgoing } = adjacency(graph);
+  const scoped: CodeSymbol[] = [], other: CodeSymbol[] = [], seen = new Set<string>();
+  function nominate(node: CodeSymbol) {
+    if (seen.has(node.id) || !implementation.test(node.kind) || !tests && testPath.test(node.path)) return;
+    seen.add(node.id);
+    (hits(node.path) & compounds ? scoped : other).push(node);
+  }
+  for (const { node, direct } of seeds) {
+    if (!direct || node.evidence === 'name') continue;
+    nominate(node);
+    const callers = incoming.get(node.id);
+    if (!callers) continue;
+    let remaining = maxTerms;
+    for (const edge of callers) {
+      const caller = graph.nodes.get(edge.source);
+      if (!caller || !locatedCall(edge, caller)) continue;
+      nominate(caller);
+      if (!--remaining) break;
+    }
+  }
+  const sites = new Map<string, CodeEdge[]>();
+  for (const node of scoped.concat(other)) {
+    const edges = outgoing.get(node.id);
+    if (!edges || sites.size === maxRoots && !sites.has(node.path)) continue;
+    let file = sites.get(node.path);
+    for (const edge of edges) {
+      if (!locatedCall(edge, node)) continue;
+      const target = graph.nodes.get(edge.target);
+      if (!target || !implementation.test(target.kind)) continue;
+      if (!file) sites.set(node.path, file = []);
+      if (file.length >= maxRoots * maxTerms) break;
+      file.push(edge);
+    }
+  }
+  const sources = new Map<string, string | undefined>();
+  let best: CodeEdge | undefined, score = 1, tied = false;
+  for (const [path, edges] of sites) {
+    const text = graph.source(path);
+    sources.set(path, text);
+    if (!text) continue;
+    let line = 1, start = 0;
+    for (const edge of edges.sort((a, b) => a.line! - b.line!)) {
+      while (line < edge.line!) {
+        start = text.indexOf('\n', start) + 1;
+        if (!start) break;
+        line++;
+      }
+      if (line !== edge.line!) break;
+      const next = text.indexOf('\n', start), end = next < 0 ? text.length : next;
+      if (end - start > 240) continue; // no proof from outside the visible excerpt
+      const code = text.slice(start, end).split(/#|\/\/|\/\*|--/, 1)[0].replace(/^.*\*\//, '');
+      let mask = 0;
+      for (const [token] of code.matchAll(/[\p{L}\p{M}\p{N}_$]+/gu)) {
+        const bits = hits(token);
+        mask |= identifiers.has(token.toLowerCase()) ? bits : bits & ~compounds;
+      }
+      if (!(mask & compounds)) continue;
+      const coverage = count(mask);
+      if (coverage > score) {
+        best = edge;
+        score = coverage;
+        tied = false;
+      } else if (coverage === score && best && (edge.source !== best.source || edge.target !== best.target || edge.line !== best.line)) {
+        tied = true;
+      }
+    }
+  }
+  if (best && !tied) return { roots: [graph.nodes.get(best.source)!], call: best, sources };
 }
 
 export function search(graph: GraphView, input: CodeExplore, allowSource: boolean) {
@@ -316,7 +448,10 @@ export function search(graph: GraphView, input: CodeExplore, allowSource: boolea
     quoted.test(word) || address.test(word) || graph.nodes.has(word) ? '_'.repeat(word.length) : word);
   const lower = syntax.toLowerCase();
   const behavior = /如何|怎么|为什么|流程|逻辑|实现|\b(how|why|explain|describe)\b/.test(lower);
-  const form = mentions(graph, input.query, syntax, behavior || /[?？]|\b(what|when|where|which|who|does|can)\b/.test(lower));
+  // In "how does X verify Y?", verify describes the implementation, not a
+  // request for compiler proof. Explicit precision flags still take precedence.
+  const verifyAction = /\b(?:how|why|when|where)\s+(?:do|does|can|did)\b.*\bverify\b/.test(lower);
+  const form = mentions(graph, input.query, syntax, behavior || /[?？]|\b(what|when|where|which|who|does|can)\b/.test(lower), verifyAction);
   const q = form.literal && !(input.symbol && filler.has(lower) && !graph.byName.has(input.query)) ? '' : lower;
   const impact = /影响|波及|变更|重命名|\b(impact|affect\w*|breaks?|rename)\b/.test(q);
   const calls = /调用|被调|\b(call(s|ed|ing|ers?|ees?)?|invok\w*)\b/.test(q);
@@ -326,12 +461,14 @@ export function search(graph: GraphView, input: CodeExplore, allowSource: boolea
   const outgoing = /下游|被调[方者]|\b(callees?|downstream|outgoing|depends on|(who|what|which) does .+ (call|use|import))\b/.test(q)
     || (!incoming && /(调用|依赖|引用|导入)(了|谁|哪些|什么)/.test(q));
   const relation = impact || calls || imports || refs || incoming || outgoing;
-  const precise = /精确|准确|确认|重命名|所有引用|\b(precise|exact|verify|scip|rename|all references)\b/.test(q);
+  const precise = /精确|准确|确认|重命名|所有引用|\b(precise|exact|scip|rename|all references)\b/.test(q)
+    || !verifyAction && /\bverify\b/.test(q);
   const terms = form.slots[0] ?? [];
   const chain = !!form.direction;
   const topic = !form.literal && !input.symbol && !relation && !terms.some(t => t.line !== undefined)
     && (terms.length > 1 || terms.length === 1 && !terms[0].file && !fileTerm(graph, terms[0])
-      && !graph.nodes.has(terms[0].value) && !graph.byName.has(terms[0].value) && (han.test(terms[0].value) || behavior));
+      && !address.test(terms[0].value) && !graph.nodes.has(terms[0].value) && !graph.byName.has(terms[0].value)
+      && (han.test(terms[0].value) || behavior));
   const mode: NonNullable<CodeExplore['mode']> = input.mode ?? (precise ? 'precise'
     : chain || relation || (!form.literal && behavior) ? 'explore' : 'quick');
   let intent: 'location' | 'topic' | 'neighbors' | 'chain' = chain ? 'chain' : relation ? 'neighbors' : topic ? 'topic' : 'location';
@@ -340,7 +477,8 @@ export function search(graph: GraphView, input: CodeExplore, allowSource: boolea
     const pinned = graph.nodes.get(input.symbol);
     found = { roots: pinned ? [pinned] : [], ambiguous: false, truncated: false };
   } else if (intent === 'topic') {
-    found = mode === 'precise' ? { roots: [], ambiguous: false, truncated: false } : ranked(graph, terms, input.query, allowSource);
+    found = mode === 'precise' ? { roots: [], ambiguous: false, truncated: false }
+      : ranked(graph, terms, input, allowSource, mode === 'explore');
   } else found = locate(graph, form.slots, mode === 'precise', input.symbol);
   if (chain && (form.conflict || form.slots.length < 2)) {
     found.ambiguous = true;

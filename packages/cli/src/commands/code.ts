@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { bindingDenied, canBindCode, codeBind, codeBindingResult, codeExplore, workspaceId, type CodeAnswer, type CodeStatus } from '@braidwall/shared';
-import { containsCredential, HttpError, project } from '../client.ts';
+import { containsCredential, HttpError, project, publicJson } from '../client.ts';
 import { localDrift } from '../code-sync.ts';
 import { fetchOrigin } from '../code-sync/git.ts';
 import type { Operation } from '../operations.ts';
@@ -37,20 +37,57 @@ export const bindCode = {
   },
 } satisfies Operation;
 
+export function codeLines(result: unknown) {
+  // Check the intact answer before creating boundaries that could hide a credential.
+  publicJson(result);
+  if (!result || typeof result !== 'object' || !('text' in result) || typeof result.text !== 'string') {
+    throw new Error('Invalid code answer.');
+  }
+  const { text, ...metadata } = result;
+  const textChunks: string[] = [];
+  for (const [line] of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    if (Buffer.byteLength(JSON.stringify(line)) <= 720) {
+      textChunks.push(line);
+      continue;
+    }
+    let start = 0, end = 0, bytes = 2; // JSON string delimiters
+    for (const point of line) {
+      const size = Buffer.byteLength(JSON.stringify(point)) - 2;
+      if (bytes + size > 720) {
+        textChunks.push(line.slice(start, end));
+        start = end;
+        bytes = 2;
+      }
+      bytes += size;
+      end += point.length;
+    }
+    textChunks.push(line.slice(start));
+  }
+  return JSON.stringify({ ...metadata, textChunks }, null, 2);
+}
+
+const lookup = codeExplore.extend({
+  lines: z.boolean().optional().describe('Narrow display only: join textChunks with no separator instead of reading text.'),
+});
+
 /** For MCP the workspace is host configuration, never a model-selected path. */
 export function codeOperations(binding?: { workspace?: string }) {
-  const input = binding ? codeExplore.omit({ workspace: true }) : codeExplore;
+  const input = binding ? lookup.omit({ workspace: true }) : lookup;
   const status = z.strictObject({ workspace: workspaceId.optional() });
   const statusInput = binding ? status.omit({ workspace: true }) : status;
   return {
     explore: {
-      description: 'quick locates; explore follows callers or impact. For a path give both endpoints: submitDraft -> publishNote. Ask about features as natural questions, not bare keyword lists. For authorized implementation details include source:true, sourceLines:8 on the first query. precise requires compiler evidence. Budget limits answer text.',
+      description: 'quick: name or path:line. explore: ask a focused question, use “callers of X” at depth 1 or “X -> Y”. precise needs SCIP. '
+        + (binding ? 'For implementation use source:true, sourceLines:8. Narrow terminals: lines:true.'
+          : 'For implementation use --source --source-lines 8. Narrow terminals: --lines.'),
       input,
       async execute(client, args) {
-        const request = { ...input.parse(args), ...binding };
-        const answer = await client.request<CodeAnswer>(`/projects/${project(client)}/code/explore`, 'POST', request);
+        const { lines: _display, ...query } = input.parse(args);
+        const request = { ...query, ...binding };
+        // Keep the outcome and drift visible even when a host clips the end of a long JSON line.
+        const { text, ...answer } = await client.request<CodeAnswer>(`/projects/${project(client)}/code/explore`, 'POST', request);
         const warning = await localDrift(repository(), client, answer.revision, request.workspace, answer.workspaceRevision);
-        return warning ? { ...answer, localWarning: warning } : answer;
+        return { ...answer, ...(warning && { localWarning: warning }), text };
       },
     },
     status: {

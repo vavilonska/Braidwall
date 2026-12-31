@@ -300,6 +300,114 @@ test('a feature question ranks joint context by file rather than connecting unre
   assert.equal(explore(graph, { query: 'how does tray health notify work?', mode: 'precise' }, true).outcome, 'unconfirmed');
 });
 
+test('topic corroboration requires independent implementation evidence, not fragments, paths or repeated words', () => {
+  const handler = definition('revision/snapshot.py', 'check');
+  const imported = { ...definition('data/broker.py', 'audit.archive.snapshot'), kind: 'import' };
+  const graph = repository([handler, imported, definition('history/analysis.py', 'audit_archive'),
+    definition('orders/view.py', 'order_id_display'), definition('job/time.py', 'updateInvoice')]);
+  for (const query of ['how does revision snapshot check work?', 'how does audit.snapshot.history work?',
+    'how does order_id id work?', 'how does date voice work?', 'how does audit_feed archive_job work?',
+    'how does data broker snapshot archive work?']) {
+    const result = explore(graph, { query, source: true }, true);
+    assert.notEqual(result.outcome, 'hit', query);
+    assert.doesNotMatch(result.text, /源码片段| → #/);
+  }
+  for (const query of [imported.name, 'check', 'how does updateInvoice during billing work?']) {
+    const result = explore(graph, { query, source: true }, true);
+    assert.equal(result.outcome, 'hit', query);
+    assert.match(result.text, /源码片段/);
+  }
+});
+
+test('only a relevant, located, supported call joins two weak implementation matches', () => {
+  const caller = definition('service.ts', 'submit', 1, 3), callee = definition('packet.ts', 'packet');
+  const base = repository([caller, callee], new Map([
+    [caller.path, 'function submit() {\n  return packet();\n}'], [callee.path, 'function packet() { return 42; }'],
+  ]));
+  const input = { query: 'how does submit packet work?', source: true, sourceLines: 3 };
+  const call: CodeEdge = { source: caller.id, target: callee.id, kind: 'calls', line: 2, evidence: 'ast' };
+  const noise: CodeEdge = { ...call, target: 's:write', evidence: 'scip' };
+  for (const edge of [{ ...call, kind: 'references' }, { ...call, line: 4 }, { ...call, line: undefined },
+    { ...call, evidence: 'name' as const }]) {
+    const result = explore({ ...base, edges: [noise, edge] }, input, true);
+    assert.equal(result.outcome, 'unconfirmed', result.text);
+    assert.doesNotMatch(result.text, / → #|源码片段/);
+  }
+  const graph = { ...base, edges: [noise, call] };
+  const result = explore(graph, input, true);
+  assert.equal(result.outcome, 'hit', result.text);
+  assert.match(result.text, /#1:L2 → #2 calls \[ast\]/);
+  assert.match(result.text, /2 \| .*return packet/);
+  assert.match(result.text, /1 \| .*return 42/);
+  assert.doesNotMatch(result.text, /write|最短/);
+  assert.doesNotMatch(explore(graph, { ...input, mode: 'quick' }, true).text, / → #/);
+  const denied = explore({ ...graph, source() { throw new Error('unauthorized source read'); } }, input, false);
+  assert.match(denied.text, /#1:L2 → #2 calls \[ast\]/);
+  assert.doesNotMatch(denied.text, /源码片段|return 42/);
+  for (const budget of [128, 256]) {
+    const tight = explore(graph, { ...input, budget }, true);
+    assert.ok(tight.tokens <= budget);
+    assert.equal(tight.tokens, encode(tight.text).length);
+    if (tight.outcome === 'hit') assert.match(tight.text, /#1:L2 → #2 calls \[ast\]/);
+  }
+});
+
+test('a compound argument and independent concept can locate one caller beyond a weak topic seed', () => {
+  const seed = definition('billing_ops/policy.ts', 'reviewLog');
+  const entry = definition('billing_ops/process.ts', 'dispatch', 1, 5);
+  const target = definition('billing_ops/check.ts', 'unchanged');
+  const check: CodeEdge = { source: entry.id, target: seed.id, kind: 'calls', line: 2, evidence: 'ast' };
+  const proof: CodeEdge = { ...check, target: target.id, line: 4 };
+  function fixture(line: string, edges = [check, proof]) {
+    const base = repository([seed, entry, target], new Map([
+      [seed.path, 'function reviewLog() {}'], [target.path, 'function unchanged(x, batch) { return x === batch; }'],
+      [entry.path, `function dispatch(batch) {\n  reviewLog();\n  const x = 0;\n  ${line}\n}`],
+    ]));
+    const opened = new Set<string>();
+    const graph = { ...base, edges, source(path: string) {
+      assert.ok(!opened.has(path), `reopened ${path}`);
+      opened.add(path);
+      return base.source(path);
+    } };
+    return { graph, opened };
+  }
+  const query = (name: string) => `How does billing_ops verify log before processing a batch for ${name}?`;
+  const input = { query: query('tax_ledger'), source: true, sourceLines: 3 };
+  for (const name of ['tax_ledger', 'taxLedger']) {
+    const { graph, opened } = fixture(`return unchanged(${name}, batch);`);
+    const result = explore(graph, { ...input, query: query(name) }, true);
+    assert.equal(result.outcome, 'hit', result.text);
+    assert.match(result.text, /标识符.*调用点.*不代表已确认行为/);
+    assert.match(result.text, /#1 dispatch .*:1 function/);
+    assert.match(result.text, /#1:L4 → #2 calls \[ast\]/);
+    assert.ok(result.text.includes(`4 |   return unchanged(${name}, batch);`));
+    assert.match(result.text, /return x === batch/);
+    assert.deepEqual(opened, new Set([entry.path, target.path]));
+  }
+  const line = 'return unchanged(tax_ledger, batch);';
+  for (const [request, permitted] of [[input, false], [{ ...input, source: false }, true],
+    [{ ...input, mode: 'quick' }, true], [{ ...input, mode: 'precise' }, true],
+    [{ ...input, query: 'How does log processing handle a batch?' }, true]] as const) {
+    const { graph, opened } = fixture(line);
+    assert.notEqual(explore(graph, request, permitted).outcome, 'hit');
+    assert.equal(opened.size, 0);
+  }
+  for (const { graph } of [
+    fixture('return unchanged(tax_ledger_extra, batch);'),
+    fixture('return unchanged(tax, ledger, batch);'),
+    fixture('return unchanged(tax_ledger, x);'),
+    fixture('return unchanged(x, batch); // tax_ledger'),
+    fixture('return unchanged(x, batch); /* tax_ledger */'),
+    fixture(line, [{ ...check, evidence: 'name' }, proof]),
+    fixture(line, [check, { ...proof, evidence: 'name' }]),
+    fixture(line, [check, proof, { ...proof, target: seed.id }]),
+  ]) {
+    const result = explore(graph, input, true);
+    assert.equal(result.outcome, 'unconfirmed', result.text);
+    assert.doesNotMatch(result.text, /源码片段| → #/);
+  }
+});
+
 test('ranking ties, path preference, metadata permissions and bounded topic results', () => {
   const candidates = ['src/route.py', 'tests/route.py', 'job/route.spec.ts', 'sandbox/test_route.py']
     .map(path => definition(path, 'sendAlarmMessage'));
@@ -309,6 +417,10 @@ test('ranking ties, path preference, metadata permissions and bounded topic resu
   assert.match(business.text, /#1 sendAlarmMessage src\/route\.py/);
   assert.equal(business.truncated, true);
   assert.equal(business.text.match(/#\d+ sendAlarmMessage/g)?.length, 3);
+  const source = explore(graph, { query: 'how does alarm message work?', source: true }, true);
+  assert.match(source.text, /#1 源码片段（完整）/);
+  assert.match(source.text, /候选.*已截断/);
+  assert.doesNotMatch(source.text, /#[23] 源码片段/);
   for (const query of ['how does alarm message test work?', '测试 alarm message']) {
     const result = explore(graph, { query, source: true }, true);
     assert.match(result.text, /#1 sendAlarmMessage (?:tests|sandbox|job)\//);
@@ -509,6 +621,29 @@ test('natural questions honor complete IDs, coordinate constraints and empty dir
   const exact = explore(graph, { query: 'launch -> run -> inspect', mode: 'precise' }, false);
   assert.equal(exact.outcome, 'unconfirmed');
   assert.match(exact.text, /2 至 3 .*未找到链路.*SCIP.*本地 LSP/);
+});
+
+test('missing indexed paths are distinct from failed line and symbol constraints', () => {
+  const graph = repository();
+  for (const query of ['lab/runs/A/events.inc:735', 'pack.py', 'launch -> missing.py:5']) {
+    const result = explore(graph, { query, source: true }, true);
+    assert.equal(result.outcome, 'miss', query);
+    assert.match(result.text, /所选版本未覆盖.*路径.*本地.*无需重试/);
+    assert.doesNotMatch(result.text, /gitignore|上传|源码片段| → #/i);
+  }
+  for (const query of ['parse.ts:900', 'where is run in src/model/parse.ts?', 'launch -> src/cli/run.ts:999']) {
+    const result = explore(graph, { query, source: true }, true);
+    assert.equal(result.outcome, 'miss', query);
+    assert.match(result.text, /路径已收录.*符号或行号.*本地/);
+    assert.doesNotMatch(result.text, /未覆盖|源码片段| → #/);
+  }
+  assert.equal(explore(graph, { query: 'Controller.parseItem' }, false).outcome, 'hit');
+  for (const query of ['Controller.nonexistent', 'local.sh']) {
+    const result = explore(graph, { query }, false);
+    assert.equal(result.outcome, 'miss');
+    assert.match(result.text, /限定名.*裸符号.*若指文件.*本地按路径/);
+    assert.doesNotMatch(result.text, /无需重试/);
+  }
 });
 
 test('a keyword inside the focus cannot turn a precise caller request into a reference query', () => {

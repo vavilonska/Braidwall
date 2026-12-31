@@ -169,3 +169,86 @@ test('two file paths are endpoints, not a file-qualified symbol', async t => {
   assert.match(focus.text, /#1 bar src\/between\.ts:1/);
   assert.equal(explore(graph, { query: 'call path from src/调用.ts to src/value.ts' }, false).outcome, 'miss');
 });
+
+test('a behavior question returns the corroborating Python call site and guard, not imports or neighboring utilities', async t => {
+  const graph = await fixture(t).index('base', new Map([
+    ['ledger_shadow/source/_locked.py', [
+      'import common.etf.signals',
+      '',
+      'def verify_locked_history(records):',
+      '    if not records[-1].posted:',
+      '        raise ValueError("not posted")',
+      '',
+      'def log_metrics(records):',
+      '    print(len(records))',
+      '',
+      'def settle_new_day(records):',
+      '    log_metrics(records)',
+      '    prepared = records.copy()',
+      '    verify_locked_history(prepared)',
+      '    return prepared + [today()]',
+    ].join('\n')],
+    ['north_etf_feed/revision/helpers.py', 'def _new_path(): pass\n\ndef _held_before(): pass'],
+  ]));
+  const query = 'How does ledger_shadow verify locked history before settling a new day on north_etf_feed revision?';
+  for (const mode of [undefined, 'explore'] as const) {
+    const result = explore(graph, { query, mode, source: true, sourceLines: 3 }, true);
+    assert.equal(result.outcome, 'hit', result.text);
+    assert.match(result.text, /#1 verify_locked_history .*:3 function/);
+    assert.match(result.text, /#2 settle_new_day .*:10 function/);
+    assert.match(result.text, /#2:L13 → #1 calls \[ast\]/);
+    assert.match(result.text, /#1 源码片段（完整）[\s\S]*5 \| .*raise ValueError/);
+    assert.match(result.text, /#2 源码片段（局部）[\s\S]*13 \| .*verify_locked_history\(prepared\)\n14 \| .*return prepared/);
+    assert.doesNotMatch(result.text, /common\.etf|log_metrics|_new_path|_held_before|最短/);
+  }
+  const precise = explore(graph, { query, mode: 'precise', source: true }, true);
+  assert.equal(precise.outcome, 'unconfirmed');
+  assert.match(precise.text, /SCIP/);
+  assert.doesNotMatch(precise.text, /源码片段| → #/);
+  assert.match(explore(graph, { query: 'verify verify_locked_history' }, false).text, /precise.*SCIP/);
+});
+
+test('a source-only selector points to its real Python invocation, not a comment on another call', async t => {
+  const graph = await fixture(t).index('base', new Map([
+    ['service_layer/dispatch.py', [
+      'def open_log():',
+      '    return []',
+      '',
+      'def same(label, slot):',
+      '    return slot.label == label',
+      '',
+      'def apply(slot):',
+      '    open_log()  # origin_tag slot',
+      '    return same("origin_tag", slot)',
+    ].join('\n')],
+  ]));
+  const query = 'How does service_layer check log before processing a slot for origin_tag?';
+  const result = explore(graph, { query, source: true, sourceLines: 2 }, true);
+  assert.equal(result.outcome, 'hit', result.text);
+  assert.match(result.text, /#1 apply .*:7 function/);
+  assert.match(result.text, /#2 same .*:4 function/);
+  assert.match(result.text, /#1:L9 → #2 calls \[ast\]/);
+  assert.match(result.text, /9 \| .*same\("origin_tag", slot\)/);
+  assert.match(result.text, /5 \| .*slot\.label == label/);
+});
+
+test('a class matching the whole question outranks a function matching one word and a same-name import', async t => {
+  const graph = await fixture(t).index('base', new Map([
+    ['client.ts', [
+      'export class HttpError extends Error {',
+      '  readonly status = 503;',
+      '}',
+      'export function http() { throw new HttpError(); }',
+    ].join('\n')],
+    ['consumer.ts', 'import { HttpError } from "./client.ts";'],
+  ]));
+  for (const mode of ['quick', 'explore'] as const) {
+    const input = { query: 'How does the HTTP error class work?', mode, source: true };
+    const result = explore(graph, input, true);
+    assert.equal(result.outcome, 'hit', result.text);
+    assert.match(result.text, /#1 HttpError client\.ts:1 class/);
+    assert.match(result.text, /2 \| .*readonly status = 503/);
+    assert.doesNotMatch(result.text, /import \{ HttpError \}/);
+    assert.doesNotMatch(explore(graph, input, false).text, /源码片段|readonly status/);
+  }
+});

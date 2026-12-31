@@ -15,7 +15,7 @@ type Adjacency = Map<string, CodeEdge[]>;
 // Revision alone isn't a cache key: two workspace overlays can have the same base.
 const indexes = new WeakMap<GraphView, { incoming: Adjacency; outgoing: Adjacency }>();
 
-function adjacency(graph: GraphView) {
+export function adjacency(graph: GraphView) {
   const cached = indexes.get(graph);
   if (cached) return cached;
   const incoming: Adjacency = new Map(), outgoing: Adjacency = new Map();

@@ -320,7 +320,9 @@ test('summary limits only recent nodes, searches before limiting, and leaves the
   const current = { runId: run.runId, slug: 'd1', title: 'Pending', laneId: null, version: 1, submittedBy: 'admin' };
   assert.deepEqual(await summary(), { project: projectView, lanes: [{ id: lane.id, name: lane.name }],
     now: [current], nodes: nodes.slice(1).reverse().map(view) });
-  assert.deepEqual((await summary('&slug=d1')).nodes, [view(nodes[0])]);
+  const targeted = { ...view(nodes[0]), status: nodes[0].status, date: nodes[0].date };
+  assert.deepEqual((await summary('&slug=d1')).nodes, [targeted]);
+  assert.deepEqual((await summary('&target=' + nodes[0].id)).nodes, [targeted]);
   assert.deepEqual((await summary('&target=' + nodes[0].id)).now, []);
   assert.deepEqual((await summary('&target=' + run.runId)).now, [current]);
   assert.deepEqual((await summary('&slug=d2&target=' + nodes[0].id)).nodes, []);

@@ -133,23 +133,33 @@ export async function syncCode(client: Client, repo: Repository, options: Option
   return { ...report, ...result, uploaded: transfer.needed.length };
 }
 
-const unavailable = 'Cannot verify local code against this index. Use the bound repository root and check the revision.';
+const unavailable = 'Cannot verify this checkout. Check the local root, revision and relevant edits.';
+const checkRanges = 'Verify affected ranges locally.';
 export async function localDrift(repo: Repository, client: Client, revision: string, workspace?: string,
   workspaceRevision?: string): Promise<string | undefined> {
+  if (!repo.projectId || !repo.serverUrl) {
+    return 'Local project link missing or incomplete. Checkout unverified; compare revisions and relevant edits.';
+  }
   try {
     const root = boundRoot(repo, client);
     workspaceId.optional().parse(workspace);
     const last = await previous(repo, client, workspace);
-    if (last && last.revision !== revision) return 'The last local sync and the queried index have different revisions.';
-    if (workspace && (!last?.workspaceRevision || !workspaceRevision)) return unavailable;
-    if (last?.workspaceRevision !== workspaceRevision) return 'The indexed workspace changed since this checkout last synced.';
+    if (last && last.revision !== revision) return `Last local sync and index revisions differ. ${checkRanges}`;
+    if (workspace || workspaceRevision !== undefined || last?.workspaceRevision !== undefined) {
+      if (!workspace || !last?.workspaceRevision || !workspaceRevision) {
+        return 'Cannot verify the indexed workspace against this checkout. Compare relevant ranges locally.';
+      }
+      if (last.workspaceRevision !== workspaceRevision) return `Indexed workspace changed since the last local sync. ${checkRanges}`;
+    }
     const gitHead = gitRoot(root) ? await head(root) : undefined;
     if (!last) {
       if (!gitHead) return unavailable;
-      if (gitHead !== revision) return 'Local Git HEAD differs from the indexed revision.';
-      if ((await changedPaths(root, gitHead)).size) return 'Uncommitted local changes may not appear in the index.';
-    } else if (last.head !== gitHead || (await snapshot(root, gitHead, last.mirror)).stamp !== last.stamp) {
-      return 'Local files changed since the last code sync; indexed results may be stale.';
+      if (gitHead !== revision) return `Local Git HEAD differs from the indexed revision. ${checkRanges}`;
+      if ((await changedPaths(root, gitHead)).size) return `Uncommitted local changes detected. ${checkRanges}`;
+    } else if (last.head !== gitHead) {
+      return `Local Git HEAD changed since the last sync. ${checkRanges}`;
+    } else if ((await snapshot(root, gitHead, last.mirror)).stamp !== last.stamp) {
+      return `Local file set or metadata changed since the last sync. ${checkRanges}`;
     }
   } catch {
     // A read-only query can still return remote evidence when local metadata

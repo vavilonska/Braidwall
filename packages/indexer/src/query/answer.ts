@@ -11,12 +11,14 @@ interface Findings {
   edges: CodeEdge[];
   outcome: CodeAnswer['outcome'];
   truncated: boolean;
+  sources?: ReadonlyMap<string, string | undefined>;
 }
 
 // Repository tokenizer sentinels are text, not control tokens.
 const plainText = { disallowedSpecial: new Set<string>() };
 const notice = '\n…已截断';
-const noticeCost = countTokens(notice, plainText);
+const searchNotice = '\n…检索词或候选已截断';
+const noticeCost = countTokens(notice, plainText), searchCost = countTokens(searchNotice, plainText);
 
 function defaultBudget({ roots, outcome, mode, intent }: Findings, source: boolean, lines: number) {
   if (!roots.length) return 128;
@@ -30,7 +32,7 @@ function defaultBudget({ roots, outcome, mode, intent }: Findings, source: boole
 
 interface Excerpt {
   path: string; start: number; last: number; sites: number[]; refs: number[];
-  clipped?: boolean;
+  whole: boolean; clipped?: boolean;
   rows: { line: number; text: string; distance: number }[];
 }
 
@@ -45,23 +47,25 @@ function planWindows(selected: CodeSymbol[], edges: CodeEdge[], lines: number, n
     if (edge && site !== node.line) anchors.push(edge);
     const start = Math.max(node.line, Math.min(site - Math.floor((lines - 1) / 2), node.end - lines + 1));
     const last = Math.min(node.end, start + lines - 1);
+    const whole = start === node.line && last === node.end && (node.kind !== 'file' || node.line === 1);
     const previous = windows[0];
     if (previous?.path === node.path && start <= previous.last && last >= previous.start) {
       previous.start = Math.min(previous.start, start);
       previous.last = Math.max(previous.last, last);
+      previous.whole &&= whole;
       previous.refs.push(ref);
       previous.sites.push(site);
-    } else windows.push({ path: node.path, start, last, refs: [ref], sites: [site], rows: [] });
+    } else windows.push({ path: node.path, start, last, whole, refs: [ref], sites: [site], rows: [] });
   }
   return { windows, anchors };
 }
 
 // Site and definition alternatives are bounded windows on the same files. Fill
 // both in one forward scan; no source or line table survives the request.
-function readWindows(graph: GraphView, windows: Excerpt[]) {
+function readWindows(graph: GraphView, windows: Excerpt[], sources?: Findings['sources']) {
   for (const [path, spans] of Map.groupBy(windows, window => window.path)) {
     const last = Math.max(...spans.map(window => window.last));
-    const text = graph.source(path);
+    const text = sources?.has(path) ? sources.get(path) : graph.source(path);
     if (!text) continue;
     let start = 0;
     for (let line = 1; line <= last && start < text.length; line++) {
@@ -85,13 +89,18 @@ function readWindows(graph: GraphView, windows: Excerpt[]) {
 
 export function answer(graph: GraphView, input: CodeExplore, allowSource: boolean, result: Findings): CodeAnswer {
   const { mode, coverage, roots, edges, intent } = result;
-  let { outcome, truncated } = result;
+  let { outcome } = result;
+  let truncated = false;
+  const focused = intent === 'topic' && outcome === 'hit';
+  const core = focused ? roots.slice(0, 1) : roots;
+  const searchCut = intent === 'topic' && result.truncated;
+  const reserve = searchCut || focused && roots.length > 1 ? searchCost : noticeCost;
   const source = allowSource && input.source === true;
   const lines = input.sourceLines ?? 3;
   const budget = input.budget ?? defaultBudget(result, source, lines);
   const blocks = [`${mode} · 覆盖 ${graph.files.size} 文件 · ${coverage}`];
   const numbers = new Map<string, number>();
-  let remaining = budget - noticeCost - countTokens(blocks[0], plainText);
+  let remaining = budget - reserve - countTokens(blocks[0], plainText);
 
   function append(block: string) {
     const cost = countTokens('\n' + block, plainText);
@@ -118,7 +127,8 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
       const handle = mode === 'precise' || focus && (intent !== 'topic' || ref === 1
         || roots.some(other => other.id !== node.id && other.name === node.name));
       locations.push({ index: rows.length, node, handle });
-      rows.push(`#${ref} ${node.name.replace(/\s+/g, ' ')} ${node.path}:${node.line} ${node.kind} [${node.evidence}]${handle ? ` symbol=${node.id}` : ''}`);
+      const candidate = focused && focus && node !== roots[0] ? '（候选）' : '';
+      rows.push(`#${ref} ${node.name.replace(/\s+/g, ' ')} ${node.path}:${node.line} ${node.kind} [${node.evidence}]${handle ? ` symbol=${node.id}` : ''}${candidate}`);
       return ref;
     }
     for (const node of anchors) locate(node, true);
@@ -145,14 +155,14 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
   }
 
   const primary = intent === 'chain' ? edges : edges.slice(0, 1);
-  const complete = !roots.length || evidence(roots, primary);
+  const complete = !core.length || evidence(core, primary);
   if (!complete) {
     if (primary.length || intent === 'chain' && outcome === 'hit') {
       if (outcome === 'hit') outcome = 'unconfirmed';
       blocks[0] = `${mode} · 关系证据未完整显示，请缩小范围`;
-      remaining = budget - noticeCost - countTokens(blocks[0], plainText);
+      remaining = budget - reserve - countTokens(blocks[0], plainText);
     }
-    for (const root of roots) evidence([root], []);
+    for (const root of core) evidence([root], []);
     if (!numbers.has(roots[0].id) && outcome === 'hit') {
       outcome = 'unconfirmed';
       blocks[0] = `${mode} · 焦点超出预算，请缩小范围`;
@@ -180,7 +190,12 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
       if (!window.rows.length) append(heading + '不可用，请按行号在本地查看。');
       if (!kept.length) continue;
       kept.sort((a, b) => a.line - b.line);
-      blocks.push(heading + '\n' + kept.map(row => row.text).join('\n'));
+      const whole = window.whole && !window.clipped && kept.length === window.last - window.start + 1;
+      const scope = whole ? '（完整）' : '（局部）';
+      const cost = countTokens(scope, plainText);
+      const label = cost <= remaining ? scope : '';
+      if (label) remaining -= cost;
+      blocks.push(heading + label + '\n' + kept.map(row => row.text).join('\n'));
       for (const node of roots) {
         if (node.path === window.path && kept.some(row => row.line === node.line)) definitions.add(node.id);
       }
@@ -190,8 +205,7 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
     && !(intent === 'neighbors' && outcome === 'unconfirmed' && roots.length > 1)) {
     const first = roots[0];
     let selected: CodeSymbol[];
-    if (intent === 'topic') selected = [first];
-    else if (mode === 'quick' || intent === 'location') selected = roots.slice(0, 2);
+    if (mode === 'quick' || intent === 'location') selected = core.slice(0, 2);
     else if (intent === 'chain') selected = [first, roots.at(-1)!];
     else {
       selected = [first];
@@ -203,7 +217,7 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
     const { windows, anchors } = planWindows(selected, complete ? edges : [], lines, numbers);
     if (intent === 'neighbors') supporting = anchors.filter(edge => edge !== primary[0]);
     if (!supporting.length) {
-      readWindows(graph, windows);
+      readWindows(graph, windows, result.sources);
       showSource(windows);
     } else {
       // A bidirectional query may show an incoming edge first. A later outgoing
@@ -231,7 +245,7 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
       evidence([], [edge]);
     }
   }
-  if (allowSource) for (const node of roots) {
+  if (allowSource) for (const node of core) {
     const ref = numbers.get(node.id);
     if (!ref) continue;
     function detail(label: string, value: string, limit: number) {
@@ -243,13 +257,19 @@ export function answer(graph: GraphView, input: CodeExplore, allowSource: boolea
     if (node.signature && !definitions.has(node.id)) detail('签名', node.signature, 320);
     if (node.doc) detail('注释', node.doc, 240);
   }
+  const coreCut = truncated, coreEnd = blocks.length;
+  if (focused && complete) for (let i = 1; i < roots.length; i++) {
+    if (!numbers.has(roots[i].id)) evidence([roots[i]], []);
+  }
 
   // BPE boundaries can move at a newline. Roll back whole records, including
   // all dependent records before their locations, then count the exact output.
   for (;;) {
-    const text = blocks.join('\n') + (truncated ? notice : '');
+    const candidatesOnly = focused && !coreCut && blocks.length >= coreEnd;
+    const suffix = truncated ? candidatesOnly ? searchNotice : notice : searchCut ? searchNotice : result.truncated ? notice : '';
+    const text = blocks.join('\n') + suffix;
     const tokens = countTokens(text, plainText);
-    if (tokens <= budget) return { revision: graph.revision, workspace: input.workspace, text, tokens, outcome, truncated };
+    if (tokens <= budget) return { revision: graph.revision, workspace: input.workspace, text, tokens, outcome, truncated: !!suffix };
     truncated = true;
     if (blocks.length > required) blocks.pop();
     else {

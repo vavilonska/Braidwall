@@ -38,7 +38,7 @@ export function board(client: Client, args: unknown) {
   const options = boardInput.parse(args);
   const projectId = project(client);
   if (options.full) {
-    if (options.slug || options.target) throw new Error('Board filters require summary mode.');
+    if (options.slug || options.target) throw new Error('Use slug or target without full for a filtered summary. Full boards are unfiltered.');
     return fullBoard(client, projectId);
   }
   const params = new URLSearchParams({ summary: '1' });

@@ -320,6 +320,21 @@ test('one actual local fallback is reported once; line display preserves the ind
     assert.doesNotMatch(chunk, /\n[\s\S]/);
   }
   assert.equal(textChunks.join(''), original);
+  await cli.mcp<Reply>(flags, async rpc => {
+    const query = { query: 'saveNote', mode: 'quick', revision, lines: true };
+    const request = (args: object) => rpc('tools/call', { name: 'code_explore', arguments: args });
+    const reply = await request({ ...query, source: true, sourceLines: 6 });
+    assert.ok(!reply.isError, reply.content[0].text);
+    const formatted = reply.content[0].text;
+    assert.ok(formatted.split('\n').every(line => Buffer.byteLength(line) < 768));
+    const { textChunks: chunks, receipt: mcpReceipt, ...mcpMetadata } = JSON.parse(formatted);
+    assert.ok(mcpReceipt);
+    assert.deepEqual(mcpMetadata, metadata);
+    assert.deepEqual(chunks, textChunks);
+    const location = await request(query);
+    assert.ok(!location.isError);
+    assert.doesNotMatch(JSON.parse(location.content[0].text).textChunks.join(''), /private_body_marker/);
+  }, root);
   assert.equal(await reports(), 1);
 
   await t.test('line display rejects malformed answers and credentials spanning chunks before writing anything', async t => {
@@ -392,7 +407,7 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
       assert.ok(!reply.isError, reply.content[0].text);
       return JSON.parse(reply.content[0].text) as T;
     };
-    for (const override of [{workspace:'bob'},{projectId:'other'},{projectPath:'..'},{remote:'other'},{actorId:'victim'},{lines:true}]) {
+    for (const override of [{workspace:'bob'},{projectId:'other'},{projectPath:'..'},{remote:'other'},{actorId:'victim'},{lines:'true'}]) {
       assert.equal((await raw('code_explore',{query:'saveNote',...override})).isError,true);
     }
     assert.equal((await raw('code_sync')).isError,true);
@@ -418,8 +433,9 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
     assert.ok(!JSON.stringify(await call('board')).includes(path));
     const {node} = await call<{node:WallNode}>('now_finish',{runId:run.runId,expectedVersion:run.version,
       promote:{slug:'result',laneId:lane.id,status:'done'}});
-    const summary = await call<{nodes:{id:string}[]}>('board',{target:node.id});
-    assert.equal(summary.nodes[0].id,node.id);
+    const summary = await call<{nodes:WallNode[]}>('board',{target:node.id});
+    assert.deepEqual(summary.nodes.map(({ id, date, status, submittedBy }) => ({ id, date, status, submittedBy })),
+      [{ id:node.id, date:node.date, status:'done', submittedBy:actor.id }]);
     assert.ok(!('actors' in summary));
     assert.ok(!JSON.stringify(summary).includes(path));
     assert.ok((await raw('board',{full:true,target:node.id})).isError);
@@ -436,7 +452,8 @@ test('standalone CLI → authenticated gateway → real graph → same MCP for d
       env:{BRAIDWALL_URL:f.origin,BRAIDWALL_TOKEN:key.token,BRAIDWALL_ACTOR:'worker'},
     });
     assert.deepEqual(alias.nodes,[node]);
-    const filtered = await cli.ok([...command,'--slug',node.slug],directory);
+    const filtered = await cli.ok<{nodes:WallNode[]}>([...command,'--slug',node.slug],directory);
+    assert.deepEqual(filtered.nodes, summary.nodes);
     const publicViews = [alias,filtered,await admin(`${base}/board`),await admin(`${base}/snapshot`)];
     assert.ok(!JSON.stringify(publicViews).includes(path));
     const links = await admin<{id:string;refs:{symbol:string}[]}[]>(`${base}/code/links`);

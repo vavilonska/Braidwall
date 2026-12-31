@@ -145,6 +145,20 @@ test('binding and live server capabilities precede scanning; dry runs transmit n
   assert.equal(existsSync(config), false);
 });
 
+test('untrusted local metadata cannot expose details or establish a checkout match', async t => {
+  const { client, repo, requests, root } = checkout(t);
+  const revision = 'a'.repeat(40);
+  const mismatch = await localDrift(repo, { ...client, projectId: 'private-project' }, revision);
+  assert.match(mismatch!, /cannot verify.*local root/i);
+  assert.ok(!mismatch!.includes('private-project'));
+  writeFileSync('.braidwall.json', 'private-token: malformed');
+  const unreadable = await localDrift(repo, client, revision);
+  assert.equal(unreadable, mismatch);
+  assert.ok(!unreadable!.includes(root));
+  assert.doesNotMatch(unreadable!, /braidwall\.json|private-token|malformed|JSON\.parse/i);
+  assert.deepEqual(requests, []);
+});
+
 test('local sync honors nested ignore rules and excludes unsafe sources; changes, additions and removals reconcile', async t => {
   const { client, repo, temp, config, status, uploads, published, requests, plans } = checkout(t);
   mkdirSync('src');
@@ -179,12 +193,15 @@ test('local sync honors nested ignore rules and excludes unsafe sources; changes
   assert.ok(!saved.includes('entry.py') && !saved.includes(original) && !saved.includes(repo.root));
   const priorCalls = requests.length;
   assert.equal(await localDrift(repo, client, result.revision!), undefined);
-  assert.ok(await localDrift(repo, client, 'f'.repeat(64)));
-  assert.ok(await localDrift(repo, client, result.revision!, 'other'));
+  assert.match((await localDrift(repo, client, 'f'.repeat(64)))!, /sync and index revisions differ.*affected ranges/i);
+  assert.match((await localDrift(repo, client, result.revision!, 'other'))!, /cannot verify.*workspace/i);
+  assert.match((await localDrift(repo, client, result.revision!, undefined, 'a'.repeat(64)))!, /cannot verify.*workspace/i);
   assert.ok(await localDrift(repo, { ...client, identity: { ...client.identity, actor: { ...client.identity.actor!, id: 'another' } } }, result.revision!));
   assert.equal(requests.length, priorCalls);
   writeFileSync('entry.py', 'print(2222)');
-  assert.ok(await localDrift(repo, client, result.revision!));
+  const warning = await localDrift(repo, client, result.revision!);
+  assert.match(warning!, /local file.*changed.*affected ranges/i);
+  assert.doesNotMatch(warning!, /entry\.py|stale/i);
   const update = await syncCode(client, repo, { allowUpload: true });
   assert.deepEqual(uploads.at(-1), ['entry.py']);
   assert.equal(plans.at(-1)?.base, result.revision);
@@ -264,6 +281,14 @@ test('Git workspace pins HEAD, trusts only indexed files, and never invokes chec
   await assert.rejects(syncCode(client, repository(), { allowUpload: true, workspace: 'local' }), /root/);
   process.chdir(root);
   assert.equal(requests.includes('plan'), false);
+  unlinkSync('.braidwall.json');
+  const unlinked = repository();
+  const warning = await localDrift(unlinked, client, revision);
+  assert.match(warning!, /local project link missing.*unverified.*compare revisions/i);
+  assert.doesNotMatch(warning!, /braidwall\.json|upload|bind|stale/i);
+  assert.equal(existsSync('.braidwall.json'), false);
+  await assert.rejects(syncCode(client, unlinked, { workspace: 'local', allowUpload: true }), /matching project/);
+  writeFileSync('.braidwall.json', JSON.stringify(binding));
   assert.equal(await localDrift(repo, client, revision), undefined);
   writeFileSync('.gitignore', 'ignore.ts\n');
   writeFileSync('new.ts', 'explicitly selected');
@@ -274,8 +299,8 @@ test('Git workspace pins HEAD, trusts only indexed files, and never invokes chec
   git('config', 'core.fsmonitor', 'echo monitor > ran-monitor');
   writeFileSync('modify.ts', 'version two, uncommitted');
   unlinkSync('delete.go');
-  assert.match((await localDrift(repo, client, revision))!, /uncommitted/i);
-  assert.match((await localDrift(repo, client, 'a'.repeat(40)))!, /HEAD/);
+  assert.match((await localDrift(repo, client, revision))!, /uncommitted.*affected ranges/i);
+  assert.match((await localDrift(repo, client, 'a'.repeat(40)))!, /HEAD differs.*affected ranges/i);
   const result = await sync();
   assert.equal(result.workspace, 'local');
   assert.deepEqual(plans.at(-1)?.deleted, ['delete.go']);
@@ -350,7 +375,7 @@ test('an empty first workspace leaves the local base intact; another checkout re
   assert.equal(published.get('only.ts'), hash('base'));
   assert.equal(status.revision, base.revision);
   assert.equal(await localDrift(repo, client, base.revision!, 'edit', first.workspaceRevision), undefined);
-  assert.ok(await localDrift(repo, client, base.revision!, 'edit'));
+  assert.match((await localDrift(repo, client, base.revision!, 'edit'))!, /cannot verify.*workspace/i);
   const other = join(temp, 'other');
   mkdirSync(other);
   process.chdir(other);
