@@ -221,6 +221,11 @@ test('a source-only selector points to its real Python invocation, not a comment
       '    open_log()  # origin_tag slot',
       '    return same("origin_tag", slot)',
     ].join('\n')],
+    ['tests/test_legacy.py', 'def test_log_processing_slot_check(): pass'],
+    ['archive/service_layer_old/utils.py', 'def check_log_slot(): pass'],
+    ['mirror/verify.py', 'def check_processing_log(): pass'],
+    ['extra/batch.py', 'def process_slot_log(): pass'],
+    ['another/route.py', 'def processing_slot(): pass'],
   ]));
   const query = 'How does service_layer check log before processing a slot for origin_tag?';
   const result = explore(graph, { query, source: true, sourceLines: 2 }, true);
@@ -230,6 +235,14 @@ test('a source-only selector points to its real Python invocation, not a comment
   assert.match(result.text, /#1:L9 → #2 calls \[ast\]/);
   assert.match(result.text, /9 \| .*same\("origin_tag", slot\)/);
   assert.match(result.text, /5 \| .*slot\.label == label/);
+  assert.doesNotMatch(result.text, /test_legacy|service_layer_old/);
+  const named = explore(graph, { query: 'How does test_log_processing_slot_check work in service_layer?', mode: 'quick' }, true);
+  assert.match(named.text, /#1 test_log_processing_slot_check tests\/test_legacy\.py/);
+  const tests = explore(graph, { query: 'How does the service_layer test log processing slot check work?' }, true);
+  assert.match(tests.text, /#1 test_log_processing_slot_check tests\/test_legacy\.py/);
+  const weak = explore(graph, { query: 'How does service_layer track a log?' }, true);
+  assert.equal(weak.outcome, 'unconfirmed');
+  assert.doesNotMatch(weak.text, /源码片段/);
 });
 
 test('a class matching the whole question outranks a function matching one word and a same-name import', async t => {

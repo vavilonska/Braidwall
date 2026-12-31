@@ -264,12 +264,12 @@ const implementation = /^(function|method|class|route|component)$/;
 const testPath = /(?:^|\/)(?:tests?\/|__tests__\/|test_[^/]*$)|\.(?:test|spec)\.[^/]+$/i;
 
 interface Entry {
-  node: CodeSymbol; named: number; coverage: number; direct: number; preferred: number;
+  node: CodeSymbol; named: number; scoped: number; coverage: number; direct: number; preferred: number;
   context: number; metadata: number; caller: number; call?: CodeEdge; tied: boolean;
 }
 function rank(a: Entry, b: Entry) {
   if (!a.direct && !b.direct) return b.context - a.context || b.metadata - a.metadata || b.preferred - a.preferred;
-  return b.named - a.named || b.coverage - a.coverage || b.preferred - a.preferred || b.direct - a.direct
+  return b.named - a.named || b.scoped - a.scoped || b.coverage - a.coverage || b.preferred - a.preferred || b.direct - a.direct
     || b.context - a.context || b.metadata - a.metadata || b.caller - a.caller;
 }
 function compare(a: Entry, b: Entry) {
@@ -332,6 +332,10 @@ function ranked(graph: GraphView, terms: Term[], input: CodeExplore, allowSource
   const best: Entry[] = [];
   if (concepts.length) for (const path of graph.files.keys()) {
     const preferred = Number(tests === testPath.test(path)), scope = hits(path);
+    // Keep implementations in a named module in the shortlist even when an
+    // unrelated suite repeats more query words. A path is not a confidence vote.
+    const inModule = preferred && scope && identifiers.size
+      && path.toLowerCase().split('/').some(part => identifiers.has(part) || identifiers.has(part.replace(/\.[^.]+$/, '')));
     let winner: Entry | undefined;
     for (const { id } of graph.fileNodes(path)) {
       const node = graph.nodes.get(id)!;
@@ -341,6 +345,7 @@ function ranked(graph: GraphView, terms: Term[], input: CodeExplore, allowSource
       const direct = implementation.test(node.kind) ? count(own) : 0;
       const entry: Entry = {
         node, direct, preferred, coverage: direct, named: Number(!!direct && identifiers.has(node.name.toLowerCase())),
+        scoped: Number(!!direct && !!inModule),
         context: count(scope | own), metadata: count(detail), caller: 0, tied: false,
       };
       if (expand && direct && concepts.length > 1) corroborate(entry, own);
